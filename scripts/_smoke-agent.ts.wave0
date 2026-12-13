@@ -1,0 +1,47 @@
+// Wave-0 FULL GATE: the agentic loop with a real tool call.
+// prompt -> model -> tool_call(bash) -> engine executes -> tool_result -> model -> final text.
+import { runAgent } from "../src/agent/engine.ts";
+import { createProvider, resolveProviderConfig } from "../src/provider/index.ts";
+import { bashTool, runBash } from "../src/tools/bash.ts";
+import type { ToolCall } from "../src/types/core.ts";
+
+const cfg = resolveProviderConfig();
+console.error(`[agent] provider=${cfg.type} model=${cfg.model}`);
+if (!cfg.apiKey) { console.error("[agent] no API key"); process.exit(2); }
+const provider = createProvider(cfg);
+
+let toolRan = false;
+let finalText = "";
+for await (const ev of runAgent({
+	provider,
+	model: cfg.model,
+	maxTokens: 512,
+	systemPrompt:
+		"You are a coding assistant with a `bash` tool. When asked to run a command, call the bash tool. After you get the output, report it.",
+	tools: [bashTool],
+	executeTool: async (call: ToolCall) => {
+		if (call.name === "bash") {
+			toolRan = true;
+			const r = runBash(call.input);
+			console.error(`[agent] bash -> ${JSON.stringify(r.content)}`);
+			return r;
+		}
+		return { content: `unknown tool ${call.name}`, isError: true };
+	},
+	messages: [
+		{
+			type: "user",
+			content:
+				"Run the shell command `echo SVELKA-TOOL-OK` using the bash tool, then tell me exactly what it printed.",
+		},
+	],
+})) {
+	if (ev.type === "text" && ev.content) { finalText += ev.content; process.stdout.write(ev.content); }
+	else if (ev.type === "tool_call") console.error(`\n[agent] tool_call: ${ev.toolCall?.name}(${JSON.stringify(ev.toolCall?.input)})`);
+	else if (ev.type === "thinking" && ev.content) process.stderr.write(`\x1b[2m.\x1b[0m`);
+	else if (ev.type === "done") console.error(`\n[agent] done stop=${ev.stopReason}`);
+	else if (ev.type === "error") { console.error(`\n[agent] ERROR ${ev.error}`); process.exit(1); }
+}
+const ok = toolRan && finalText.includes("SVELKA-TOOL-OK");
+console.error(`[agent] toolRan=${toolRan} finalHasOutput=${finalText.includes("SVELKA-TOOL-OK")} => ${ok ? "GATE PASS" : "GATE FAIL"}`);
+process.exit(ok ? 0 : 3);

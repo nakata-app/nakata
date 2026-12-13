@@ -1,0 +1,347 @@
+/* Window-resize layout fixes for minimal mode.
+   1) Side panels never eat the centre: cap them relative to the viewport.
+   2) Below 1080px the left panel is display:none, so the grid must drop its
+      tracks too — otherwise the workspace slides into the 264px left column
+      and the chat + composer jump to the far left. */
+html.minimal .shell {
+	grid-template-columns: 0 min(var(--left-width, 264px), 30vw) 6px minmax(0, 1fr) 6px min(var(--rail-width, 340px), 45vw);
+}
+html.minimal body.hide-right .shell,
+html.minimal body[data-mode="chat"] .shell {
+	grid-template-columns: 0 min(var(--left-width, 264px), 30vw) 6px minmax(0, 1fr) 0 0;
+}
+html.minimal body.hide-left .shell {
+	grid-template-columns: 0 0 0 minmax(0, 1fr) 6px min(var(--rail-width, 340px), 45vw);
+}
+html.minimal body.hide-left.hide-right .shell,
+html.minimal body.hide-left[data-mode="chat"] .shell {
+	grid-template-columns: 0 0 0 minmax(0, 1fr) 0 0;
+}
+html.minimal.ui-signature.m-focus .shell {
+	grid-template-columns: 0 min(var(--left-width, 264px), 30vw) 6px minmax(0, 1fr) 0 0;
+}
+html.minimal.ui-signature.m-focus body.hide-left .shell {
+	grid-template-columns: 0 0 0 minmax(0, 1fr) 0 0;
+}
+@media (max-width: 1080px) {
+	html.minimal .shell,
+	html.minimal body.hide-left .shell {
+		grid-template-columns: 0 minmax(0, 1fr) 6px min(var(--rail-width, 340px), 45vw);
+	}
+	html.minimal body.hide-right .shell,
+	html.minimal body[data-mode="chat"] .shell,
+	html.minimal.ui-signature.m-focus .shell {
+		grid-template-columns: 0 minmax(0, 1fr) 0 0;
+	}
+}
+
+/* Session +added −removed lines, shown in the composer bar (the status bar
+   that used to carry it is hidden in minimal mode). */
+.composer-diff {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 3px 9px;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	font: 500 12px/1 ui-monospace, "SF Mono", Menlo, monospace;
+	color: var(--muted);
+	white-space: nowrap;
+}
+.composer-diff[hidden] { display: none; }
+.composer-diff .diff-plus { color: #3fb950; }
+.composer-diff .diff-minus { color: #f85149; }
+
+/* Side-view close button (Settings, Artifacts). */
+.panel-view .panel-head { display: flex; align-items: center; gap: 8px; }
+html .panel-view .panel-head > .panel-close, html.minimal .panel-view .panel-head > .panel-close {
+	margin-left: auto;
+	width: 26px;
+	height: 26px;
+	display: inline-grid;
+	place-items: center;
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	background: transparent;
+	color: var(--muted);
+	font: 13px/1 var(--font-ui);
+	cursor: pointer;
+	text-transform: none;
+	letter-spacing: 0;
+}
+html.minimal .panel-view .panel-head > .panel-close:hover, .panel-view .panel-head .panel-close:hover { color: var(--porcelain); border-color: var(--muted); }
+
+/* Centre the empty state and its cards in the conversation column. */
+html.minimal .empty-state { margin-inline: auto; }
+html.minimal .quick-starts { margin-inline: auto; width: 100%; }
+
+/* With the sessions panel gone (narrow window / hidden), the top bar starts at
+   the window's left edge: keep the title clear of the traffic lights. */
+@media (max-width: 1080px) {
+	html.minimal .topbar,
+	html.minimal.ui-signature .topbar { padding-left: 88px; }
+}
+html.minimal body.hide-left .topbar,
+html.minimal.ui-signature body.hide-left .topbar { padding-left: 88px; }
+
+/* Chat/Coding and the right-rail tabs sit on the same line. The rail labels
+   used to ride the top of their stretched cell while Chat/Coding was centred
+   in the top bar, so the two toggle groups read as one high, one low. Centre
+   the label in the tab and both rows share a baseline. */
+html.minimal .rail-tab {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding-block: 0;
+	line-height: 1;
+}
+
+#settings-view {
+	width: min(760px, calc(100% - 32px));
+	height: min(610px, calc(100% - 48px));
+	max-width: none;
+	max-height: none;
+	padding: 0;
+	color: var(--porcelain);
+	background: var(--slate);
+	border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+	border-radius: 20px;
+	box-shadow: 0 22px 80px #0006;
+}
+#settings-view::backdrop { background: #0007; }
+.settings-shell {
+	height: 100%;
+	display: grid;
+	grid-template-columns: 175px minmax(0, 1fr);
+	grid-template-rows: auto minmax(0, 1fr);
+}
+.settings-header {
+	grid-column: 1 / -1;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 14px 22px;
+	border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+.settings-header h2 { margin: 0; font: 650 19px system-ui; }
+.settings-header button, .settings-nav button {
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: inherit;
+	padding: 8px 12px;
+	cursor: pointer;
+}
+.settings-header button { font-size: 22px; line-height: 1; }
+.settings-nav {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 16px 10px;
+	background: color-mix(in srgb, currentColor 4%, transparent);
+}
+.settings-nav button { text-align: start; font: 550 13px system-ui; }
+.settings-nav button[aria-pressed="true"],
+.settings-nav button:hover,
+.settings-header button:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+#settings-view .settings-body { display: block; overflow: auto; padding: 18px 24px; overscroll-behavior: contain; }
+#settings-view [data-settings-section]:not([hidden]) { display: grid; gap: 14px; }
+#settings-view .setting-row { grid-template-columns: minmax(110px, 1fr) minmax(0, 1.25fr); align-items: center; }
+#settings-view .setting-row :is(input, select) { min-width: 0; width: 100%; }
+#settings-view .provider-list, #settings-view .mcp-list { max-height: none; overflow: visible; }
+.settings-plugin { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; overflow-wrap: anywhere; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.settings-plugin small { color: var(--muted); white-space: nowrap; }
+@media (max-width: 570px) {
+	.settings-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }
+	.settings-nav { flex-direction: row; overflow-x: auto; padding: 8px 10px; }
+	#settings-view .settings-body { padding-inline: 14px; }
+}
+@media (max-width: 360px) { #settings-view .setting-row { grid-template-columns: minmax(0, 1fr); } }
+
+/* Music identify lives in ⌘K and View ▸ Identify Song…, not the composer. */
+#music-button { display: none !important; }
+
+/* The conversation used to end in a hard cut right on the composer's top edge,
+   so the last answer's copy/retry icons looked tucked under it. Leave room
+   below the last message and fade the scroll edge out. */
+html.minimal .conversation {
+	padding-bottom: 36px;
+	scroll-padding-bottom: 36px;
+	-webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+	mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+}
+html.minimal .composer { margin-top: 6px; }
+
+/* Sessions bulk select */
+.session-bulk {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 26px;
+	margin: 6px 0 -4px;
+	padding: 0 10px 0 12px;
+	font: 500 12px/1 var(--font-ui);
+	color: var(--muted);
+}
+.session-bulk[hidden] { display: none; }
+.session-bulk button {
+	border: 0;
+	background: transparent;
+	color: var(--muted);
+	font: inherit;
+	padding: 4px 6px;
+	border-radius: 6px;
+	cursor: pointer;
+}
+.session-bulk button:hover:not(:disabled) { color: var(--porcelain); background: var(--graphite); }
+.session-bulk button:disabled { opacity: .4; cursor: default; }
+.session-bulk-select { margin-left: auto; order: 3; }
+.session-bulk.on .session-bulk-select { color: var(--porcelain); }
+.session-bulk-count { order: 1; flex: 1; white-space: nowrap; }
+.session-bulk-actions { order: 2; display: inline-flex; gap: 2px; }
+.session-bulk-actions[hidden] { display: none; }
+.session-bulk .danger.armed { color: #fff; background: #d13438; }
+.session-bulk .danger:not(:disabled):hover { color: #ff6b6b; }
+.session-bulk .danger.armed:hover { color: #fff; background: #e5484d; }
+/* Rows in select mode: a round check, no hover actions, no drag. */
+.session-thread.selecting { display: flex; align-items: center; }
+.session-thread.selecting .session-actions,
+.session-thread.selecting .session-more { display: none !important; }
+.session-thread .session-check {
+	flex: none;
+	width: 15px;
+	height: 15px;
+	margin-right: 8px;
+	border: 1.5px solid color-mix(in srgb, var(--muted) 70%, transparent);
+	border-radius: 50%;
+	display: inline-grid;
+	place-items: center;
+}
+.session-thread.selected .session-check {
+	background: var(--porcelain);
+	border-color: var(--porcelain);
+}
+.session-thread.selected .session-check::after {
+	content: "";
+	width: 4px;
+	height: 7px;
+	border: solid var(--m-center, #111);
+	border-width: 0 1.6px 1.6px 0;
+	transform: translate(0, -1px) rotate(45deg);
+}
+.session-thread.selected { background: color-mix(in srgb, var(--porcelain) 7%, transparent); }
+
+/* Toasts sat on the composer's corner; show them top-right, under the top bar. */
+html.minimal .toast,
+html.minimal.ui-signature .toast {
+	top: 58px;
+	bottom: auto;
+	right: 18px;
+	left: auto;
+	transform: none;
+}
+
+/* In-app dialog (replaces window.prompt/confirm/alert, which the webview drops). */
+.app-dialog-backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 200;
+	display: grid;
+	place-items: start center;
+	padding-top: 18vh;
+	background: rgba(0, 0, 0, 0.35);
+}
+.app-dialog {
+	width: min(400px, calc(100vw - 32px));
+	display: grid;
+	gap: 14px;
+	padding: 18px;
+	border: 1px solid var(--line);
+	border-radius: 14px;
+	background: var(--raised, var(--graphite));
+	color: var(--porcelain);
+	box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.55);
+	font: 14px/1.5 var(--font-ui);
+}
+.app-dialog-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.app-dialog-input {
+	width: 100%;
+	box-sizing: border-box;
+	padding: 9px 11px;
+	border: 1px solid var(--line);
+	border-radius: 9px;
+	background: var(--m-center, var(--slate));
+	color: inherit;
+	font: inherit;
+	outline: none;
+}
+.app-dialog-input:focus { border-color: color-mix(in srgb, var(--porcelain) 40%, var(--line)); }
+.app-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.app-dialog-actions button {
+	padding: 7px 14px;
+	border: 1px solid var(--line);
+	border-radius: 9px;
+	background: transparent;
+	color: inherit;
+	font: 500 13px/1 var(--font-ui);
+	cursor: pointer;
+}
+.app-dialog-actions .primary { background: var(--porcelain); color: var(--m-center, #111); border-color: transparent; }
+.app-dialog-actions .danger { background: #d13438; color: #fff; border-color: transparent; }
+
+/* Sessions search */
+.session-bulk-search { order: 2; margin-left: auto; display: inline-grid; place-items: center; width: 26px; height: 24px; padding: 0 !important; }
+.session-bulk-search svg { width: 15px; height: 15px; }
+.session-bulk-search.on { color: var(--porcelain) !important; background: var(--graphite) !important; }
+.session-bulk-select { margin-left: 0; }
+.session-bulk.on .session-bulk-search { display: none; }
+.session-find { position: relative; margin: 8px 8px 2px; }
+.session-find[hidden] { display: none; }
+.session-find input {
+	width: 100%;
+	box-sizing: border-box;
+	padding: 7px 64px 7px 10px;
+	border: 1px solid var(--line);
+	border-radius: 9px;
+	background: var(--graphite);
+	color: var(--porcelain);
+	font: 13px/1.3 var(--font-ui);
+	outline: none;
+}
+.session-find input:focus { border-color: color-mix(in srgb, var(--porcelain) 35%, var(--line)); }
+.session-find-status { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font-size: 11px; color: var(--muted); pointer-events: none; }
+
+/* Composer controls stay on one row: the composer sizes itself, and when it
+   is narrow (tools rail open, small window) labels shrink instead of wrapping. */
+html.minimal .composer,
+html.minimal.ui-signature .composer { container-type: inline-size; container-name: composer; }
+html.minimal .composer-options,
+html.minimal.ui-signature .composer-options { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+html.minimal .composer #model-picker,
+html.minimal.ui-signature .composer #model-picker { min-width: 0; flex: 0 1 auto; text-overflow: ellipsis; }
+html.minimal .composer .composer-usage,
+html.minimal.ui-signature .composer .composer-usage { flex: none; }
+@container composer (max-width: 640px) {
+	.signature-effort-caption,
+	.slash-hint { display: none !important; }
+	.composer #model-picker { max-width: 128px !important; }
+	.composer-usage-pct { display: none; }
+}
+@container composer (max-width: 520px) {
+	.composer #model-picker { max-width: 108px !important; }
+	.composer #permission-mode { max-width: 74px; }
+	.composer .signature-effort-icon { display: none; }
+}
+
+/* Narrow window: keep the thread title; the model name already sits in the
+   composer, so it is the first thing to go from the top bar. */
+@media (max-width: 1080px) {
+	html.minimal.ui-signature .topbar .session-model { display: none; }
+	html.minimal.ui-signature .topbar .session-head { flex: 1 1 auto; min-width: 80px; }
+	html.minimal .shell { grid-template-columns: 0 minmax(0, 1fr) 6px min(var(--rail-width, 340px), 38vw); }
+	html.minimal body.hide-right .shell,
+	html.minimal body[data-mode="chat"] .shell,
+	html.minimal.ui-signature.m-focus .shell {
+		grid-template-columns: 0 minmax(0, 1fr) 0 0;
+	}
+}

@@ -1,0 +1,92 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { AnthropicProvider } from "./anthropic.ts";
+import type { CompletionEvent, CompletionRequest } from "../types/core.ts";
+
+const originalFetch = globalThis.fetch;
+const originalCap = process.env.SVELKA_MAX_TOOL_ARGUMENT_CHARS;
+afterEach(() => {
+	globalThis.fetch = originalFetch;
+	if (originalCap === undefined) delete process.env.SVELKA_MAX_TOOL_ARGUMENT_CHARS;
+	else process.env.SVELKA_MAX_TOOL_ARGUMENT_CHARS = originalCap;
+});
+
+const LEGACY_MODEL = "claude-haiku-4-5-20251001";
+const sse = (...events: object[]) => events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+
+async function run(effort: CompletionRequest["reasoningEffort"], maxTokens: number, stream: string) {
+	let body: Record<string, unknown> = {};
+	globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+		body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		return new Response(stream, { status: 200 });
+	}) as typeof fetch;
+	const provider = new AnthropicProvider({
+		type: "anthropic", model: LEGACY_MODEL, apiKey: "test-placeholder-not-real",
+		baseUrl: "https://api.anthropic.com", reasoningEffort: effort,
+	});
+	const request: CompletionRequest = {
+		model: LEGACY_MODEL, systemPrompt: "s", messages: [{ type: "user", content: "hi" }], tools: [], maxTokens,
+	};
+	const events: CompletionEvent[] = [];
+	for await (const event of provider.complete(request)) events.push(event);
+	return { body, events };
+}
+
+describe("legacy thinking budget vs max_tokens", () => {
+	test("raises max_tokens above a budget the API would reject", async () => {
+		const high = await run("high", 8192, sse({ type: "message_stop" }));
+		expect(high.body.thinking).toEqual({ type: "enabled", budget_tokens: 10000 });
+		expect(high.body.max_tokens).toBe(11024);
+		const ultracode = await run("ultracode", 8192, sse({ type: "message_stop" }));
+		expect(ultracode.body.max_tokens).toBe(33024);
+	});
+
+	test("leaves max_tokens alone when it already exceeds the budget", async () => {
+		const medium = await run("medium", 8192, sse({ type: "message_stop" }));
+		expect(medium.body.thinking).toEqual({ type: "enabled", budget_tokens: 5000 });
+		expect(medium.body.max_tokens).toBe(8192);
+	});
+});
+
+describe("tool-call argument cap", () => {
+	const toolStream = (...fragments: string[]) => sse(
+		{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "Write" } },
+		...fragments.map((partial_json) => ({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json } })),
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_stop" },
+	);
+
+	test("stops a tool call whose accumulated arguments exceed the cap", async () => {
+		process.env.SVELKA_MAX_TOOL_ARGUMENT_CHARS = "16";
+		const { events } = await run(undefined, 8192, toolStream('{"content":"', '0123456789"}'));
+		const errors = events.filter((event) => event.type === "error");
+		expect(errors).toHaveLength(1);
+		expect(errors[0]?.error).toBe("tool arguments exceeded 16 characters for Write");
+	});
+
+	test("lets arguments under the cap through", async () => {
+		process.env.SVELKA_MAX_TOOL_ARGUMENT_CHARS = "64";
+		const { events } = await run(undefined, 8192, toolStream('{"content":"', '0123456789"}'));
+		expect(events.some((event) => event.type === "error")).toBe(false);
+	});
+});
+
+describe("stream error retryability", () => {
+	const retryableFor = async (type?: string) => {
+		const { events } = await run(undefined, 8192, sse({ type: "error", error: { type, message: "boom" } }));
+		const error = events.find((event) => event.type === "error");
+		expect(error?.error).toBe("boom");
+		return error?.retryable;
+	};
+
+	test("permanent error types are not retried", async () => {
+		for (const type of ["invalid_request_error", "authentication_error", "billing_error", "permission_error", "not_found_error", "request_too_large"]) {
+			expect(await retryableFor(type)).toBe(false);
+		}
+	});
+
+	test("overload, rate-limit, api and unknown errors stay retryable", async () => {
+		for (const type of ["overloaded_error", "rate_limit_error", "api_error", undefined]) {
+			expect(await retryableFor(type)).toBe(true);
+		}
+	});
+});

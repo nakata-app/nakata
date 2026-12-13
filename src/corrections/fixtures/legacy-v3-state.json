@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "lastEventOffset": 0,
+  "eventCount": 0,
+  "lastEventHash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "stateHash": "2b29643599bca8c969166b564c3d35d56f272a1331dde5942967caba4197c60c",
+  "candidates": [
+    {
+      "id": "legacy-personal",
+      "ontology": "preference",
+      "scope": "personal",
+      "status": "promoted",
+      "confidence": 1,
+      "evidenceIds": [],
+      "sessionIds": ["legacy-session"],
+      "projectIds": [],
+      "createdAt": 1700000000000,
+      "updatedAt": 1700000001000,
+      "topic": "style",
+      "statement": "keep responses concise"
+    }
+  ],
+  "candidateIndex": {
+    "legacy-personal": 0
+  },
+  "evidenceIndex": {},
+  "aggregates": []
+}

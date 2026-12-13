@@ -1,0 +1,1505 @@
+/* Minimal UI. index.html always sets `html.minimal`; the classic layout in
+ * styles.css only returns for the headless harness
+ * (window.__NAKATA_LEGACY_LAYOUT__).
+ *
+ * Goal: one calm conversation column between a session list on the left
+ * and the files/preview/terminal rail on the right. */
+
+/* ── Palette: warm neutral greys, clay accent ──────────────────────────── */
+html.minimal:not([data-theme="light"]) {
+	--m-left: #111111; /* sidebar, darkest surface */
+	--m-center: #151515;
+	--m-right: #191918; /* our own pick */
+	--m-danger: #e5736b;
+	--m-on-accent: #141413;
+	--m-shadow: 0 1px 0 #ffffff08 inset, 0 8px 24px -12px #00000099;
+	--obsidian: #141413; /* near-black canvas, one step darker than raised */
+	--slate: #141413;
+	--graphite: #1f1e1c; /* raised: composer, cards, user bubble */
+	--raised: #1f1e1c;
+	--code: #0d0d0c;
+	--line: #2a2927;
+	--porcelain: #faf9f5; /* primary text */
+	--muted: #9c9a92; /* secondary text */
+	/* Sidebar ink, measured from Claude Desktop's dark sidebar: softer than
+	 * --porcelain so a column of titles does not glare. */
+	--m-side-ink: #c3c2b8;
+	--m-side-muted: #898782;
+	--signal: #d97757; /* clay accent */
+	--shadow-lg: 0 12px 32px -8px #00000073;
+}
+
+/* Quiet sans-serif everywhere: no mono, uppercase or
+ * tracked labels. Real code keeps its monospace. */
+html.minimal {
+	--font-mono: var(--font-ui);
+}
+html.minimal body *:not(pre):not(code) {
+	text-transform: none;
+	letter-spacing: normal;
+}
+html.minimal pre,
+html.minimal code,
+html.minimal .cm-editor,
+html.minimal .run-step-detail pre {
+	font-family: "SF Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+/* The minimal sidebar rows exist only in minimal mode. */
+.m-primary-nav {
+	display: none;
+}
+
+/* Light theme: three warm paper surfaces, near-black text, deeper clay. */
+html.minimal[data-theme="light"],
+html.minimal body[data-theme="light"] {
+	--m-left: #f0eee6; /* sidebar */
+	--m-center: #faf9f5; /* bg-100 */
+	--m-right: #f5f4ed; /* bg-200 */
+	--porcelain: #141413; /* text-000 */
+	--muted: #73726c; /* text-400 */
+	/* Not measured for light: keep the theme's own text colors. */
+	--m-side-ink: var(--porcelain);
+	--m-side-muted: var(--muted);
+	--signal: #c6613f; /* brand, light */
+	--m-danger: #c3324a;
+	--m-on-accent: #ffffff;
+	/* styles.css's light --line (#e2ded2) vanishes on these surfaces. */
+	--line: #d3cdbd;
+	--m-shadow: 0 1px 0 #ffffffcc inset, 0 8px 24px -14px #3a342833;
+}
+
+/* ── Toggle buttons live in the top bar, only in minimal mode ───────────── */
+.m-btn {
+	display: none;
+}
+html.minimal .m-btn {
+	display: inline-grid;
+	place-items: center;
+	width: 34px;
+	height: 34px;
+	flex: none;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--muted);
+	font-size: 17px;
+	cursor: pointer;
+}
+html.minimal .m-btn:hover {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+
+/* ── Sessions on the left and files/preview/terminal on the right stay open
+ * all the time. The icon rail collapses to
+ * nothing (its buttons are still driven by the sidebar rows below). ───── */
+html.minimal .shell {
+	grid-template-columns: 0 var(--left-width, 264px) 6px minmax(0, 1fr) 6px var(--rail-width, 340px);
+}
+html.minimal .nav-rail {
+	width: 0;
+	overflow: hidden;
+	visibility: hidden;
+}
+html.minimal .m-btn {
+	display: none;
+}
+
+/* ── Drawers ────────────────────────────────────────────────────────────── */
+/* The scrim is the first child of .shell (a grid). In classic mode it must
+ * never occupy a grid cell, or it shifts every column over by one. Hidden
+ * everywhere by default; shown only while a minimal-mode drawer is open. */
+.m-scrim {
+	display: none;
+}
+html.minimal.m-left .m-scrim,
+html.minimal.m-right .m-scrim {
+	display: block;
+	position: fixed;
+	inset: 0;
+	z-index: 55;
+	background: #00000066;
+}
+html.minimal.m-left .nav-rail {
+	display: grid;
+	position: fixed;
+	z-index: 60;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	width: 64px;
+	background: var(--slate);
+}
+html.minimal.m-left .left-panel {
+	display: grid;
+	position: fixed;
+	z-index: 60;
+	top: 0;
+	bottom: 0;
+	left: 64px;
+	width: min(300px, calc(100vw - 64px));
+	box-shadow: var(--shadow-lg);
+}
+html.minimal.m-right .right-rail {
+	display: grid;
+	position: fixed;
+	z-index: 60;
+	top: 0;
+	bottom: 0;
+	right: 0;
+	width: min(440px, 92vw);
+	box-shadow: var(--shadow-lg);
+	/* One step lighter than the canvas, same surface family as the composer:
+	 * a panel should read as raised above the chat, not as more void. */
+	background: var(--graphite);
+}
+
+/* ── Top bar: title and model only ──────────────────────────────────────── */
+html.minimal .workspace {
+	grid-template-rows: 38px minmax(0, 1fr) auto auto auto;
+}
+html.minimal .topbar {
+	justify-content: flex-start;
+	gap: 10px;
+	padding: 0 10px;
+	border-bottom: 0;
+	background: transparent;
+}
+html.minimal .session-label,
+html.minimal .mode-field {
+	display: none;
+}
+html.minimal #permission-mode {
+	flex: none;
+	height: 30px;
+	padding: 0 6px 0 9px;
+	border: 1px solid var(--line);
+	border-radius: 9px;
+	background: transparent;
+	color: var(--muted);
+	font: 530 11px var(--font-ui);
+	cursor: pointer;
+	transition: background var(--duration-fast), color var(--duration-fast);
+}
+html.minimal #permission-mode:hover {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+html.minimal #permission-mode:focus-visible {
+	outline: 2px solid var(--signal, currentColor);
+	outline-offset: -2px;
+}
+html.minimal .session-title {
+	font-weight: 500;
+	font-size: var(--text-sm);
+	color: var(--muted);
+}
+html.minimal .session-model {
+	margin-left: auto;
+	font-size: var(--text-xs);
+	color: var(--muted);
+}
+
+/* ── Conversation: a centred reading column, no labels ──────────────────── */
+html.minimal .content-grid,
+html.minimal .content-grid.with-editor {
+	/* The editor is an overlay in minimal mode (below), not a column: the
+	 * chat keeps its full width whether or not a file is open. */
+	grid-template-columns: minmax(0, 1fr);
+}
+
+/* ── Editor: a right-hand drawer, not a full takeover (chat stays visible,
+ * the same shape as the file panel) ────────────────────────────────────── */
+html.minimal .editor-pane:not([hidden]) {
+	position: fixed;
+	z-index: 60;
+	top: 0;
+	bottom: 0;
+	right: var(--rail-width, 340px);
+	left: auto;
+	width: min(720px, 50vw);
+	box-shadow: var(--shadow-lg);
+	/* Same raised surface as the files panel; the code editor's own theme
+	 * still wins inside the actual CodeMirror host. */
+	background: var(--graphite);
+}
+/* Dim the chat behind it, same depth as the session/files drawers. Pointer
+ * events pass through so scrolling/clicking stays on the editor above it. */
+html.minimal .editor-pane:not([hidden])::before {
+	/* No z-index: it must stay behind the pane's real children (editor-tabs,
+	 * editor-host), which only DOM order guarantees once one of them gets a
+	 * stacking context of its own. */
+	content: "";
+	position: fixed;
+	inset: 0;
+	background: #00000066;
+	pointer-events: none;
+}
+html.minimal .thread-tabs {
+	display: none;
+}
+html.minimal .conversation {
+	padding: 16px clamp(14px, 4%, 40px) 24px;
+}
+html.minimal .messages,
+html.minimal .intro {
+	width: min(100%, 720px);
+	max-width: 720px;
+	margin-inline: auto;
+}
+html.minimal .messages {
+	gap: 22px;
+}
+html.minimal .message {
+	border-left: 0;
+	padding: 0;
+	font-size: 15px;
+	line-height: 1.7;
+}
+html.minimal .message.user::before,
+html.minimal .message.assistant::before {
+	display: none;
+}
+html.minimal .message.user {
+	justify-self: end;
+	max-width: 82%;
+	padding: 10px 16px;
+	border-radius: 18px;
+	background: var(--graphite);
+}
+html.minimal .empty-state .eyebrow,
+html.minimal .empty-state > p:not(.eyebrow) {
+	display: none;
+}
+html.minimal .empty-state {
+	text-align: center;
+	padding-top: 12vh;
+}
+
+/* ── Composer: one rounded box, centred ─────────────────────────────────── */
+html.minimal .composer {
+	width: min(720px, calc(100% - 28px));
+	margin: 0 auto 20px;
+	border: 1px solid var(--line);
+	border-radius: 16px;
+	background: var(--graphite);
+	box-shadow: none;
+}
+html.minimal .composer:focus-within {
+	border-color: color-mix(in srgb, var(--signal) 45%, var(--line));
+	box-shadow: none;
+}
+
+/* ── Welcome card: lighter, no heavy frame ──────────────────────────────── */
+html.minimal #onboarding > * {
+	box-shadow: var(--shadow-lg);
+}
+
+/* ── Status bar: hidden; model/workspace/ctx/mode live elsewhere
+ * (session-model in the top bar) or are not surfaced at all in minimal. ── */
+html.minimal .status-bar {
+	display: none;
+}
+
+/* ── Primary nav: New / Projects / Artifacts / Customize, flush rows like
+ * a plain sidebar. These relay onto the real controls (see the
+ * inline script in index.html) rather than duplicating their behaviour. ── */
+html.minimal .m-primary-nav {
+	display: grid;
+	/* left-panel's grid-template-rows gives this row 1fr (it has no
+	 * dedicated track of its own); without align-content:start the default
+	 * stretch spreads the leftover height BETWEEN the four rows instead of
+	 * leaving it below them, which is the "giant gaps" bug this fixes. */
+	align-content: start;
+	gap: 1px;
+	padding: 4px 10px 10px;
+}
+html.minimal .m-primary-item {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 5px 8px;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--m-side-ink);
+	font: 400 var(--text-md) var(--font-ui);
+	line-height: 1.3;
+	text-align: left;
+	cursor: pointer;
+}
+html.minimal .m-primary-item:hover {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+html.minimal .m-primary-icon {
+	display: inline-grid;
+	place-items: center;
+	width: 18px;
+	height: 18px;
+	flex: none;
+	color: var(--muted);
+	font-size: var(--text-md);
+	line-height: 1;
+}
+/* The old workspace path field and "Projects" summary are superseded by
+ * the New/Projects rows above; the Projects <details> itself stays in the
+ * document (the new row's click relays onto its real toggle), its list
+ * simply opens inline above the thread list instead of in a dropdown. */
+html.minimal .workspace-field,
+html.minimal .projects-summary {
+	display: none;
+}
+
+/* ── Run chain: "Thinking…" followed by one step per tool, joined by a thin
+ * vertical line (icon + short sentence), showing the run's progress. The markup is always present (app.js builds it from the
+ * ledger) but only minimal mode shows it; classic keeps the ledger panel. ── */
+.run-steps {
+	display: none;
+}
+html.minimal .run-steps {
+	display: grid;
+	gap: 9px;
+	flex-basis: 100%;
+	margin: 8px 0 0 7px;
+	padding: 2px 0 2px 16px;
+	border-left: 1px solid color-mix(in srgb, var(--muted) 45%, transparent);
+	list-style: none;
+}
+html.minimal .run-step {
+	color: var(--muted);
+	font-size: var(--text-sm);
+	line-height: 1.4;
+}
+html.minimal .run-step-row {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+html.minimal .run-step-row:hover {
+	color: var(--porcelain);
+}
+html.minimal .run-step-detail {
+	display: grid;
+	gap: 6px;
+	margin: 8px 0 4px;
+}
+html.minimal .run-step-detail pre {
+	margin: 0;
+	padding: 8px 10px;
+	max-height: 220px;
+	overflow: auto;
+	border-radius: var(--radius-sm);
+	background: var(--code);
+	color: var(--porcelain);
+	font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+html.minimal .run-step-detail .run-step-result {
+	color: var(--muted);
+}
+html.minimal .run-step-icon {
+	display: inline-grid;
+	place-items: center;
+	flex: none;
+	width: 15px;
+	height: 15px;
+	/* Sit on the vertical line: pull left by the list's padding + half the
+	 * icon, and paint the canvas colour so the line breaks behind the icon. */
+	margin-left: -24px;
+	background: var(--obsidian);
+	color: var(--muted);
+}
+html.minimal .run-step-icon svg {
+	width: 100%;
+	height: 100%;
+}
+html.minimal .run-step.running {
+	color: var(--porcelain);
+}
+html.minimal .run-step.running .run-step-icon {
+	color: var(--signal);
+}
+html.minimal .run-step.error,
+html.minimal .run-step.error .run-step-icon {
+	color: var(--fault);
+}
+/* The standalone chain block (used once the assistant is already streaming
+ * prose) is a minimal-mode surface only, same as the chain inside pending. */
+.message.run-chain {
+	display: none;
+}
+html.minimal .message.run-chain {
+	display: block;
+	border-left: 0;
+	padding: 0;
+}
+html.minimal .run-head {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	margin-bottom: 9px;
+	color: var(--muted);
+	font-size: var(--text-sm);
+	line-height: 1.4;
+}
+html.minimal .run-head .run-step-icon {
+	margin-left: 0;
+	background: none;
+}
+html.minimal .message.run-chain .run-steps {
+	margin-top: 0;
+	margin-left: 7px;
+}
+html.minimal .message.run-chain.live .run-head {
+	color: var(--porcelain);
+}
+
+/* Waiting for the first token: the same "✦ Thinking…" head the chain uses,
+ * not the old NAKATA tag, pulsing dots and timer. */
+.pending-star {
+	display: none;
+}
+html.minimal .message.pending::before,
+html.minimal .message.pending .thinking-dots,
+html.minimal .message.pending .thinking-time {
+	display: none;
+}
+html.minimal .message.pending .pending-star {
+	display: inline-grid;
+	margin-left: 0;
+	background: none;
+	color: var(--muted);
+}
+html.minimal .message.pending .thinking-label {
+	color: var(--muted);
+	font-size: var(--text-sm);
+}
+html.minimal .message.pending .thinking-label:not(:only-child)::after {
+	content: "…";
+}
+
+/* The activity ledger is the old classic surface; the chain above each answer
+ * replaces it. */
+html.minimal .activity-ledger {
+	display: none;
+}
+
+/* Files: calm list. No hidden entries, no icons, sans text, roomier rows. */
+html.minimal .tree-row.dotfile,
+html.minimal .tree-row .icon {
+	display: none;
+}
+html.minimal .tree-row {
+	padding: 6px 8px;
+	font: 500 var(--text-sm) / 1.35 var(--font-ui);
+	color: var(--porcelain);
+}
+html.minimal .tree-row .twist {
+	color: var(--muted);
+}
+html.minimal .tree-row:hover,
+html.minimal .tree-row.active {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+html.minimal .tree-row.tree-dir {
+	color: var(--porcelain);
+}
+
+/* ── Three surfaces, three tones (dark: sidebar #111111, chat #151515,
+ * right panel #191918). ──────────────────────────────────────────────── */
+html.minimal .left-panel {
+	background: var(--m-left);
+	border-right: 0;
+}
+html.minimal .workspace {
+	background: var(--m-center);
+}
+html.minimal .right-rail {
+	background: var(--m-right);
+	border-left: 0;
+}
+
+/* ── Left panel: navigation, sessions and account only ────────────────── */
+html.minimal .left-panel .new-thread {
+	display: none;
+}
+html.minimal .sidebar-foot {
+	gap: 10px;
+	padding: 10px 12px;
+	color: var(--porcelain);
+	font: 500 var(--text-sm) / 1.2 var(--font-ui);
+}
+html.minimal .sidebar-foot .status-dot,
+html.minimal .sidebar-foot .foot-sep,
+html.minimal #connection-label {
+	display: none;
+}
+html.minimal .sidebar-foot::before {
+	content: attr(data-initial);
+	display: inline-grid;
+	place-items: center;
+	flex: none;
+	width: 26px;
+	height: 26px;
+	border-radius: 50%;
+	background: var(--signal);
+	color: var(--m-on-accent);
+	font-weight: 600;
+}
+
+/* ── Right panel tabs: sentence case, no Timeline (a debugging trace) ──── */
+html.minimal .rail-tab {
+	font: 500 var(--text-sm) var(--font-ui);
+}
+html.minimal .rail-tab[data-rail-tab="timeline"] {
+	display: none;
+}
+
+/* ── Queue: no strip; queued prompts show as faded messages instead ───── */
+html.minimal .queue-chip {
+	display: none;
+}
+
+/* ── Thinking star moves, like the references ──────────────────────────── */
+@keyframes star-think {
+	0%, 100% { transform: scale(0.85) rotate(0deg); opacity: 0.55; }
+	50% { transform: scale(1.1) rotate(90deg); opacity: 1; }
+}
+html.minimal .message.pending .pending-star svg,
+html.minimal .message.run-chain.live .run-head .run-step-icon svg {
+	animation: star-think 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+	html.minimal .message.pending .pending-star svg,
+	html.minimal .message.run-chain.live .run-head .run-step-icon svg {
+		animation: none;
+	}
+}
+
+/* ── Settings and other forms: text must fit the dark surface ──────────── */
+html.minimal .panel-view :is(select, input, textarea, button) {
+	min-width: 0;
+	max-width: 100%;
+	font: var(--text-sm) / 1.35 var(--font-ui);
+	text-overflow: ellipsis;
+}
+
+/* ── Thin icon row under an answer (copy, try again) ───────────────────── */
+.msg-actions {
+	display: none;
+}
+html.minimal .msg-actions {
+	display: flex;
+	gap: 2px;
+	margin-top: 10px;
+}
+html.minimal .msg-action {
+	display: inline-grid;
+	place-items: center;
+	width: 30px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+}
+html.minimal .msg-action svg {
+	width: 17px;
+	height: 17px;
+}
+html.minimal .msg-action:hover {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+
+/* Session pin: a thin line icon, not the colour emoji. */
+html.minimal .session-pin {
+	display: inline-grid;
+	place-items: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	color: var(--muted);
+	filter: none;
+}
+html.minimal .session-pin svg {
+	width: 14px;
+	height: 14px;
+}
+html.minimal .session-pin:hover,
+html.minimal .session-pin.active {
+	color: var(--signal);
+}
+
+/* ── Thinking effort: a quiet pill next to the model, like "High ⌄" ────── */
+.effort-picker {
+	display: none;
+}
+html.minimal .effort-picker {
+	display: inline-block;
+	max-width: 96px;
+	padding: 5px 8px;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	color: var(--muted);
+	font: 500 var(--text-sm) var(--font-ui);
+	cursor: pointer;
+}
+html.minimal .effort-picker:hover {
+	background: var(--raised);
+	color: var(--porcelain);
+}
+
+/* ── "+" menu: icon-less rows, name then quiet hint, like the references ── */
+.plus-menu {
+	display: none;
+}
+html.minimal .plus-menu:not([hidden]) {
+	display: grid;
+	position: absolute;
+	z-index: 70;
+	left: 14px;
+	right: 14px;
+	bottom: calc(100% + 8px);
+	padding: 6px;
+	border: 1px solid var(--line);
+	border-radius: 16px;
+	background: var(--graphite);
+	box-shadow: var(--shadow-lg);
+}
+html.minimal .plus-item {
+	display: flex;
+	align-items: baseline;
+	gap: 12px;
+	padding: 9px 12px;
+	border: 0;
+	border-radius: 10px;
+	background: transparent;
+	color: var(--porcelain);
+	font: 500 var(--text-sm) var(--font-ui);
+	text-align: left;
+	cursor: pointer;
+}
+html.minimal .plus-item:hover {
+	background: var(--obsidian);
+}
+html.minimal .plus-hint {
+	color: var(--muted);
+	font-weight: 400;
+}
+html.minimal .composer {
+	position: relative;
+}
+
+/* ── Plan panel (top of the right rail) ───────────────────────────────── */
+.plan-card {
+	display: none;
+}
+html.minimal .right-rail:has(> .plan-card:not([hidden])) {
+	grid-template-rows: fit-content(38%) 40px minmax(0, 1fr);
+}
+html.minimal .plan-card:not([hidden]) {
+	display: block;
+	overflow: auto;
+	padding: 14px 16px;
+	border-bottom: 1px solid var(--line);
+}
+html.minimal .plan-head {
+	color: var(--porcelain);
+	font: 500 var(--text-sm) var(--font-ui);
+}
+html.minimal .plan-label {
+	margin: 14px 0 8px;
+	color: var(--muted);
+	font: 500 11px var(--font-ui);
+	letter-spacing: 0.04em;
+}
+html.minimal .plan-list {
+	display: grid;
+	gap: 10px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+html.minimal .plan-item {
+	color: var(--porcelain);
+	font: var(--text-sm) / 1.4 var(--font-ui);
+}
+html.minimal .plan-item.done {
+	color: var(--muted);
+	text-decoration: line-through;
+}
+html.minimal .plan-item.doing {
+	color: var(--signal);
+}
+
+html.minimal .account-text {
+	display: grid;
+	gap: 2px;
+	min-width: 0;
+}
+html.minimal #account-plan {
+	color: var(--muted);
+	font-weight: 400;
+}
+html.minimal #account-plan:not(:empty) {
+	display: block;
+}
+#account-plan {
+	display: none;
+}
+
+/* ── The chat floats: an inset rounded card between the two panels, the way
+ * which sets the centre area apart. The shell shows the sidebar
+ * tone around it. ─────────────────────────────────────────────────────── */
+html.minimal .shell {
+	background: var(--m-left);
+}
+html.minimal .workspace {
+	margin: 8px 0;
+	border: 1px solid var(--line);
+	border-radius: 14px;
+	overflow: hidden;
+	box-shadow: var(--m-shadow);
+}
+html.minimal .right-rail {
+	margin: 8px 8px 8px 0;
+	border-radius: 14px;
+	overflow: hidden;
+}
+html.minimal .left-resizer,
+html.minimal .rail-resizer {
+	background: transparent;
+}
+
+/* ── Left panel kept sparse: titles only ───────────────────────────────── */
+html.minimal .session-search,
+html.minimal .session-meta,
+html.minimal .session-expand,
+html.minimal .thread-list > .thread.active:first-child {
+	display: none;
+}
+html.minimal .session-group {
+	margin: 18px 0 6px;
+	padding: 0 8px;
+	color: var(--m-side-muted);
+	font: 400 var(--text-base) var(--font-ui);
+	text-transform: lowercase !important;
+}
+/* A group heading is also a rule: the eye needs a seam between Today and
+ * Yesterday, otherwise the whole column reads as one paragraph. */
+html.minimal:not(.ui-signature) .session-group {
+	margin-top: 14px;
+	padding-top: 11px;
+	border-top: 1px solid color-mix(in srgb, var(--m-side-muted) 26%, transparent);
+}
+html.minimal .session-group::first-letter {
+	text-transform: uppercase;
+}
+html.minimal .thread {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 0;
+	padding: 5px 10px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--m-side-ink);
+	font: 400 var(--text-md) / 1.3 var(--font-ui);
+}
+html.minimal .thread:hover,
+html.minimal .thread.active {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+html.minimal .thread > i {
+	display: none;
+}
+/* Hairline between session rows. Inset from both edges so the hover pill
+ * still reads as a pill, and skipped above the first row of each group. */
+html.minimal:not(.ui-signature) .session-thread {
+	position: relative;
+}
+html.minimal:not(.ui-signature) .session-thread + .session-thread::before {
+	content: "";
+	position: absolute;
+	top: 0;
+	left: 10px;
+	right: 10px;
+	height: 1px;
+	background: color-mix(in srgb, var(--m-side-muted) 24%, transparent);
+	pointer-events: none;
+}
+html.minimal .session-snippet {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+/* styles.css sizes the title at --text-xs with higher specificity; the row
+ * sets the sidebar size, so the title inherits it. */
+html.minimal .session-thread .session-snippet {
+	font-size: inherit;
+}
+html.minimal .session-actions {
+	display: none;
+	margin-left: auto;
+}
+html.minimal .thread:hover .session-actions {
+	display: inline-flex;
+}
+
+/* ── Plan card close ───────────────────────────────────────────────────── */
+html.minimal .plan-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+}
+html.minimal .plan-close {
+	padding: 0 6px;
+	border: 0;
+	background: none;
+	color: var(--muted);
+	font-size: 18px;
+	line-height: 1;
+	cursor: pointer;
+}
+html.minimal .plan-close:hover {
+	color: var(--porcelain);
+}
+
+html.minimal .m-primary-icon svg {
+	width: 17px;
+	height: 17px;
+}
+
+/* ── Files: just the tree. No search box, no path header. ──────────────── */
+html.minimal .file-search {
+	display: none;
+}
+html.minimal .explorer-head {
+	display: none;
+}
+html.minimal .rail-tab[data-rail-tab="git"] {
+	display: none;
+}
+
+/* ── Session "⋮" menu: one quiet button instead of tiny pin/×/⌄ icons ──── */
+.session-more,
+.session-menu {
+	display: none;
+}
+html.minimal .thread {
+	position: relative;
+}
+html.minimal .thread .session-more {
+	display: none;
+	position: absolute;
+	right: 6px;
+	top: 50%;
+	transform: translateY(-50%);
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+}
+html.minimal .thread .session-more svg {
+	width: 16px;
+	height: 16px;
+	margin: auto;
+}
+html.minimal .thread:hover .session-more,
+html.minimal .thread.active .session-more {
+	display: grid;
+	place-items: center;
+}
+html.minimal .thread .session-more:hover {
+	background: var(--obsidian);
+	color: var(--porcelain);
+}
+html.minimal .thread:hover .session-actions {
+	display: none;
+}
+html.minimal .session-menu {
+	display: grid;
+	position: fixed;
+	z-index: 90;
+	min-width: 170px;
+	padding: 6px;
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	background: var(--graphite);
+	box-shadow: var(--shadow-lg);
+}
+html.minimal .session-menu-item {
+	padding: 8px 12px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--porcelain);
+	font: 400 var(--text-sm) var(--font-ui);
+	text-align: left;
+	cursor: pointer;
+}
+html.minimal .session-menu-item:hover {
+	background: var(--obsidian);
+}
+html.minimal .session-menu-item.danger {
+	color: var(--m-danger);
+}
+
+/* ── Account menu (sidebar foot) ───────────────────────────────────────── */
+.account-menu {
+	display: none;
+}
+html.minimal .sidebar-foot {
+	cursor: pointer;
+}
+html.minimal .sidebar-foot:hover {
+	background: var(--graphite);
+	border-radius: 10px;
+}
+html.minimal .account-menu {
+	display: grid;
+	position: fixed;
+	z-index: 90;
+	min-width: 220px;
+	padding: 6px;
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	background: var(--graphite);
+	box-shadow: var(--shadow-lg);
+}
+html.minimal .account-menu-head {
+	padding: 8px 12px 10px;
+	border-bottom: 1px solid var(--line);
+	margin-bottom: 4px;
+	color: var(--muted);
+	font: 400 var(--text-sm) var(--font-ui);
+}
+html.minimal .account-menu-item {
+	padding: 8px 12px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--porcelain);
+	font: 400 var(--text-sm) var(--font-ui);
+	text-align: left;
+	cursor: pointer;
+}
+html.minimal .account-menu-item:hover {
+	background: var(--obsidian);
+}
+html.minimal .account-menu-item.danger {
+	color: var(--m-danger);
+}
+html.minimal .account-name-editor {
+	display: grid;
+	gap: 12px;
+	padding: 10px;
+	min-width: 210px;
+}
+html.minimal .account-name-editor label {
+	display: grid;
+	gap: 8px;
+	color: var(--porcelain);
+	font: 500 var(--text-sm) var(--font-ui);
+}
+html.minimal .account-name-input {
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 36px;
+	padding: 8px 10px;
+	border-radius: 8px;
+	border: 1px solid var(--line);
+	background: var(--obsidian);
+	color: var(--porcelain);
+	font: 500 var(--text-sm) var(--font-ui);
+}
+html.minimal .account-name-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+}
+html.minimal .account-name-actions button {
+	min-height: 32px;
+	padding: 6px 12px;
+	border-radius: 8px;
+	border: 1px solid var(--line);
+	background: var(--obsidian);
+	color: var(--porcelain);
+}
+html.minimal .account-name-actions button[type="submit"] {
+	background: var(--signal);
+	border-color: var(--signal);
+	color: var(--m-on-accent);
+}
+html.minimal .account-usage {
+	padding: 6px 12px 8px;
+	border-bottom: 1px solid var(--line);
+	margin-bottom: 4px;
+	display: grid;
+	gap: 3px;
+}
+html.minimal .account-usage-row {
+	display: flex;
+	justify-content: space-between;
+	gap: 16px;
+	font: 400 var(--text-sm) var(--font-ui);
+}
+html.minimal .account-usage-key {
+	color: var(--muted);
+}
+html.minimal .account-usage-val {
+	color: var(--porcelain);
+	font-variant-numeric: tabular-nums;
+}
+
+/* The sessions panel was a fixed 5-row grid; with its extra rows hidden the
+ * list and the account foot slid up a row each, leaving the gap at the bottom.
+ * A column keeps the list growing and the foot pinned to the bottom. */
+html.minimal #sessions-view {
+	display: flex;
+	flex-direction: column;
+	gap: 0;
+}
+html.minimal #sessions-view:not([hidden]) {
+	display: flex;
+}
+html.minimal #sessions-view .thread-list {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+}
+html.minimal #sessions-view .sidebar-foot {
+	flex: none;
+	margin-top: auto;
+}
+
+/* Long titles must truncate inside the panel, never spill past it. */
+html.minimal .thread-list,
+html.minimal #session-groups,
+html.minimal .session-group-list {
+	min-width: 0;
+	overflow-x: hidden;
+}
+html.minimal .thread {
+	min-width: 0;
+	width: 100%;
+	box-sizing: border-box;
+}
+html.minimal .session-snippet {
+	flex: 1 1 auto;
+	min-width: 0;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	padding-right: 22px;
+}
+
+/* left-panel is declared as two rows but minimal puts three children in it
+ * (wordmark, quick nav, sessions); the 1fr row landed on the quick nav and
+ * pushed the session list to the bottom. */
+html.minimal .left-panel {
+	grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+/* Grid items default to min-width:auto, so the session section grew to its
+ * longest title and spilled under the chat card. Clamp it to the column. */
+html.minimal .left-panel {
+	overflow: hidden;
+}
+html.minimal .left-panel > *,
+html.minimal #sessions-view,
+html.minimal #sessions-view > * {
+	min-width: 0;
+	max-width: 100%;
+}
+
+/* A divider above the account row so it reads as its own footer. */
+html.minimal #sessions-view .sidebar-foot {
+	border-top: 1px solid var(--line);
+	padding-top: 12px;
+	margin-top: 8px;
+}
+
+/* Panel labels and values in the quiet sans, sentence case. */
+html.minimal .panel-view :not(pre):not(code):not(input) {
+	font-family: var(--font-ui);
+	letter-spacing: normal;
+}
+html.minimal .panel-view :is(.panel-head, label, dt, .rail-index) {
+	font-size: var(--text-sm);
+	font-weight: 500;
+}
+
+/* The labels are written in capitals in the markup; show them as sentence case
+ * ("DEFAULT MODEL" -> "Default model"). */
+html.minimal .panel-view label,
+html.minimal .panel-view .panel-head > *,
+html.minimal .rail-tab,
+html.minimal .panel-view h3,
+html.minimal .panel-view h4 {
+	text-transform: lowercase !important;
+}
+html.minimal .panel-view label,
+html.minimal .panel-view .panel-head > * {
+	display: block;
+}
+html.minimal .panel-view label::first-letter,
+html.minimal .panel-view .panel-head > *::first-letter,
+html.minimal .rail-tab::first-letter,
+html.minimal .panel-view h3::first-letter,
+html.minimal .panel-view h4::first-letter {
+	text-transform: uppercase;
+}
+
+/* Setting labels, info keys and section titles ("PROVIDERS") in sentence case.
+ * Provider/tool NAMES are left exactly as written (DeepSeek stays DeepSeek). */
+html.minimal .setting-row > span,
+html.minimal .settings-info dt,
+html.minimal .settings-section-head > span:first-child {
+	display: block;
+	text-transform: lowercase !important;
+}
+html.minimal .setting-row > span::first-letter,
+html.minimal .settings-info dt::first-letter,
+html.minimal .settings-section-head > span:first-child::first-letter {
+	text-transform: uppercase;
+}
+
+/* The thread title doubles as the actions button, with a quiet chevron. */
+html.minimal .session-title {
+	cursor: pointer;
+	border-radius: 6px;
+	padding: 2px 6px;
+	margin-left: -6px;
+}
+html.minimal .session-title::after {
+	content: "⌄";
+	margin-left: 6px;
+	color: var(--muted);
+}
+html.minimal .session-title:hover {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+
+/* Right panel: Preview first, then Files and Terminal. */
+html.minimal .rail-tabs {
+	display: flex;
+}
+html.minimal .rail-tab {
+	flex: 1;
+}
+html.minimal .rail-tab[data-rail-tab="preview"] {
+	order: -1;
+}
+
+/* A prompt waiting behind the running task: in the chat right away, quiet. */
+html.minimal .message.user.queued {
+	opacity: 0.55;
+}
+html.minimal .message.user.queued::after {
+	content: "Queued";
+	display: block;
+	margin-top: 4px;
+	color: var(--muted);
+	font-size: var(--text-xs);
+}
+
+/* The label rules above must not revive the hidden workspace field. */
+html.minimal .workspace-field {
+	display: none !important;
+}
+
+/* ── Inline diff under an edit step: numbered gutter, +/- sign, tinted rows ── */
+html.minimal .diff-card {
+	--diff-add-bg: color-mix(in srgb, #3fb950 16%, transparent);
+	--diff-add-fg: #7ee2a0;
+	--diff-del-bg: color-mix(in srgb, #f85149 16%, transparent);
+	--diff-del-fg: #ffa198;
+	/* Long code lines scroll inside the body; the card never widens the chat. */
+	min-width: 0;
+	max-width: 100%;
+	margin: 6px 0 4px;
+	overflow: hidden;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-sm);
+	background: var(--code);
+	color: var(--porcelain);
+}
+html.minimal[data-theme="light"] .diff-card {
+	--diff-add-bg: color-mix(in srgb, #1a7f37 12%, transparent);
+	--diff-add-fg: #116329;
+	--diff-del-bg: color-mix(in srgb, #cf222e 11%, transparent);
+	--diff-del-fg: #a40e26;
+}
+html.minimal .diff-card-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--line);
+	font-size: 12px;
+}
+html.minimal .diff-card-path {
+	overflow: hidden;
+	color: var(--porcelain);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+html.minimal .diff-card-stats {
+	display: flex;
+	flex: none;
+	gap: 8px;
+	font-variant-numeric: tabular-nums;
+}
+html.minimal .diff-plus {
+	color: var(--diff-add-fg);
+}
+html.minimal .diff-minus {
+	color: var(--diff-del-fg);
+}
+html.minimal .diff-card-body {
+	max-height: 420px;
+	overflow: auto;
+	padding: 4px 0;
+	font: 12px/1.55 "SF Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+html.minimal .diff-row {
+	display: grid;
+	grid-template-columns: 4.5ch 2ch 1fr;
+	min-width: max-content;
+	padding-right: 10px;
+	white-space: pre;
+}
+html.minimal .diff-row.add {
+	background: var(--diff-add-bg);
+	color: var(--diff-add-fg);
+}
+html.minimal .diff-row.remove {
+	background: var(--diff-del-bg);
+	color: var(--diff-del-fg);
+}
+html.minimal .diff-row.equal {
+	color: var(--muted);
+}
+html.minimal .diff-row.gap {
+	display: block;
+	padding-left: 6.5ch;
+	color: var(--muted);
+}
+html.minimal .diff-num {
+	padding-right: 1ch;
+	color: var(--muted);
+	opacity: 0.7;
+	text-align: right;
+	user-select: none;
+}
+html.minimal .diff-sign {
+	user-select: none;
+}
+html.minimal .diff-card-more {
+	display: block;
+	width: 100%;
+	padding: 5px 10px;
+	border: 0;
+	border-top: 1px solid var(--line);
+	background: none;
+	color: var(--muted);
+	font: inherit;
+	font-size: 12px;
+	text-align: left;
+	cursor: pointer;
+}
+html.minimal .diff-card-more:hover {
+	color: var(--porcelain);
+}
+html.minimal .run-steps {
+	grid-template-columns: minmax(0, 1fr);
+	min-width: 0;
+}
+html.minimal .run-step {
+	min-width: 0;
+}
+
+/* ── Attachment chips: image thumbnails in the composer and in sent messages ── */
+.attach-chip.has-thumb {
+	padding-left: 4px;
+}
+.attach-thumb {
+	width: 28px;
+	height: 28px;
+	border-radius: 6px;
+	object-fit: cover;
+}
+.message-attachments {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 8px;
+}
+.message-attachments .attach-chip.has-thumb {
+	padding: 4px;
+	border-radius: 10px;
+}
+.message-attachments .attach-chip.has-thumb .attach-name {
+	display: none;
+}
+.message-attachments .attach-thumb {
+	width: auto;
+	max-width: 240px;
+	height: auto;
+	max-height: 180px;
+}
+
+/* Composer usage button: a ring filled to the context percentage. */
+html.minimal .composer-usage {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 8px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--muted);
+	font: 400 var(--text-sm) var(--font-ui);
+	font-variant-numeric: tabular-nums;
+	cursor: pointer;
+}
+html.minimal .composer-usage:hover,
+html.minimal .composer-usage[aria-expanded="true"] {
+	background: var(--obsidian);
+	color: var(--porcelain);
+}
+html.minimal .composer-usage-ring {
+	--pct: 0;
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	background: conic-gradient(var(--signal) calc(var(--pct) * 1%), var(--line) 0);
+	-webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.5px));
+	mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.5px));
+}
+html.minimal .composer-usage { --pct: 0; }
+html.minimal .composer-usage .composer-usage-ring { --pct: inherit; }
+html.minimal .usage-popover {
+	position: fixed;
+	z-index: 60;
+	min-width: 240px;
+	padding: 6px 0;
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	background: var(--graphite, var(--obsidian));
+	box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+html.minimal .usage-popover-head {
+	padding: 8px 12px 8px;
+	border-bottom: 1px solid var(--line);
+	color: var(--muted);
+	font: 400 var(--text-sm) var(--font-ui);
+}
+
+body:not([data-mode="chat"]) .chat-only { display: none !important; }
+body[data-mode="chat"] .code-only,
+body[data-mode="chat"] #right-rail,
+body[data-mode="chat"] #rail-resizer,
+body[data-mode="chat"] #editor-pane,
+body[data-mode="chat"] #activity-ledger,
+body[data-mode="chat"] #workspace-nav,
+body[data-mode="chat"] #sb-workspace,
+body[data-mode="chat"] #sb-workspace + .sb-sep,
+body[data-mode="chat"] #sb-diff,
+body[data-mode="chat"] #sb-diff-sep { display: none !important; }
+
+.app-switch { display: inline-flex; flex: none; gap: 2px; padding: 2px; border: 1px solid var(--line, #333); border-radius: 9px; }
+.app-switch button { min-height: 24px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font: 530 11px var(--font-ui); cursor: pointer; transition: background var(--duration-fast), color var(--duration-fast); }
+.app-switch button:hover { color: var(--porcelain); }
+.app-switch button.active { background: var(--graphite, #222); color: var(--porcelain); cursor: default; }
+.app-switch button:focus-visible { outline: 2px solid var(--signal, currentColor); outline-offset: -2px; }
+body[data-mode="chat"] .mode-field,
+body[data-mode="chat"] #permission-mode { display: none !important; }
+
+.model-menu { position: fixed; z-index: 60; width: 320px; max-height: 360px; display: flex; flex-direction: column; background: var(--graphite, #1b1b1b); border: 1px solid var(--line, #333); border-radius: 10px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); overflow: hidden; }
+.model-menu[hidden] { display: none; }
+.model-search { margin: 8px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line, #333); background: transparent; color: inherit; font: inherit; }
+.model-menu-list { overflow-y: auto; padding: 0 4px 6px; }
+.model-menu-heading { padding: 6px 10px 2px; font-size: 11px; opacity: 0.55; text-transform: uppercase; letter-spacing: 0.06em; }
+.model-menu-item { display: block; width: 100%; text-align: left; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.model-menu-item:hover, .model-menu-item.active { background: rgba(255, 255, 255, 0.08); }
+.model-menu-empty { padding: 12px 10px; opacity: 0.6; }
+
+.scheduled-box { margin: 24px auto 0; max-width: 520px; text-align: left; }
+.scheduled-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.55; margin: 0 0 6px; }
+.scheduled-row { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--line, #333); }
+.scheduled-text { min-width: 0; }
+.scheduled-detail { font-size: 12px; opacity: 0.6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scheduled-cancel { background: transparent; color: inherit; border: 1px solid var(--line, #333); border-radius: 6px; padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer; opacity: 0.8; }
+.scheduled-hint { font-size: 12px; opacity: 0.5; margin: 8px 0 0; }
+
+.toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 70; max-width: 80vw; padding: 8px 16px; border-radius: 10px; background: var(--graphite, #1b1b1b); border: 1px solid var(--line, #333); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); font-size: 13px; }
+.toast[hidden] { display: none; }
+
+html.minimal .composer .send-area .mic-button {
+	display: inline-grid;
+	place-items: center;
+	border: 0;
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+	transition: background var(--duration-fast), color var(--duration-fast);
+}
+html.minimal .composer .send-area .mic-button[hidden] {
+	display: none;
+}
+html.minimal .composer .send-area .mic-button:hover,
+html.minimal .composer .send-area .mic-button[aria-pressed="true"] {
+	background: var(--graphite);
+	color: var(--porcelain);
+}
+html.minimal .composer .send-area .mic-button[aria-pressed="true"] svg {
+	animation: mic-listening 1.2s ease-in-out infinite;
+}
+@keyframes mic-listening {
+	50% { opacity: 0.45; }
+}
+/* Voice conversation shares .mic-button. Its pressed state stays lit for the
+ * whole hands-free session, so only pulse while actually listening/speaking. */
+html.minimal .composer .send-area #voice-button[aria-pressed="true"] svg {
+	animation: none;
+}
+html.minimal .composer .send-area #voice-button.listening,
+html.minimal .composer .send-area #voice-button.speaking {
+	background: var(--graphite);
+	color: var(--muted);
+}
+html.minimal .composer .send-area #voice-button.listening svg,
+html.minimal .composer .send-area #voice-button.speaking svg {
+	animation: mic-listening 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+	html.minimal .composer .send-area .mic-button[aria-pressed="true"] svg,
+	html.minimal .composer .send-area #voice-button.listening svg,
+	html.minimal .composer .send-area #voice-button.speaking svg { animation: none; }
+}

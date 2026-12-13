@@ -1,0 +1,215 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.5.6/schema.json",
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"files": {
+		"includes": [
+			"src/tui/**/*.ts",
+			"src/tui/**/*.tsx",
+			"src/tui2/**/*.ts",
+			"src/tui2/**/*.tsx",
+			"src/tui3/**/*.ts",
+			"src/advisor/**/*.ts",
+			"src/control-loop/**/*.ts",
+			"src/evolution-lab/**/*.ts",
+			"src/evolution-candidate/**/*.ts",
+			"src/commands/builtin/evolve*.ts",
+			"src/agent-mcp/**/*.ts",
+			"src/safety/subagent-delegation-guard.ts",
+			"src/safety/subagent-delegation-guard.test.ts",
+			"src/safety/catalog-guard.ts",
+			"src/safety/shell-deobfuscate.ts",
+			"src/safety/shell-obfuscation-and-fp.test.ts",
+			"src/safety/mcp-protocol-guard.ts",
+			"src/safety/mcp-protocol-guard.test.ts",
+			"src/safety/webhook-beacon-eval-guard.ts",
+			"src/safety/webhook-beacon-eval-guard.test.ts",
+			"src/safety/trojan-terminal-guard.ts",
+			"src/safety/trojan-terminal-guard.test.ts",
+			"src/safety/memory-rag-guard.ts",
+			"src/safety/memory-rag-posture.test.ts",
+			"src/safety/keychain-cloud-iam-tls-guard.ts",
+			"src/safety/keychain-cloud-iam-tls-guard.test.ts",
+			"src/safety/debugger-ptrace-kernel-guard.ts",
+			"src/safety/debugger-ptrace-kernel-guard.test.ts",
+			"src/safety/archive-ipc-device-guard.ts",
+			"src/safety/archive-ipc-device-guard.test.ts",
+			"src/safety/git-vcs-ext-submodule-guard.ts",
+			"src/safety/git-vcs-ext-submodule-guard.test.ts",
+			"src/safety/inspector-extension-hw-device-guard.ts",
+			"src/safety/inspector-extension-hw-device-guard.test.ts",
+			"src/safety/firmware-boot-keychain-guard.ts",
+			"src/safety/firmware-boot-keychain-guard.test.ts",
+			"src/safety/cicd-publish-release-guard.ts",
+			"src/safety/cicd-publish-release-guard.test.ts",
+			"src/safety/k8s-rbac-workload-guard.ts",
+			"src/safety/k8s-rbac-workload-guard.test.ts",
+			"src/safety/cloud-iam-sts-secret-guard.ts",
+			"src/safety/cloud-iam-sts-secret-guard.test.ts",
+			"src/safety/container-oci-supplychain-guard.ts",
+			"src/safety/container-oci-supplychain-guard.test.ts",
+			"src/safety/iac-state-kms-drift-guard.ts",
+			"src/safety/iac-state-kms-drift-guard.test.ts",
+			"src/safety/servicemesh-mtls-netpol-guard.ts",
+			"src/safety/servicemesh-mtls-netpol-guard.test.ts",
+			"src/safety/pki-cert-dnssec-guard.ts",
+			"src/safety/pki-cert-dnssec-guard.test.ts",
+			"src/safety/broker-queue-cache-guard.ts",
+			"src/safety/broker-queue-cache-guard.test.ts",
+			"src/safety/observability-otel-siem-guard.ts",
+			"src/safety/observability-otel-siem-guard.test.ts",
+			"src/safety/secret-manager-vault-hsm-guard.ts",
+			"src/safety/secret-manager-vault-hsm-guard.test.ts",
+			"src/safety/identity-sso-oauth-saml-guard.ts",
+			"src/safety/identity-sso-oauth-saml-guard.test.ts",
+			"src/safety/apigw-waf-cdn-ratelimit-guard.ts",
+			"src/safety/apigw-waf-cdn-ratelimit-guard.test.ts",
+			"src/safety/datawarehouse-lakehouse-etl-guard.ts",
+			"src/safety/datawarehouse-lakehouse-etl-guard.test.ts",
+			"src/safety/gpu-ml-cluster-featurestore-guard.ts",
+			"src/safety/gpu-ml-cluster-featurestore-guard.test.ts",
+			"src/safety/serverless-faas-edgeworker-guard.ts",
+			"src/safety/serverless-faas-edgeworker-guard.test.ts",
+			"src/safety/backup-dr-replication-guard.ts",
+			"src/safety/backup-dr-replication-guard.test.ts",
+			"src/safety/spooler-mail-radio-guard.ts",
+			"src/safety/spooler-mail-radio-guard.test.ts",
+			"src/safety/netmount-kerberos-socket-guard.ts",
+			"src/safety/netmount-kerberos-socket-guard.test.ts",
+			"src/safety/pam-linker-capability-privilege-guard.ts",
+			"src/safety/pam-linker-capability-privilege-guard.test.ts",
+			"src/safety/signature-confinement-wasi-guard.ts",
+			"src/safety/signature-confinement-wasi-guard.test.ts",
+			"src/safety/proxy-hosts-sslkeylog-guard.ts",
+			"src/safety/proxy-hosts-sslkeylog-guard.test.ts",
+			"src/safety/ml-artifact-binary-dropper-guard.ts",
+			"src/safety/ml-artifact-binary-dropper-guard.test.ts",
+			"src/safety/imds-service-mesh-lateral-guard.ts",
+			"src/safety/imds-service-mesh-lateral-guard.test.ts",
+			"src/safety/log-tamper-defense-evasion-guard.ts",
+			"src/safety/log-tamper-defense-evasion-guard.test.ts",
+			"src/safety/desktop-privacy-gui-guard.ts",
+			"src/safety/desktop-privacy-gui-guard.test.ts",
+			"src/safety/tunnel-listener-exfil-guard.ts",
+			"src/safety/tunnel-listener-exfil-guard.test.ts",
+			"src/safety/host-persistence-backdoor-guard.ts",
+			"src/safety/host-persistence-backdoor-guard.test.ts",
+			"src/safety/container-k8s-runtime-guard.ts",
+			"src/safety/container-k8s-runtime-guard.test.ts",
+			"src/safety/supply-chain-install-guard.ts",
+			"src/safety/supply-chain-install-guard.test.ts",
+			"src/safety/browser-cdp-guard.ts",
+			"src/safety/browser-cdp-guard.test.ts",
+			"src/safety/sql-db-sink-guard.ts",
+			"src/safety/sql-db-sink-guard.test.ts",
+			"src/safety/cloud-iac-guard.ts",
+			"src/safety/cloud-iac-guard.test.ts",
+			"src/safety/control-plane-guard.ts",
+			"src/safety/control-plane-guard.test.ts",
+			"src/safety/ssrf-guard.ts",
+			"src/safety/isolation-policy-loader.ts",
+			"src/safety/isolation-policy-loader.test.ts",
+			"src/safety/supply-chain-guard.ts",
+			"src/safety/supply-chain-guard.test.ts",
+			"src/safety/path-egress-guard.ts",
+			"src/safety/path-egress-guard.test.ts",
+			"src/safety/ssrf-wire-isolation.test.ts",
+			"src/peer-mcp/**/*.ts",
+			"src/peer-activity/**/*.ts",
+			"src/evolution-lab/**/*.ts",
+			"src/evolution-candidate/**/*.ts",
+			"src/commands/builtin/evolve*.ts",
+			"src/**/*.ts",
+			"src/**/*.tsx",
+			"scripts/**/*.ts",
+			"bin/**/*.ts"
+		]
+	},
+	"formatter": {
+		"enabled": false
+	},
+	"assist": {
+		"actions": {
+			"source": {
+				"organizeImports": "off"
+			}
+		}
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "none",
+			"correctness": {
+				"noUnusedVariables": "error",
+				"noUnusedImports": "error",
+				"noUndeclaredVariables": "error",
+				"noConstantCondition": "error",
+				"noGlobalObjectCalls": "error",
+				"noInvalidBuiltinInstantiation": "error",
+				"noSelfAssign": "error",
+				"noSwitchDeclarations": "error"
+			},
+			"security": {
+				"noGlobalEval": "error"
+			},
+			"suspicious": {
+				"noDoubleEquals": "error",
+				"noDuplicateParameters": "error",
+				"noDuplicateObjectKeys": "error",
+				"noDuplicateCase": "error",
+				"noSelfCompare": "error",
+				"noShadowRestrictedNames": "error"
+			},
+			"style": {
+				"useConst": "error",
+				"useTemplate": "off"
+			},
+			"complexity": {
+				"noUselessCatch": "warn",
+				"noUselessThisAlias": "warn",
+				"noUselessLoneBlockStatements": "warn"
+			}
+		}
+	},
+	"overrides": [
+		{
+			"includes": [
+				"src/tui/**/*.ts",
+				"src/tui/**/*.tsx",
+				"src/tui2/**/*.ts",
+				"src/tui2/**/*.tsx",
+				"src/tui3/**/*.ts",
+				"src/advisor/**/*.ts",
+				"src/commands/builtin/evolve*.ts",
+				"src/agent-mcp/**/*.ts",
+				"src/peer-mcp/**/*.ts",
+				"src/peer-activity/**/*.ts",
+				"scripts/**/*.ts",
+				"bin/**/*.ts"
+			],
+			"assist": {
+				"actions": {
+					"source": {
+						"organizeImports": "on"
+					}
+				}
+			},
+			"linter": {
+				"rules": {
+					"style": {
+						"useTemplate": "warn"
+					}
+				}
+			}
+		}
+	],
+	"javascript": {
+		"formatter": {
+			"quoteStyle": "double"
+		},
+		"globals": ["Bun"]
+	}
+}

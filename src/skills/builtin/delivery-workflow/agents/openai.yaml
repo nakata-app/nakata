@@ -1,0 +1,4 @@
+interface:
+  display_name: "Delivery Workflow"
+  short_description: "Disciplined delivery for substantial code changes"
+  default_prompt: "Use $delivery-workflow to implement this substantial code change with tests and verification."

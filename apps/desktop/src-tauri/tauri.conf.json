@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Nakata",
+  "version": "0.1.34",
+  "identifier": "com.nakata.desktop",
+  "build": {
+    "beforeBuildCommand": "bun run frontend:build",
+    "beforeDevCommand": "bun run frontend:build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Nakata",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 880,
+        "minHeight": 620,
+        "resizable": true,
+        "visible": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 20,
+          "y": 22
+        }
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' https://nakata.app https://www.nakata.app; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob: https://upload.wikimedia.org https://thumb.wikimedia.org https://refs.nakata.app https://nakata.app; frame-src 'self' http: https:; media-src 'self' http: https: blob:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "externalBin": [
+      "binaries/nakata",
+      "binaries/rg"
+    ],
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "Verified AI coding workspace",
+    "macOS": {
+      "signingIdentity": null,
+      "entitlements": "Entitlements.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQxNkZCRTJFODdGRDFDNjUKUldSbEhQMkhMcjV2UWVGVktoOHZkaUNFWnBpemlwcVBYSG9qeTVYUW0zUjFzQ1lYUEZmaEw0cjgK",
+      "endpoints": []
+    }
+  }
+}

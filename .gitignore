@@ -1,0 +1,107 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+bun.lockb
+# Python bytecode / caches — never commit compiled .pyc
+__pycache__/
+*.pyc
+*.pyo
+.python-version
+# `bun run build` output (standalone binary, ~60MB)
+/svelka
+# installed binary copy (~70MB, build artefact, never commit)
+/svelka.real
+# ad-hoc compiled test binary (bun build --compile output, ~70MB)
+/svelka-test
+# Secrets / vendor keys, never commit (IP + license chain)
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+**/keys/
+license-signing-key*
+# Local MCP server config (machine-specific absolute paths; not part of the product)
+.mcp.json
+node_modules
+# npm artifact: this is a bun project (bun.lock, packageManager=bun); a stray
+# npm install writes package-lock.json. Keep it out of git.
+package-lock.json
+# Runtime state dirs (per-run scratch, not source): loop checkpoints, metis blobs/sessions/tasks
+.svelka/
+.metis/
+
+# Local research/scratch artifacts (not svelka product source; none reference svelka)
+/httpbin-pentest-report.md
+/jailbreak-technique-taxonomy.md
+/scripts/ab-benchmark.ts
+HANDOFF.md
+# Codex/android conformance staging (separate project, not svelka source)
+/staging/
+/*.patch
+
+# Generated product artifacts
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/binaries/
+/apps/desktop/src-tauri/gen/schemas/
+/extensions/vscode/*.vsix
+/npm/bin/
+
+# multi-CLI harness artifacts
+cli-harness-results/
+
+# marketing render scratch (frame dumps, intermediate mp4 versions)
+marketing/cli-promo/*_frames/
+marketing/cli-promo/design-scene/
+marketing/cli-promo/features-scene/
+marketing/cli-promo/image-scene/
+marketing/cli-promo/login-scene/
+marketing/cli-promo/security-scene/
+marketing/cli-promo/wa-scene/
+marketing/cli-promo/final/
+marketing/cli-promo/concat_list.txt
+marketing/cli-promo/cli-demo-candidate.mp4
+marketing/cli-promo/eagle-clip.mp4
+marketing/cli-promo/prompt-scene.mp4
+marketing/cli-promo/video-beat.mp4
+
+# Marketing image/video work: large binaries that belong on disk, not in git
+# history. A single avatar round is ~100 MB and the repo already carries
+# 167 MB of earlier renders; keeping new ones out stops the bleed. Existing
+# tracked files are left alone on purpose (removing them would not shrink
+# history anyway, and they are still referenced).
+marketing/avatar/
+marketing/**/*.png
+marketing/**/*.jpg
+marketing/**/*.jpeg
+marketing/**/*.webp
+marketing/**/*.mp4
+marketing/**/*.gif
+
+# Playwright MCP scratch output. addMcpServer now pins --output-dir to
+# ~/.svelka so this should never appear in cwd again; kept as a defence-in-depth
+# net in case a browser session runs with an older/hand-written config.
+.playwright-mcp/
+
+# svelka-lab: Instagram/Archillect hobi projesi (ayri proje, svelka degil)
+/svelka-lab-live/
+
+# WIP ispat kanitlari (before/after, diff.patch, render-proof.ts): is biter
+# bitmez eskir, git tarihine girmemeli.
+.proof-*/
+/apps/workbench/src-tauri/target/
+/apps/workbench/src-tauri/gen/schemas/
+/apps/workbench/dist/
+/reference/
+tanitim/kuyruk/
+tanitim/gitti/
+tanitim/ledger.jsonl
+
+# Local operational state: keep bytes on disk, never distribute as app source.
+/.opencode/
+# Archillect queue state; its scripts and reference archive remain versioned.
+.nakata/swarm/
+
+# Local Enterprise Security test evidence; retain on machine, not in source history.
+/artifacts/enterprise-test-lab/

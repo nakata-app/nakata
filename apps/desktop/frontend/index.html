@@ -1,0 +1,1499 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Nakata</title>
+		<link rel="stylesheet" href="styles.css" />
+		<link rel="stylesheet" href="brand.css" />
+		<link rel="stylesheet" href="minimal.css" />
+		<link rel="stylesheet" href="multi-agent.css" />
+		<link rel="stylesheet" href="swarm.css" />
+		<link rel="stylesheet" href="focus-studio.css" />
+		<link rel="stylesheet" href="theme-grey.css" />
+		<link rel="stylesheet" href="reading.css" />
+		<link rel="stylesheet" href="layout-fix.css" />
+		<link rel="stylesheet" href="bots.css" />
+		<script>
+			// Apply the persisted theme AND pane sizes before first paint so a
+			// light preference never flashes the dark default, and a resized
+			// left panel never starts at the fallback width and jumps (which
+			// reads as a "kayık" panel whose seam briefly overlaps content).
+			// Default is the original Current interface. Apply selected mode
+			// before first paint without changing the user's dark/light theme.
+			try {
+                // Never switch existing or first-launch Current users to Signature
+                // without their explicit Settings selection (including live app upgrades).
+                if (localStorage.getItem("nakata.ui.interface.v1") === "signature")
+					document.documentElement.classList.add("ui-signature");
+			} catch { /* local storage may be unavailable */ }
+			try {
+				const saved = localStorage.getItem("svelka.prefs.theme");
+				document.documentElement.dataset.theme =
+					saved === "light" || saved === "grey" ? saved : "dark";
+			} catch {
+				document.documentElement.dataset.theme = "dark";
+			}
+			try {
+				const apply = (key, cssVar, min, maxRatio, axis) => {
+					const raw = localStorage.getItem(`svelka.prefs.${key}`);
+					if (!raw) return;
+					const viewport =
+						axis === "h" ? window.innerHeight : window.innerWidth;
+					const value = Math.min(
+						Math.max(parseInt(raw, 10) || 0, min),
+						Math.max(min + 1, Math.round(viewport * maxRatio)),
+					);
+					if (value >= min) {
+						document.documentElement.style.setProperty(
+							cssVar,
+							`${value}px`,
+						);
+					}
+				};
+				apply("leftWidth", "--left-width", 150, 0.4, "w");
+				apply("railWidth", "--rail-width", 200, 0.55, "w");
+				apply("termHeight", "--term-height", 120, 0.6, "h");
+			} catch {
+				// No persisted sizes; the fallback widths apply.
+			}
+		</script>
+		<script>
+			// One UI: minimal. (The harness alone can ask for the legacy layout it
+			// still tests, via window.__NAKATA_LEGACY_LAYOUT__.)
+			(function () {
+				var root = document.documentElement;
+				if (!window.__NAKATA_LEGACY_LAYOUT__) root.classList.add("minimal");
+				try { if (localStorage.getItem("nakata.ui.focus.v1") === "true") root.classList.add("m-focus"); } catch {}
+				var closeDrawers = function () { root.classList.remove("m-left", "m-right"); };
+				var open = function (side) {
+					var other = side === "m-left" ? "m-right" : "m-left";
+					root.classList.remove(other);
+					root.classList.toggle(side);
+				};
+				document.addEventListener("DOMContentLoaded", function () {
+					var l = document.getElementById("m-left");
+					var r = document.getElementById("m-right");
+					var scrim = document.getElementById("m-scrim");
+					if (l) l.addEventListener("click", function () { open("m-left"); });
+					if (r) r.addEventListener("click", function () { open("m-right"); });
+					if (scrim) scrim.addEventListener("click", closeDrawers);
+					// Minimal-mode primary nav: thin relays onto the existing controls
+					// (new-thread button, Projects <details> toggle) rather than new
+					// logic, so the real behaviour — and its own tests — are untouched.
+					var mNew = document.getElementById("m-new");
+					var mProjects = document.getElementById("m-projects");
+					var mArtifacts = document.getElementById("m-artifacts");
+					var mCustomize = document.getElementById("m-customize");
+					var realNewThread = document.getElementById("new-thread");
+					var realProjectsToggle = document.getElementById("projects-toggle");
+					// Not given the real .nav-btn class (it would inflate the harness's
+					// nav-rail button count); relayed onto the real buttons instead.
+					var realArtifacts = document.querySelector('.nav-btn[data-view="artifacts"]');
+					var realSettings = document.querySelector('.nav-btn[data-view="settings"]');
+					var realSessions = document.querySelector('.nav-btn[data-view="sessions"]');
+					var isActive = function (btn) { return btn && btn.classList.contains("active"); };
+					// Every row first brings the sessions view back, so a row never
+					// acts on a hidden view (the old Projects-after-Artifacts stall).
+					var home = function () { if (realSessions && !isActive(realSessions)) realSessions.click(); };
+					if (mNew && realNewThread) mNew.addEventListener("click", function () { home(); realNewThread.click(); });
+					// The summary is display:none in this layout, and a click on a hidden
+					// <summary> does not toggle its <details>: flip `open` directly (the
+					// details' own toggle event still lazy-loads the project list).
+					var projectsDetails = document.getElementById("projects");
+					// Projects pick a code workspace; Chat mode hides that section, so a
+					// click there switches to Coding first instead of doing nothing.
+					if (mProjects && projectsDetails) mProjects.addEventListener("click", function () {
+						home();
+						if (document.body.dataset.mode === "chat") {
+							var code = document.querySelector('#app-switch button[data-app="code"]');
+							if (code) code.click();
+							projectsDetails.open = true;
+							return;
+						}
+						projectsDetails.open = !projectsDetails.open;
+					});
+					// Artifacts / Customize toggle: a second click returns to sessions.
+					if (mArtifacts && realArtifacts) mArtifacts.addEventListener("click", function () { if (isActive(realArtifacts)) home(); else realArtifacts.click(); });
+					if (mCustomize && realSettings) mCustomize.addEventListener("click", function () { realSettings.click(); });
+				});
+				document.addEventListener("keydown", function (e) {
+					if (e.key === "Escape" && (root.classList.contains("m-left") || root.classList.contains("m-right"))) {
+						closeDrawers();
+						return;
+					}
+				});
+			})();
+		</script>
+		<script type="module" src="app.js"></script>
+	</head>
+	<body>
+		<main class="shell">
+			<div class="m-scrim" id="m-scrim"></div>
+
+			<nav class="nav-rail" aria-label="Navigation" data-tauri-drag-region>
+				<div class="nav-buttons">
+					<button
+						class="nav-btn active"
+						type="button"
+						data-view="sessions"
+						aria-label="Sessions"
+						title="Sessions"
+					>
+						▤
+					</button>
+					<button
+						class="nav-btn"
+						type="button"
+						data-view="artifacts"
+						aria-label="Artifacts"
+						title="Artifacts"
+					>
+						▣
+					</button>
+					<button
+						class="nav-btn"
+						type="button"
+						data-view="settings"
+						aria-label="Settings"
+						title="Settings"
+					>
+						⚙
+					</button>
+				</div>
+			</nav>
+
+			<aside class="left-panel" id="left-panel" data-tauri-drag-region>
+				<div class="wordmark">
+					<span class="mark" aria-hidden="true"><svg viewBox="0 0 662.14 662.14" xmlns="http://www.w3.org/2000/svg"><rect width="662.14" height="662.14" rx="0" fill="#111111"/><g transform="translate(6.49,140.56)"><g transform="translate(42.759887,338.410612) scale(0.100000,-0.100000)" stroke="none"><g fill="#F5F0E6"><path d="M3185 2949 c-33 -3 -74 -13 -92 -22 -41 -21 -43 -21 -38 3 2 11 -1
+20 -8 20 -57 -1 -193 -117 -306 -259 -38 -47 -117 -147 -176 -221 -106 -134
+-391 -450 -406 -450 -4 0 -42 70 -85 155 -75 152 -78 156 -143 204 -131 96
+-264 149 -330 131 -86 -23 -141 -60 -252 -172 -155 -157 -179 -183 -179 -202
+0 -9 -4 -16 -9 -16 -11 0 -131 -140 -131 -153 0 -4 6 -5 13 -2 6 4 4 0 -5 -8
+-21 -16 -24 -32 -5 -21 7 4 9 3 4 -2 -5 -5 -13 -10 -18 -10 -5 -1 -13 -2 -19
+-3 -5 0 -10 -8 -10 -17 0 -22 -32 -74 -45 -74 -18 0 -55 -57 -49 -74 4 -11 -3
+-19 -22 -26 -23 -9 -25 -13 -14 -20 14 -9 13 -11 -9 -14 -5 0 -13 -5 -18 -10
+-5 -5 -3 -6 5 -2 6 4 12 2 12 -3 0 -6 -8 -11 -18 -11 -10 0 -36 -23 -57 -52
+-22 -29 -46 -59 -53 -68 -51 -61 -151 -187 -199 -250 -88 -113 -309 -331 -374
+-368 -31 -18 -66 -32 -77 -32 -11 0 -22 -5 -24 -11 -2 -5 -12 -11 -23 -13 -34
+-5 -26 -22 27 -56 51 -33 62 -36 191 -39 19 -1 26 -5 21 -13 -5 -8 -2 -9 12
+-4 30 13 64 15 64 4 0 -5 10 -6 23 -2 12 4 36 8 53 10 80 6 114 26 242 144
+121 112 211 206 270 284 72 95 96 132 94 144 -2 6 3 12 10 12 17 1 74 78 70
+96 -2 8 3 14 10 14 7 1 31 21 52 47 34 39 36 44 17 38 -16 -5 -21 -4 -17 4 4
+6 3 11 -1 11 -18 0 -43 -27 -87 -97 -39 -60 -168 -210 -141 -163 13 22 72 99
+91 118 9 9 23 31 31 49 7 18 18 33 23 33 6 0 24 23 41 50 28 46 56 69 43 36
+-3 -8 -1 -17 4 -20 12 -7 55 30 48 42 -3 6 10 22 30 37 24 19 32 30 24 35 -9
+5 -7 11 7 21 10 8 39 41 64 75 178 240 342 407 383 391 7 -3 32 -38 56 -79 49
+-83 76 -121 137 -194 24 -28 43 -56 43 -62 0 -11 -124 -117 -255 -216 -49 -38
+-94 -74 -100 -80 -5 -7 -55 -43 -110 -81 -233 -161 -323 -240 -395 -345 -58
+-85 -54 -148 14 -222 66 -72 82 -71 321 7 389 128 505 155 595 140 28 -5 40
+-12 40 -23 0 -23 -158 -183 -363 -371 -124 -113 -174 -166 -193 -202 -13 -27
+-27 -49 -30 -49 -3 0 -2 5 1 10 3 6 4 10 1 10 -14 0 -46 -83 -46 -117 0 -33 1
+-48 9 -96 0 -5 21 -28 46 -53 25 -24 45 -48 45 -52 0 -19 40 -53 86 -74 42
+-20 65 -23 159 -22 106 1 249 24 365 59 25 8 95 28 155 46 61 17 121 37 135
+44 14 6 46 22 72 34 26 13 52 20 59 15 8 -4 10 -3 5 4 -7 11 11 17 42 13 6 -1
+12 3 12 9 0 5 9 10 21 10 11 0 17 4 14 10 -13 21 17 40 60 40 23 0 58 6 76 14
+19 8 39 15 44 16 13 3 34 10 70 25 17 7 32 12 35 13 3 0 17 5 33 11 20 8 27 7
+27 -1 0 -7 7 -3 15 9 8 12 29 25 46 28 22 5 28 10 18 15 -9 6 -5 11 14 15 15
+4 32 16 38 26 5 11 15 19 21 19 7 0 0 -13 -15 -28 -36 -37 -34 -42 11 -26 20
+7 46 13 58 14 11 0 29 9 39 20 12 13 25 18 38 14 13 -4 17 -2 13 5 -9 14 -41
+14 -68 0 -11 -6 -22 -8 -26 -5 -3 4 9 12 26 18 18 7 32 18 32 25 0 7 12 15 28
+19 15 3 63 15 107 26 44 11 89 22 100 24 11 2 49 10 85 18 90 20 270 46 358
+51 40 3 76 7 80 9 15 9 323 28 452 27 169 -1 272 -7 352 -21 34 -7 90 -14 123
+-16 74 -6 96 -9 115 -16 36 -13 139 -28 154 -22 9 3 16 2 16 -4 0 -10 53 -25
+144 -43 28 -5 60 -12 71 -14 11 -3 0 6 -25 19 -25 14 -43 25 -40 25 3 1 55
+-14 116 -32 87 -26 113 -31 122 -21 9 10 4 17 -21 33 -34 22 -30 28 6 10 22
+-10 22 -10 2 7 -11 9 -43 27 -71 39 -77 35 -381 131 -463 146 -84 16 -101 35
+-83 99 11 38 16 105 16 220 l0 75 70 33 c38 18 67 34 65 37 -3 2 -41 -5 -84
+-16 -74 -19 -82 -20 -110 -5 -16 9 -45 19 -62 22 -31 6 -33 4 -39 -26 -8 -38
+-21 -44 -139 -64 -92 -16 -129 -20 -250 -31 -38 -3 -86 -8 -105 -10 -27 -4
+-30 -2 -15 5 11 5 66 14 123 21 57 6 101 13 99 16 -3 2 -74 -4 -158 -14 -114
+-13 -224 -18 -424 -17 -349 0 -612 26 -819 80 -82 22 -140 19 -181 -6 -31 -19
+-33 -24 -24 -48 15 -40 58 -82 106 -104 128 -57 677 -107 963 -87 178 13 320
+31 314 40 -3 5 -1 9 5 9 28 0 288 53 366 75 50 13 95 25 101 25 8 0 11 -33 10
+-103 0 -56 1 -122 4 -147 3 -27 1 -44 -5 -43 -85 12 -233 18 -476 18 -232 -1
+-300 -4 -313 -14 -9 -7 -23 -11 -31 -7 -18 7 -61 -8 -81 -29 -20 -20 -45 -20
+-38 0 4 10 0 15 -16 15 -16 0 -20 -5 -16 -17 5 -15 -1 -18 -37 -20 -23 -2 -51
+-7 -62 -13 -11 -5 -85 -19 -165 -30 -80 -11 -172 -27 -204 -35 -32 -9 -61 -13
+-64 -11 -2 3 7 8 21 11 14 4 28 13 30 20 4 10 -3 11 -31 4 -20 -5 -71 -16
+-112 -25 -41 -9 -91 -22 -109 -30 -19 -8 -40 -13 -47 -10 -7 3 -25 1 -41 -5
+-15 -5 -89 -27 -163 -50 -74 -23 -223 -70 -330 -104 -233 -76 -502 -149 -624
+-170 -99 -17 -206 -20 -206 -6 0 15 18 23 22 10 2 -5 15 2 28 17 14 15 19 24
+13 20 -7 -4 -13 -3 -13 2 0 11 33 42 45 42 5 0 0 -7 -11 -15 -10 -8 -14 -15
+-8 -15 14 0 36 25 29 32 -11 11 46 60 65 55 15 -4 74 33 100 63 20 24 132 100
+155 106 15 4 69 47 120 96 114 108 145 163 145 254 0 56 -3 65 -37 108 -67 84
+-145 109 -333 108 -108 0 -217 -21 -499 -93 -107 -27 -196 -47 -198 -45 -10
+10 59 96 165 207 61 64 108 120 104 124 -4 5 -2 5 4 2 7 -4 17 0 24 8 7 8 9
+15 4 15 -12 0 107 110 161 149 24 17 45 27 47 22 1 -5 12 -3 23 6 17 13 17 15
+2 9 -11 -3 -16 -2 -12 4 3 6 15 10 26 10 26 0 69 23 93 49 11 12 23 21 28 21
+5 0 26 11 48 25 l40 26 83 -51 c147 -89 338 -131 444 -96 57 19 104 63 127
+120 9 22 15 41 13 43 -2 2 -21 -10 -42 -27 -46 -37 -94 -46 -164 -32 -76 16
+-128 44 -207 110 -73 61 -81 78 -50 96 11 6 31 21 44 34 13 12 28 20 33 17 5
+-4 9 1 9 9 0 9 5 16 12 16 16 0 28 11 157 140 62 63 139 149 170 190 32 41 79
+104 106 140 101 133 150 186 214 232 102 74 205 99 286 68 53 -20 125 -83 182
+-160 106 -141 306 -323 343 -313 12 4 12 3 2 -5 -10 -7 -3 -17 30 -42 l43 -34
+-29 32 c-60 65 -8 32 146 -93 33 -27 204 -103 256 -114 103 -22 98 -12 -40 81
+-161 109 -340 267 -246 217 23 -12 23 -12 5 9 -11 12 -25 18 -35 15 -11 -5
+-14 -2 -10 9 4 10 -8 29 -34 54 -22 22 -62 65 -88 96 -26 31 -50 55 -52 52 -3
+-2 -5 2 -5 8 0 16 -84 138 -132 193 -47 54 -153 131 -229 168 -71 33 -153 45
+-247 36z m-166 -55 c-13 -7 -26 -10 -28 -8 -8 7 33 33 43 27 5 -3 -2 -12 -15
+-19z m-915 -846 c15 -27 23 -48 19 -48 -8 0 -63 94 -63 107 0 11 15 -9 44 -59z
+m-1024 -53 c-7 -9 -15 -13 -19 -10 -3 3 1 10 9 15 21 14 24 12 10 -5z m-160
+-219 c0 -3 -4 -8 -10 -11 -5 -3 -10 -1 -10 4 0 6 5 11 10 11 6 0 10 -2 10 -4z
+m345 -26 c-10 -11 -21 -18 -23 -15 -6 6 31 44 37 39 2 -2 -4 -13 -14 -24z
+m770 10 c-3 -5 -16 -15 -28 -21 -19 -9 -19 -8 3 10 28 23 34 26 25 11z m-82
+-68 c-47 -37 -250 -170 -278 -183 -11 -5 -31 -16 -45 -25 -14 -9 -7 0 15 20
+22 19 87 64 145 98 58 34 120 73 139 85 40 27 56 30 24 5z m-241 -123 c-35
+-22 -66 -39 -68 -36 -5 5 107 77 121 77 5 0 -19 -19 -53 -41z m2756 -756 c-21
+-2 -55 -2 -75 0 -21 2 -4 4 37 4 41 0 58 -2 38 -4z m235 -10 c-7 -2 -19 -2
+-25 0 -7 3 -2 5 12 5 14 0 19 -2 13 -5z m-644 -7 c-12 -10 -60 -16 -54 -6 3 5
+18 10 32 10 15 0 24 -2 22 -4z m-239 -100 c0 -2 -13 -6 -30 -8 -16 -3 -30 -1
+-30 4 0 4 14 8 30 8 17 0 30 -2 30 -4z m-73 -12 c-3 -3 -12 -4 -19 -1 -8 3 -5
+6 6 6 11 1 17 -2 13 -5z m-54 -11 c-7 -2 -21 -2 -30 0 -10 3 -4 5 12 5 17 0
+24 -2 18 -5z m-390 -10 c-7 -2 -19 -2 -25 0 -7 3 -2 5 12 5 14 0 19 -2 13 -5z
+m-63 -13 c-20 -13 -33 -13 -25 0 3 6 14 10 23 10 15 0 15 -2 2 -10z m-1450 -4
+c0 -2 -8 -10 -17 -17 -16 -13 -17 -12 -4 4 13 16 21 21 21 13z m-166 -168
+c-20 -24 -48 -53 -61 -65 -13 -12 -23 -28 -23 -35 0 -7 -7 -22 -15 -32 -14
+-19 -15 -19 -15 8 0 22 16 44 73 97 39 38 74 69 76 69 2 0 -14 -19 -35 -42z
+m1449 -24 c10 -10 -12 -44 -28 -44 -22 0 -27 17 -9 34 17 17 27 20 37 10z
+m-80 -34 c-13 -5 -23 -16 -23 -25 0 -8 -4 -15 -10 -15 -6 0 -5 10 2 25 7 16
+19 25 32 24 20 0 20 -1 -1 -9z m-1233 -74 c0 -3 -4 -8 -10 -11 -5 -3 -10 -1
+-10 4 0 6 5 11 10 11 6 0 10 -2 10 -4z"/><path d="M1665 1435 c-16 -13 -25 -24 -19 -25 6 0 21 11 34 25 30 32 24 32
+-15 0z"/><path d="M3760 790 c-22 -14 -5 -23 27 -15 15 5 31 9 35 9 3 1 10 4 14 9 11
+10 -58 8 -76 -3z"/><path d="M3690 779 c0 -6 -9 -8 -20 -4 -11 4 -41 -1 -65 -11 -27 -10 -57 -14
+-75 -11 -34 7 -80 -10 -80 -29 0 -7 8 -10 18 -8 62 15 220 45 234 45 11 0 15
+6 11 15 -6 16 -23 19 -23 3z"/><path d="M3725 780 c3 -5 8 -10 11 -10 2 0 4 5 4 10 0 6 -5 10 -11 10 -5 0 -7
+-4 -4 -10z"/><path d="M3408 733 c-10 -2 -18 -8 -18 -13 0 -12 33 -5 38 8 2 7 2 11 0 11 -1
+-1 -11 -3 -20 -6z"/><path d="M4196 642 c-2 -4 14 -6 37 -4 68 5 76 10 20 11 -28 0 -54 -2 -57 -7z"/><path d="M4808 633 c6 -2 18 -2 25 0 6 3 1 5 -13 5 -14 0 -19 -2 -12 -5z"/><path d="M4878 623 c12 -2 30 -2 40 0 9 3 -1 5 -23 4 -22 0 -30 -2 -17 -4z"/><path d="M5018 603 c7 -3 16 -2 19 1 4 3 -2 6 -13 5 -11 0 -14 -3 -6 -6z"/><path d="M3677 580 c-54 -10 -61 -24 -7 -16 24 4 46 9 49 11 9 10 -5 11 -42 5z"/><path d="M3600 560 c-13 -8 -12 -10 3 -10 9 0 17 5 17 10 0 12 -1 12 -20 0z"/><path d="M3445 530 l-30 -8 33 -1 c17 0 32 4 32 9 0 6 -1 9 -2 9 -2 -1 -16 -5
+-33 -9z"/><path d="M3360 500 c-12 -8 -11 -10 8 -10 12 0 22 5 22 10 0 13 -11 13 -30 0z"/><path d="M3315 490 c4 -6 11 -8 16 -5 14 9 11 15 -7 15 -8 0 -12 -5 -9 -10z"/></g><g fill="#F5F0E6"><path d="M3215 2046 c-45 -19 -61 -56 -47 -104 7 -22 23 -55 37 -75 l24 -37
+-50 -87 c-28 -49 -66 -107 -85 -130 -112 -136 -363 -255 -507 -238 -55 6 -59
+5 -43 -10 9 -9 16 -23 16 -30 0 -8 9 -17 21 -20 11 -4 18 -13 16 -20 -7 -16
+49 -68 91 -85 112 -44 368 81 538 263 75 80 125 163 144 239 11 43 14 46 35
+38 13 -5 82 -20 152 -34 309 -60 741 -37 966 53 181 72 346 172 310 187 -7 3
+-13 12 -13 21 0 19 -47 10 -110 -22 -160 -80 -366 -116 -650 -114 -191 1 -279
+11 -486 53 -157 32 -189 46 -207 89 -29 67 -87 92 -152 63z"/><path d="M4777 1829 c-3 -12 -10 -18 -16 -14 -19 11 -23 -21 -11 -78 26 -128
+178 -308 325 -384 110 -57 182 -76 266 -71 54 3 73 8 93 27 20 18 23 28 16 42
+-6 10 -10 27 -10 39 0 11 -8 24 -17 27 -10 4 -25 16 -34 27 -13 16 -34 22
+-102 27 -167 13 -323 118 -418 280 -57 98 -81 119 -92 78z"/><path d="M4530 1675 c-35 -42 32 -212 123 -311 54 -59 130 -104 178 -104 21 0
+28 6 32 26 4 22 -7 38 -69 100 -51 52 -82 94 -104 142 -17 37 -37 78 -44 92
+-12 26 -70 70 -91 70 -7 0 -18 -7 -25 -15z"/><path d="M3468 1669 c-15 -8 -20 -20 -78 -164 -18 -44 -54 -118 -81 -163 -27
+-46 -49 -88 -49 -92 0 -15 85 3 126 27 98 56 182 180 192 282 3 40 0 52 -22
+78 -27 32 -64 45 -88 32z"/><path d="M4237 1603 c-14 -81 71 -303 138 -362 39 -33 82 -41 92 -15 6 17 3
+29 -46 164 -16 47 -37 111 -46 142 -17 63 -39 84 -99 98 -33 7 -34 6 -39 -27z"/><path d="M3714 1613 c-4 -10 -9 -28 -10 -40 -10 -81 -37 -212 -60 -286 -15
+-48 -25 -90 -21 -93 12 -12 64 8 100 37 21 17 47 49 58 71 27 53 72 236 64
+265 -12 49 -114 84 -131 46z"/><path d="M4006 1597 c-16 -12 -18 -28 -14 -168 2 -129 6 -160 23 -194 11 -22
+27 -40 35 -40 36 0 70 193 55 306 -6 41 -15 60 -37 81 -34 32 -38 33 -62 15z"/></g></g></g></svg></span><span class="wordmark-text">Nakata</span>
+				</div>
+				<nav class="m-primary-nav" aria-label="Quick actions">
+					<button type="button" class="m-primary-item" id="m-new" aria-keyshortcuts="Meta+N">
+						<span class="m-primary-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></span><span data-i18n>New</span><kbd class="signature-shortcut" aria-hidden="true">⌘N</kbd>
+					</button>
+					<button type="button" class="m-primary-item" id="m-projects">
+						<span class="m-primary-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A2 2 0 0 1 5.5 5.5H9l2 2.5h7.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg></span><span data-i18n>Projects</span><span class="m-project-current" id="m-project-current"></span>
+					</button>
+					<button type="button" class="m-primary-item" id="m-artifacts">
+						<span class="m-primary-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span><span data-i18n>Artifacts</span>
+					</button>
+					<button type="button" class="m-primary-item" id="m-customize" aria-keyshortcuts="Meta+,">
+						<span class="m-primary-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></span><span data-i18n>Customize</span><kbd class="signature-shortcut" aria-hidden="true">⌘,</kbd>
+					</button>
+					<button type="button" class="m-primary-item" id="m-bots">
+						<span class="m-primary-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 8V4M9 13h.01M15 13h.01M2 14h2M20 14h2"/></svg></span><span data-i18n>Bots</span><span class="m-badge" id="m-bots-badge" hidden></span>
+					</button>
+				</nav>
+				<section class="panel-view" id="sessions-view">
+					<div class="workspace-nav" id="workspace-nav">
+						<label class="workspace-field" for="workspace"
+							><span>WORKSPACE</span
+							><input
+								id="workspace"
+								value="~"
+								autocomplete="off"
+								spellcheck="false"
+						/>						</label>
+						<details class="projects" id="projects">
+							<summary class="projects-summary" id="projects-toggle">
+								<span data-i18n>Projects</span><span class="projects-caret">▾</span>
+							</summary>
+							<div class="projects-list" id="projects-list"></div>
+							<p class="projects-empty" id="projects-empty" data-i18n hidden>
+								No git repos found under home
+							</p>
+						</details>
+						<input
+							id="session-search"
+							class="session-search"
+							type="search"
+							placeholder="Search sessions" data-i18n-attrs="placeholder"
+							autocomplete="off"
+							spellcheck="false"
+						/>
+					</div>
+					<button id="new-thread" class="new-thread" type="button">
+						<span data-i18n>New thread</span><kbd>⌘N</kbd>
+					</button>
+					<button id="new-thread-worktree" class="new-thread" type="button" aria-keyshortcuts="Meta+Shift+N">
+						<span data-i18n>New isolated thread</span><kbd>⇧⌘N</kbd>
+					</button>
+					<nav class="thread-list" aria-label="Threads">
+						<button class="thread active" type="button">
+							<i></i><span id="thread-title">Untitled thread</span>
+						</button>
+						<div class="session-bulk" id="session-bulk">
+							<button type="button" class="session-bulk-search" id="session-search-toggle" aria-label="Search conversations" title="Search conversations (⌘⇧K)" data-i18n-attrs="aria-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button>
+							<button type="button" class="session-bulk-select" id="session-select-toggle" data-i18n>Select</button>
+							<span class="session-bulk-count" id="session-bulk-count" hidden></span>
+							<span class="session-bulk-actions" id="session-bulk-actions" hidden>
+								<button type="button" id="session-select-all">All</button>
+								<button type="button" id="session-bulk-archive" disabled>Archive</button>
+								<button type="button" id="session-bulk-delete" class="danger" disabled>Delete</button>
+							</span>
+						</div>
+						<div class="session-find" id="session-find" hidden>
+							<input id="session-find-input" type="search" placeholder="Search conversations" autocomplete="off" spellcheck="false" />
+							<span class="session-find-status" id="session-find-status"></span>
+						</div>
+						<div id="session-groups"></div>
+						<p id="session-empty" class="thread-empty" hidden>
+							No previous sessions
+						</p>
+					</nav>
+					<div class="sidebar-foot" data-initial="N">
+						<span class="status-dot idle" id="status-dot"></span>
+						<span id="connection-label">Ready</span>
+						<span class="foot-sep">·</span>
+						<span class="account-text"><span id="account-label">Signed out</span><small id="account-plan"></small></span>
+					</div>
+				</section>
+
+				<section class="panel-view" id="artifacts-view" hidden>
+					<div class="panel-head">
+						<span>ARTIFACTS</span><span class="rail-index">THIS CHAT</span>
+					</div>
+					<input
+						id="artifact-search"
+						class="artifact-search"
+						type="search"
+						placeholder="Search artifacts…"
+						aria-label="Search artifacts"
+						data-i18n-attrs="placeholder"
+						autocomplete="off"
+						spellcheck="false"
+					/>
+					<div id="artifact-list" class="artifact-list">
+						<p class="artifact-empty">
+							Files the agent touches, images it produces, and links it
+							shares land here.
+						</p>
+					</div>
+				</section>
+
+			</aside>
+
+			<div id="left-resizer" class="rail-resizer left-resizer" role="separator" aria-orientation="vertical" title="Resize sessions panel"></div>
+
+			<section class="workspace">
+				<header class="topbar" data-tauri-drag-region>
+					<button type="button" class="m-btn" id="m-left" aria-label="Sessions" title="Sessions">☰</button>
+					<div class="session-head">
+						<span class="session-label" id="session-label">NEW SESSION</span>
+						<span class="session-title" id="session-title"
+							>Untitled thread</span
+						>
+					</div>
+					<span class="session-model" id="session-model"></span>
+					<details class="signature-workflow-access" id="signature-workflow-access">
+						<summary data-i18n>Workflow / Access</summary>
+						<div class="signature-workflow-panel" aria-label="Workflow and access explanation">
+							<div><span data-i18n>Access</span><strong id="signature-access-mode">—</strong><p id="signature-access-description">Current mode appears here.</p></div>
+							<div><span data-i18n>Guided Review</span><strong id="signature-guided-status">Not started</strong><p data-i18n>Three recorded handoffs at most. Human evidence is required before a result is verified.</p></div>
+							<div><span data-i18n>Swarm gate</span><strong id="signature-swarm-status">No staged candidates · not verified</strong><p data-i18n>Builder, Tester and Reviewer reports stay unverified until independently checked.</p></div>
+						</div>
+					</details>
+					<div class="app-switch" id="app-switch" role="group" aria-label="Chat or Coding">
+						<button type="button" data-app="chat" data-i18n>Chat</button>
+						<button type="button" data-app="code" data-i18n>Coding</button>
+					</div>
+					<button type="button" class="m-focus-btn" id="m-focus" aria-pressed="false" title="Focus on conversation" aria-label="Focus on conversation" data-i18n-attrs="title aria-label"><span class="m-focus-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M10 5v14"/></svg></span><span class="m-focus-label" data-i18n>Focus</span></button>
+					<button type="button" class="m-btn" id="m-right" aria-label="Files and tools" title="Files and tools">▤</button>
+				</header>
+
+				<div class="content-grid" id="content-grid">
+					<section class="editor-pane" id="editor-pane" hidden>
+						<div class="editor-tabs" id="editor-tabs" role="tablist"></div>
+						<div class="editor-host" id="editor-host"></div>
+					</section>
+					<section class="conversation" id="conversation" aria-live="polite">
+						<div
+							class="thread-tabs"
+							id="thread-tabs"
+							role="tablist"
+							aria-label="Open threads"
+						></div>
+						<div class="intro" id="intro">
+							<div class="bs-hero" id="bot-hero" hidden></div>
+							<div class="empty-state" id="empty-state">
+								<p class="eyebrow code-only" data-i18n>VERIFIED WORKSPACE</p>
+								<h1 class="code-only" data-i18n>Send an instruction.</h1>
+								<p class="code-only" data-i18n>
+									Talk to Nakata naturally. Tool activity streams in as it
+									happens; completed work keeps its status beside the answer.
+								</p>
+								<h1 class="chat-only" data-i18n>What can I help with?</h1>
+								<div class="quick-starts chat-only">
+									<button type="button" data-i18n-attrs="data-prompt" data-prompt="Help me write a clear, friendly email.">
+										<span class="quick-label" data-i18n>Write an email</span><span class="quick-arrow">→</span>
+									</button>
+									<button type="button" data-i18n-attrs="data-prompt" data-prompt="Explain something to me in simple terms.">
+										<span class="quick-label" data-i18n>Explain something simply</span><span class="quick-arrow">→</span>
+									</button>
+									<button type="button" data-i18n-attrs="data-prompt" data-prompt="Search the web and tell me what is new today.">
+										<span class="quick-label" data-i18n>What is new today?</span><span class="quick-arrow">→</span>
+									</button>
+								</div>
+								<div id="scheduled-box" class="scheduled-box chat-only" hidden>
+									<p class="scheduled-title" data-i18n>Scheduled</p>
+									<div id="scheduled-list"></div>
+									<p class="scheduled-hint" data-i18n>Ask in chat: &ldquo;Every morning at 9, summarize the news&rdquo;.</p>
+								</div>
+								<div class="quick-starts code-only">
+									<button
+										type="button"
+										data-i18n-attrs="data-prompt"
+										data-prompt="Explain this codebase and show me where to start."
+									>
+										<span class="quick-label" data-i18n>Explore the codebase</span
+										><span class="quick-arrow">→</span>
+									</button>
+									<button
+										type="button"
+										data-i18n-attrs="data-prompt"
+										data-prompt="Find the current test failures and explain the root cause."
+									>
+										<span class="quick-label" data-i18n>Investigate a problem</span
+										><span class="quick-arrow">→</span>
+									</button>
+								</div>
+							</div>
+						</div>
+						<div id="messages" class="messages"></div>
+					</section>
+
+					<aside
+						class="activity-ledger"
+						id="activity-ledger"
+						aria-label="Activity ledger"
+					>
+						<div class="rail-head">
+							<span>ACTIVITY</span><span class="rail-index">LEDGER</span>
+						</div>
+						<div id="ledger-items" class="ledger-items">
+							<p id="proof-state">Ready for instruction</p>
+							<small id="proof-detail"
+								>Tool calls, changed files, and verification land here as they
+								happen.</small
+							>
+						</div>
+						<dl class="run-meta">
+							<div>
+								<dt>MODE</dt>
+								<dd id="meta-mode">Edit</dd>
+							</div>
+							<div>
+								<dt>SESSION</dt>
+								<dd id="meta-session">New</dd>
+							</div>
+						</dl>
+					</aside>
+				</div>
+
+				<form id="prompt-form" class="composer">
+					<!-- Agent question (AskUserQuestion over --ask-stdin): the run is
+					     blocked until this is answered or dismissed. -->
+					<div class="ask-card" id="ask-card" role="dialog" aria-label="Agent question" tabindex="-1" hidden>
+						<div class="ask-head" id="ask-head"></div>
+						<div class="ask-q" id="ask-q"></div>
+						<div class="ask-opts" id="ask-opts" role="listbox"></div>
+						<div class="ask-foot">
+							<span class="ask-hint" id="ask-hint"></span>
+							<span class="ask-actions">
+								<button type="button" class="ask-submit" id="ask-submit" data-i18n>Answer</button>
+								<button type="button" class="ask-dismiss" id="ask-dismiss" data-i18n>Dismiss</button>
+							</span>
+						</div>
+					</div>
+					<div id="suggestion-pills" class="suggestion-pills" hidden>
+						<button type="button" class="suggestion-pill chat-only" data-i18n data-i18n-attrs="data-suggestion" data-suggestion="Help me write a clear, friendly email.">
+							Write an email
+						</button>
+						<button type="button" class="suggestion-pill chat-only" data-i18n data-i18n-attrs="data-suggestion" data-suggestion="Summarize this for me in a few sentences.">
+							Summarize something
+						</button>
+						<button type="button" class="suggestion-pill chat-only" data-i18n data-i18n-attrs="data-suggestion" data-suggestion="Give me three ideas for the weekend.">
+							Give me ideas
+						</button>
+						<button type="button" class="suggestion-pill code-only" data-i18n data-i18n-attrs="data-suggestion" data-suggestion="Fix the last failing test and show me the diff">
+							Fix failing test
+						</button>
+						<button type="button" class="suggestion-pill code-only" data-i18n data-i18n-attrs="data-suggestion" data-suggestion="Review the recent changes and flag any problems">
+							Review recent changes
+						</button>
+						<button type="button" class="suggestion-pill code-only" data-i18n data-i18n-attrs="data-suggestion" data-suggestion="Explain what this project does and how the pieces fit together">
+							Explain the codebase
+						</button>
+					</div>
+					<textarea
+						id="prompt-input"
+						rows="1"
+						placeholder="Ask Nakata to change, inspect, or explain…" data-i18n-attrs="placeholder"
+						required
+					></textarea>
+					<div id="attachment-row" class="attachment-row" hidden></div>
+					<div id="plus-menu" class="plus-menu" role="menu" hidden></div>
+					<div class="composer-bar">
+						<div class="composer-options">
+							<button
+								id="attach-button"
+								class="attach-button"
+								type="button"
+								aria-label="Attach file"
+							>
+								＋
+							</button>
+							<label class="model-field" for="model-picker">MODEL</label>
+							<select id="model-picker" aria-label="Model"></select>
+							<button type="button" id="active-bot-chip" class="active-bot-chip" title="Chatting as this bot — click to detach" hidden></button>
+							<select id="permission-mode" aria-label="Permission mode">
+								<option value="chat" hidden data-i18n>Chat</option>
+								<option value="acceptEdits" data-i18n>Edit</option>
+								<option value="default" data-i18n>Review</option>
+								<option value="plan" data-i18n>Plan</option>
+								<option value="bypassPermissions" data-i18n>Bypass</option>
+					</select>
+							<span class="signature-effort-control" title="Thought level" data-i18n-attrs="title">
+                            <svg class="signature-effort-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+                              <path d="M12 5.5c-2.2-2.5-6.7-.7-6.2 2.7-2.8 1.4-2.8 5.4.2 6.9-.8 3.4 3 5.4 6 2.7"/>
+                              <path d="M12 5.5c2.2-2.5 6.7-.7 6.2 2.7 2.8 1.4 2.8 5.4-.2 6.9.8 3.4-3 5.4-6 2.7"/>
+                              <path d="M12 5.5v12.3 M8.5 10l3.5 2 M15.5 10 12 12 M8.5 15l3.5-2.2 M15.5 15 12 12.8"/>
+                            </svg>
+                            <span class="signature-effort-caption" data-i18n>Thought</span>
+                            <select id="effort-picker" class="effort-picker" aria-label="Thinking effort">
+								<option value="" data-i18n>Auto</option>
+								<option value="low" data-i18n>Low</option>
+								<option value="medium" data-i18n>Medium</option>
+								<option value="high" data-i18n>High</option>
+								<option value="max" data-i18n>Max</option>
+                            </select>
+                        </span>
+							<button
+								id="composer-usage"
+								class="composer-usage"
+								type="button"
+								aria-haspopup="true"
+								aria-expanded="false"
+								aria-label="Usage: Context 0, 0% of context window"
+								title="Usage"
+							>
+								<span class="composer-usage-ring" aria-hidden="true"></span>
+								<span id="composer-usage-pct" class="composer-usage-pct">0%</span>
+							</button>
+							<span id="composer-diff" class="composer-diff" hidden title="Lines the agent added and removed in this conversation"></span>
+							<span class="slash-hint">/ for commands</span>
+						</div>
+						<div class="send-area">
+							<span>Shift+Enter for new line</span>
+							<button
+								id="music-button"
+								class="mic-button"
+								type="button"
+								aria-label="Identify music"
+								title="Identify the music playing (Shazam)"
+							><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l10-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/></svg></button>
+							<button
+								id="mic-button"
+								class="mic-button"
+								type="button"
+								aria-label="Dictate"
+								title="Dictate"
+								aria-pressed="false"
+								hidden
+							><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg></button>
+							<button
+								id="voice-button"
+								class="mic-button"
+								type="button"
+								aria-label="Voice conversation"
+								title="Voice conversation"
+								aria-pressed="false"
+								hidden
+							><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8 8 0 0 1 0 12"/></svg></button>
+							<button
+								id="send-button"
+								type="submit"
+								aria-label="Send instruction"
+							>
+								↑
+							</button>
+							<button
+								id="stop-button"
+								type="button"
+								class="stop-button"
+								aria-label="Stop run"
+								hidden
+							>
+								■
+							</button>
+						</div>
+					</div>
+					<div id="queue-chip" class="queue-chip" hidden>
+						<span id="queue-count" class="queue-chip-count">0</span>
+						<span class="queue-chip-label">queued · runs when the current task finishes</span>
+						<button
+							id="queue-clear"
+							type="button"
+							class="queue-chip-clear"
+							aria-label="Clear queued prompts"
+						>
+							×
+						</button>
+					</div>
+					<div id="composer-status" class="composer-status" hidden></div>
+				</form>
+
+				<div id="bottom-resizer" class="bottom-resizer" role="separator" aria-orientation="horizontal" title="Resize terminal"></div>
+				<div class="terminal" id="terminal-pane" hidden>
+					<div class="terminal-head">
+						<span>TERMINAL</span>
+						<div class="signature-terminal-title" aria-hidden="true"><span class="signature-terminal-mark">›_</span><strong>Terminal</strong></div>
+						<span id="term-status" class="signature-terminal-status" role="status" aria-live="polite">Not started</span>
+						<div class="terminal-actions">
+							<button id="term-start" type="button" hidden>Start shell</button>
+							<button id="term-add-chat" type="button" title="Send selected output to the composer">
+								Add to chat
+							</button>
+							<button id="term-kill" type="button" title="Kill the shell" aria-label="End shell">✕</button>
+						</div>
+					</div>
+					<pre id="term-output" class="term-output"></pre>
+					<div class="term-input-row">
+						<span class="term-prompt">❯</span>
+						<input
+							id="term-input"
+							type="text"
+							aria-label="Terminal command"
+							placeholder="run a command…"
+							autocomplete="off"
+							spellcheck="false"
+						/>
+					</div>
+				</div>
+				<input
+					type="file"
+					id="attach-input"
+					multiple
+					hidden
+					aria-hidden="true"
+					tabindex="-1"
+				/>
+				<input
+					type="file"
+					id="reference-input"
+					accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+					multiple
+					hidden
+					aria-hidden="true"
+					tabindex="-1"
+				/>
+
+				<footer class="status-bar" id="status-bar">
+					<span id="sb-model" class="sb-item">model —</span>
+					<span class="sb-sep">·</span>
+					<span id="sb-workspace" class="sb-item">~</span>
+					<span class="sb-sep">·</span>
+					<span id="sb-context" class="sb-item">ctx —</span>
+					<span id="sb-diff-sep" class="sb-sep" hidden>·</span>
+					<span id="sb-diff" class="sb-item" hidden title="Lines the agent added and removed in this conversation"></span>
+					<span class="sb-spacer"></span>
+					<span id="sb-mode" class="sb-item">Edit</span>
+					<span class="sb-sep">·</span>
+					<span id="sb-conn" class="sb-item">Ready</span>
+					<span class="sb-sep">·</span>
+					<kbd>⌘K</kbd>
+				</footer>
+				<div class="ctx-popover" id="ctx-popover" hidden>
+					<div class="ctx-popover-head">CONTEXT WINDOW</div>
+					<div class="ctx-popover-rows" id="ctx-popover-rows"></div>
+					<div class="ctx-popover-total" id="ctx-popover-total"></div>
+				</div>
+			</section>
+
+			<div id="rail-resizer" class="rail-resizer" role="separator" aria-orientation="vertical"></div>
+
+			<aside class="right-rail" id="right-rail" aria-label="Files and preview">
+				<section class="plan-card" id="plan-card" aria-label="Plan" hidden>
+					<div class="plan-head"><span>Plan</span><button id="plan-close" class="plan-close" type="button" aria-label="Close plan">×</button></div>
+					<div class="plan-label">TASKS</div>
+					<ul id="plan-list" class="plan-list"></ul>
+				</section>
+				<div class="rail-tabs" role="tablist">
+					<button
+						type="button"
+						class="rail-tab active"
+						data-rail-tab="files"
+						role="tab"
+						aria-selected="true"
+					>
+						FILES
+					</button>
+					<button
+						type="button"
+						class="rail-tab"
+						data-rail-tab="preview"
+						role="tab"
+						aria-selected="false"
+					>
+						PREVIEW
+					</button>
+					<button
+						type="button"
+						class="rail-tab"
+						data-rail-tab="live"
+						role="tab"
+						aria-selected="false"
+					>
+						LIVE
+					</button>
+					<button
+						type="button"
+						class="rail-tab"
+						data-rail-tab="web"
+						role="tab"
+						aria-selected="false"
+					>
+						WEB
+					</button>
+					<button type="button" class="rail-tab" data-rail-tab="multi" role="tab" aria-selected="false" title="Multi-Agent Studio">MULTI</button>
+					<button
+						type="button"
+							class="rail-tab"
+							data-rail-tab="terminal"
+							role="tab"
+							aria-selected="false"
+							aria-controls="terminal-pane"
+					>
+						TERMINAL
+					</button>
+					<button
+						type="button"
+						class="rail-tab"
+						data-rail-tab="git"
+						role="tab"
+						aria-selected="false"
+					>
+						GIT
+					</button>
+					<button
+						type="button"
+						class="rail-tab"
+						data-rail-tab="timeline"
+						role="tab"
+						aria-selected="false"
+					>
+						TIMELINE
+					</button>
+				</div>
+				<div class="explorer" id="explorer">
+					<div class="explorer-head">
+						<span id="explorer-path">WORKSPACE</span
+						><button
+							id="refresh-tree"
+							type="button"
+							aria-label="Refresh file tree"
+							title="Refresh"
+						>
+							↻
+						</button>
+					</div>
+					<input
+						id="file-search"
+						class="file-search"
+						type="search"
+						placeholder="Search project…  ⌘F"
+						aria-label="Search files by name"
+						autocomplete="off"
+						spellcheck="false"
+					/>
+					<div id="file-tree" class="file-tree" aria-live="polite"></div>
+					<div id="explorer-error" class="explorer-error" hidden></div>
+				</div>
+				<div class="preview" id="preview-pane" hidden>
+					<div class="preview-head"><span id="preview-path">—</span><div class="preview-modes" id="preview-modes" hidden><button type="button" id="preview-rendered" aria-pressed="true">Preview</button><button type="button" id="preview-source" aria-pressed="false">Source</button></div></div>
+					<pre id="preview-body" class="preview-body"
+						>Open a file to preview it read-only while you keep chatting.</pre
+					>
+					<div id="preview-document" class="preview-document" hidden></div>
+				</div>
+				<div class="webpane" id="live-pane" hidden>
+					<div class="webpane-head">
+						<input
+							id="live-url"
+							class="webpane-url"
+							value="http://localhost:3000"
+							spellcheck="false"
+							autocomplete="off"
+						/>
+						<button id="live-go" class="webpane-btn" type="button">Go</button>
+						<button id="live-reload" class="webpane-btn" type="button" title="Reload">⟳</button>
+					</div>
+					<iframe id="live-frame" class="webpane-frame" src="about:blank" title="Live preview"></iframe>
+				</div>
+				<div class="webpane" id="web-pane" hidden>
+					<div class="webpane-head">
+						<button id="web-expand" class="webpane-btn" type="button" title="WEB panelini büyüt" aria-label="WEB panelini büyüt" aria-pressed="false"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3H4a1 1 0 0 0-1 1v3 M13 3h3a1 1 0 0 1 1 1v3 M7 17H4a1 1 0 0 1-1-1v-3 M13 17h3a1 1 0 0 0 1-1v-3" /></svg></button>
+						<button id="web-back" class="webpane-btn" type="button" title="Back">‹</button>
+						<button id="web-fwd" class="webpane-btn" type="button" title="Forward">›</button>
+						<input
+							id="web-url"
+							class="webpane-url"
+							placeholder="Ara veya adres gir"
+							spellcheck="false"
+							autocomplete="off"
+						/>
+						<button id="web-go" class="webpane-btn" type="button">Go</button>
+						<button id="web-reload" class="webpane-btn" type="button" title="Reload">⟳</button>
+					</div>
+					<iframe
+						id="web-frame"
+						class="webpane-frame"
+						src="about:blank"
+						title="Browser"
+						sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
+						allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+					></iframe>
+				</div>
+				<section class="multi-studio" id="multi-pane" aria-label="Multi-agent studio" hidden>
+					<div class="multi-mode-bar" role="group" aria-label="Collective mode">
+						<div class="multi-mode-mark"><span class="swarm-mark-dot"></span> NAKATA / COLLECTIVE INTELLIGENCE</div>
+						<div class="multi-mode-tabs"><button type="button" class="active" id="swarm-mode" aria-pressed="true">Swarm Network</button><button type="button" id="guided-mode" aria-pressed="false">Guided Review</button></div>
+					</div>
+					<div class="swarm-inner" id="swarm-view">
+						<header class="swarm-heading"><div><span class="swarm-eyebrow">MULTI-AGENT / EVOLUTIONARY WORKSPACE</span><h1>Swarm <span>Network.</span></h1><p>Independent minds. Shared discoveries. Evidence-driven progress.</p></div><div class="swarm-head-right"><span class="swarm-safety-label">ISOLATED WRITER · NO AUTO-DEPLOY</span><button type="button" class="swarm-close" id="swarm-close" title="Return to preview" aria-label="Close swarm">×</button></div></header>
+						<div class="swarm-mission-card"><div class="swarm-input"><label for="swarm-mission">01 / MISSION</label><textarea rows="2" id="swarm-mission" placeholder="Describe what the collective should investigate or improve…"></textarea><label class="swarm-builder-opt"><input id="swarm-builder-enabled" type="checkbox" checked> Builder can write isolated source candidates · only 1 writer · no automatic deployment</label></div><div class="swarm-parameters"><div><label for="swarm-agents-limit">MAX AGENTS</label><select id="swarm-agents-limit"><option value="5">5</option><option selected value="8">8</option><option value="12">12</option><option value="16">16</option></select></div><div><label for="swarm-message-limit">MESSAGE BUDGET</label><select id="swarm-message-limit"><option value="24">24</option><option selected value="60">60</option><option value="120">120</option><option value="250">250</option></select></div><div><label for="swarm-runtime-limit">WALL-CLOCK LIMIT</label><select id="swarm-runtime-limit"><option value="55">55 min</option><option value="180">3 hours</option><option value="330">5.5 hours</option><option value="360">6 hours</option></select></div></div><div class="swarm-run-actions"><button type="button" id="swarm-start" class="swarm-secondary">Create collective</button><button type="button" id="swarm-auto" class="swarm-primary" title="Open new ChatGPT chats and run agent handoffs automatically">▶ Autonomous run</button><button type="button" id="swarm-pause" class="swarm-secondary" disabled>Pause</button><button type="button" id="swarm-stop" class="swarm-danger" disabled>Stop All</button><button type="button" id="swarm-reset" class="swarm-secondary">Reset</button></div></div>
+						<div class="swarm-metrics"><div><span>STATUS</span><strong id="swarm-status">STANDBY</strong></div><div><span>ACTIVE AGENTS</span><strong id="swarm-count">00 / 08</strong></div><div><span>MESSAGES</span><strong id="swarm-message-count">00 / 60</strong></div><div><span>SHARED KNOWLEDGE</span><strong id="swarm-memory-count">00 NOTES</strong></div></div>
+						<section class="swarm-evaluation" id="swarm-evaluation" aria-label="Independent candidate evaluation">
+							<div class="swarm-evaluation-title"><span>INDEPENDENT EVALUATION</span><strong>Candidate review pipeline</strong></div>
+							<div class="swarm-evaluation-track" aria-label="Builder, Tester, Reviewer">
+								<span class="swarm-evaluation-step">Builder</span><span class="swarm-evaluation-arrow" aria-hidden="true">→</span>
+								<span class="swarm-evaluation-step">Tester</span><span class="swarm-evaluation-arrow" aria-hidden="true">→</span>
+								<span class="swarm-evaluation-step">Reviewer</span>
+							</div>
+							<span class="swarm-evaluation-status" id="swarm-evaluation-status">No staged candidates · not verified</span>
+						</section>
+						<div class="swarm-columns"><section class="swarm-network-panel"><div class="swarm-panel-head"><div><span class="swarm-section-kicker">02 / AGENT NETWORK</span><strong>Collective topology</strong></div><span class="swarm-muted" id="swarm-network-hint">Waiting for mission</span></div><div class="swarm-network-stage"><svg id="swarm-network" viewBox="0 0 1000 440" role="img" aria-label="Interactive diagram of live agent assignments"><g id="swarm-edge-layer"></g><g id="swarm-node-layer"></g><g id="swarm-center-layer"></g></svg></div><div class="swarm-network-foot"><span><i class="swarm-legend-node swarm-legend-working"></i> Assignment queued</span><span><i class="swarm-legend-node"></i> Responded</span><span><i class="swarm-legend-line"></i> Recorded handoff</span></div></section>
+						<section class="swarm-inspector-panel"><div class="swarm-panel-head"><div><span class="swarm-section-kicker">03 / AGENT INSPECTOR</span><strong id="swarm-agent-title">Select an agent</strong></div><span class="swarm-agent-pill" id="swarm-agent-state">IDLE</span></div><p id="swarm-agent-goal" class="swarm-muted swarm-goal">Click an agent node to inspect its assigned work.</p><div class="swarm-chat-actions"><button id="swarm-copy" class="swarm-primary" type="button" disabled>Copy assignment</button><button id="swarm-open" class="swarm-secondary" type="button" disabled>Open ChatGPT ↗</button></div><div class="swarm-bridge-actions"><span id="swarm-web-status">WEB bridge · not tested</span><button type="button" id="swarm-web-probe">Test ChatGPT bridge</button></div><label for="swarm-agent-prompt">ASSIGNMENT PROMPT</label><textarea readonly id="swarm-agent-prompt" spellcheck="false" placeholder="Agent's actual assignment appears here…"></textarea><div class="swarm-url-actions"><input type="url" id="swarm-chat-url" placeholder="ChatGPT conversation URL…" aria-label="Agent ChatGPT conversation URL"/><button id="swarm-save-url" type="button">Link</button><button id="swarm-capture-url" type="button">Capture WEB</button></div><label for="swarm-agent-reply">ACTUAL CHATGPT REPLY</label><textarea id="swarm-agent-reply" spellcheck="false" placeholder="Paste this agent's real response…"></textarea><button type="button" id="swarm-accept" class="swarm-primary swarm-record" disabled>Record reply & route ↗</button><span class="swarm-inspector-note" id="swarm-notice">Only genuine replies create communication edges.</span></section></div>
+						<div class="swarm-bottom-columns"><section class="swarm-bottom-card"><div class="swarm-panel-head"><div><span class="swarm-section-kicker">04 / SHARED MEMORY</span><strong>Collective discoveries</strong></div><div class="swarm-mnemonics-controls"><span id="swarm-mnemonics-status" class="swarm-muted">Mnemonics · checking</span><button id="swarm-mnemonics-recall" type="button">Recall ↻</button><button id="swarm-mnemonics-sync" type="button">Sync pending</button></div></div><div id="swarm-memory-list" class="swarm-memory-list"><p class="swarm-muted">No confirmed findings yet.</p></div><div id="swarm-recalled-list" class="swarm-recalled-list" aria-label="Recalled Mnemonics notes"></div><div class="swarm-memory-actions"><input id="swarm-memory-input" type="text" aria-label="Save a finding or useful decision" placeholder="Save a finding or useful decision…"/><button id="swarm-memory-add" type="button">Save</button></div></section><section class="swarm-bottom-card"><div class="swarm-panel-head"><div><span class="swarm-section-kicker">05 / COLLECTIVE ACTIVITY</span><strong>Live event stream</strong></div><button id="swarm-report" class="swarm-report" type="button" disabled>Copy audit ↗</button></div><div class="swarm-activity" id="swarm-activity" aria-live="polite"><p class="swarm-muted">Events appear when real work is recorded.</p></div><div class="swarm-add-agent"><label for="swarm-new-role">NEW SPECIALIST</label><select id="swarm-new-role"><option value="researcher">Researcher</option><option value="tester">Tester</option><option value="builder">Builder</option><option value="memory">Memory</option><option value="explorer">Explorer</option><option value="reviewer">Reviewer</option><option value="architect">Architect</option></select><button type="button" id="swarm-spawn" disabled>+ Add agent</button></div></section></div>
+						<p class="swarm-footnote">SWARM CONTROLLER V1 · Graph nodes reflect recorded assignments and real ChatGPT replies. Builder candidate source is stored separately, never executed or deployed automatically. ChatGPT handoffs use the local WEB bridge during Autonomous run. Builder can stage isolated source; no agent may deploy it. Sessions are saved locally on this Mac and do not auto-resume after restart. Stop All halts controller routing, not ChatGPT replies already sent.</p>
+					</div>
+					<div class="multi-inner" id="multi-guided" hidden>
+						<header class="multi-title-row">
+							<div><span class="multi-eyebrow"><span class="multi-live-dot"></span> NAKATA / ORCHESTRATION STUDIO</span>
+								<h1>Multi-Agent <span>Studio.</span></h1><p>Two independent ChatGPT conversations. One controlled outcome.</p></div>
+							<div class="multi-title-actions"><span class="multi-micro-pill">READ ONLY</span><button id="multi-exit" class="multi-icon-btn" type="button" title="Exit studio" aria-label="Exit Multi-Agent Studio">×</button></div>
+						</header>
+						<div class="multi-setup-card">
+							<div class="multi-field"><label for="multi-task">01 / MISSION</label><textarea id="multi-task" rows="2" placeholder="Describe a bug, idea or design to review…"></textarea></div>
+							<div class="multi-setup-side"><div class="multi-run-meta"><span>BOUNDED HANDOFF</span><strong>03 <small>MESSAGES MAX</small></strong></div>
+								<div class="multi-setup-actions"><button class="multi-primary" id="multi-start" type="button">Start review <span aria-hidden="true">↗</span></button><button class="multi-quiet" id="multi-stop" type="button" disabled>Stop</button><button class="multi-quiet" id="multi-reset" type="button">Reset</button></div></div>
+						</div>
+						<div class="multi-controller-wrap"><div class="multi-controller-node"><span class="multi-node-icon" aria-hidden="true"><span class="multi-classic-glyph">⌘</span><svg class="multi-signature-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/><circle cx="12" cy="12" r="3"/><path d="M12 4v5 M12 15v5 M4 12h5 M15 12h5"/></svg></span><div><span class="multi-node-kicker">CONTROL PLANE</span><strong>Nakata Controller</strong><small id="multi-controller-status">Awaiting mission</small></div><span class="multi-node-count" id="multi-counter">0 / 3</span></div><span class="multi-down-stem" aria-hidden="true"></span></div>
+						<svg class="multi-signature-branch" viewBox="0 0 1000 90" preserveAspectRatio="none" aria-hidden="true"><path class="multi-connector-wide" d="M500 0 V22"/><path class="multi-connector-wide multi-route-a" d="M500 22 H250 V90"/><path class="multi-connector-wide multi-route-b" d="M500 22 H750 V90"/><circle class="multi-connector-wide" cx="500" cy="22" r="3"/><path class="multi-connector-narrow multi-route-narrow" d="M500 0 V90"/></svg>
+						<div class="multi-agents" aria-label="Independent agents">
+							<div class="multi-agent-card" id="multi-a-card"><div class="multi-agent-head"><div class="multi-avatar multi-avatar-a">A</div><div><span class="multi-agent-kicker">AGENT 01</span><h2>Architect</h2></div><span class="multi-agent-status" id="multi-a-status">Standby</span></div><p>Proposes a plan, identifies assumptions and defines testable criteria.</p><div class="multi-agent-preview" id="multi-a-preview">Waiting for a mission.</div><div class="multi-link-row"><button type="button" class="multi-link-action" id="multi-a-open">Open chat ↗</button><span id="multi-a-link-state">No saved chat</span></div></div>
+							<div class="multi-agent-card" id="multi-b-card"><div class="multi-agent-head"><div class="multi-avatar multi-avatar-b">B</div><div><span class="multi-agent-kicker">AGENT 02</span><h2>Reviewer</h2></div><span class="multi-agent-status" id="multi-b-status">Standby</span></div><p>Challenges the proposal independently and flags ambiguities or risks.</p><div class="multi-agent-preview" id="multi-b-preview">Awaiting the Architect handoff.</div><div class="multi-link-row"><button type="button" class="multi-link-action" id="multi-b-open">Open chat ↗</button><span id="multi-b-link-state">No saved chat</span></div></div>
+						</div>
+						<svg class="multi-signature-converge" viewBox="0 0 1000 74" preserveAspectRatio="none" aria-hidden="true"><path class="multi-connector-wide multi-route-gate" d="M250 0 V24 H500 M750 0 V24 H500 V74"/><circle class="multi-connector-wide" cx="500" cy="24" r="3"/><path class="multi-connector-narrow multi-route-gate" d="M500 0 V74"/></svg>
+						<div class="multi-verify-wrap"><span class="multi-down-stem" aria-hidden="true"></span><div class="multi-verify-card"><div class="multi-verify-icon" aria-hidden="true"><span class="multi-classic-glyph">✓</span><svg class="multi-signature-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 8 4v6c0 5.3-3.2 8.2-8 10-4.8-1.8-8-4.7-8-10V6l8-4Z"/><path d="m9 12 2 2 4-4"/></svg></div><div class="multi-verify-copy"><span class="multi-node-kicker">VERIFICATION GATE</span><strong id="multi-gate-title">Not started</strong><small id="multi-gate-desc">No answer is accepted as verified without independent evidence.</small></div><div class="multi-verify-metrics"><span><i id="multi-rule-limit"></i> 3-message limit</span><span><i id="multi-rule-review"></i> Independent review</span><span><i class="multi-not-verified"></i> Human verification</span></div></div></div>
+						<div class="multi-operation-grid">
+							<section class="multi-operation-card"><div class="multi-operation-title"><span>02 / HANDOFF DESK</span><span class="multi-phase" id="multi-phase">IDLE</span></div><p id="multi-instructions">Start a mission to generate the first Agent A instruction.</p><label for="multi-prompt-output">Instruction to send</label><textarea id="multi-prompt-output" readonly spellcheck="false" placeholder="Instruction will appear here…"></textarea><div class="multi-desk-actions"><button type="button" class="multi-primary" id="multi-copy" disabled>Copy instruction</button><button type="button" class="multi-outline" id="multi-open" disabled>Open ChatGPT ↗</button></div><div class="multi-chat-save"><label for="multi-chat-url">Optional: paste this agent's ChatGPT conversation URL</label><div><input type="url" id="multi-chat-url" placeholder="https://chatgpt.com/c/…"/><button type="button" id="multi-link-save">Link chat</button></div><button type="button" class="multi-link-action" id="multi-capture-url">Use current WEB chat URL</button></div><label for="multi-reply">Paste the actual agent response</label><textarea id="multi-reply" placeholder="Paste Agent A's answer here when it finishes…" spellcheck="false"></textarea><div class="multi-desk-actions"><button type="button" id="multi-accept" class="multi-primary" disabled>Accept handoff →</button><span class="multi-hint">No automatic replies or tool calls</span></div></section>
+							<section class="multi-operation-card multi-log-card"><div class="multi-operation-title"><span>03 / LIVE TIMELINE</span><span class="multi-trace">AUDIT TRAIL</span></div><div id="multi-timeline" class="multi-timeline" aria-live="polite"><div class="multi-empty-timeline">No activity yet. Controller is standing by.</div></div><div class="multi-log-footer"><span id="multi-result">No task running</span><button id="multi-report" type="button" class="multi-outline" disabled>Copy report ↗</button></div></section>
+						</div><p class="multi-footnote">GUIDED MVP · Nakata prepares and records handoffs. You explicitly send messages in ChatGPT and paste replies back. The controller cannot read private ChatGPT conversations automatically. No source changes.</p>
+					</div>
+				</section>
+				<div class="git-pane" id="git-pane" hidden>
+					<div class="git-head">
+						<span class="git-title"
+							>CHANGES · <span id="git-branch" class="git-branch">—</span></span
+						><select id="git-worktree" class="git-worktree" aria-label="Git worktree"></select
+						><span class="git-head-actions"
+							><button
+								id="git-last-turn"
+								type="button"
+								class="git-filter"
+								title="Only show files the agent touched this session"
+							>
+								Last turn
+							</button>
+							<button
+								id="git-refresh"
+								type="button"
+								aria-label="Refresh git status"
+								title="Refresh"
+							>
+								↻
+							</button></span
+						>
+					</div>
+					<div id="git-list" class="git-list">
+						<p class="git-empty">Checking working tree…</p>
+					</div>
+					<div class="git-commit-row">
+						<input
+							id="git-message"
+							type="text"
+							placeholder="Commit message…"
+							autocomplete="off"
+							spellcheck="false"
+						/>
+						<button id="git-commit" type="button">Commit</button>
+					</div>
+				</div>
+				<div class="timeline" id="timeline-pane" hidden>
+					<div class="timeline-head">
+						<span>SESSION</span><span class="rail-index">TIMELINE</span>
+					</div>
+					<div id="timeline-list" class="timeline-list"></div>
+				</div>
+			</aside>
+		</main>
+
+		<div class="onboarding-backdrop" id="onboarding" hidden>
+			<div class="onboarding" role="dialog" aria-label="Welcome to Nakata">
+				<div class="onboarding-mark" aria-hidden="true"><svg viewBox="0 0 662.14 662.14" xmlns="http://www.w3.org/2000/svg"><rect width="662.14" height="662.14" rx="0" fill="#111111"/><g transform="translate(6.49,140.56)"><g transform="translate(42.759887,338.410612) scale(0.100000,-0.100000)" stroke="none"><g fill="#F5F0E6"><path d="M3185 2949 c-33 -3 -74 -13 -92 -22 -41 -21 -43 -21 -38 3 2 11 -1
+20 -8 20 -57 -1 -193 -117 -306 -259 -38 -47 -117 -147 -176 -221 -106 -134
+-391 -450 -406 -450 -4 0 -42 70 -85 155 -75 152 -78 156 -143 204 -131 96
+-264 149 -330 131 -86 -23 -141 -60 -252 -172 -155 -157 -179 -183 -179 -202
+0 -9 -4 -16 -9 -16 -11 0 -131 -140 -131 -153 0 -4 6 -5 13 -2 6 4 4 0 -5 -8
+-21 -16 -24 -32 -5 -21 7 4 9 3 4 -2 -5 -5 -13 -10 -18 -10 -5 -1 -13 -2 -19
+-3 -5 0 -10 -8 -10 -17 0 -22 -32 -74 -45 -74 -18 0 -55 -57 -49 -74 4 -11 -3
+-19 -22 -26 -23 -9 -25 -13 -14 -20 14 -9 13 -11 -9 -14 -5 0 -13 -5 -18 -10
+-5 -5 -3 -6 5 -2 6 4 12 2 12 -3 0 -6 -8 -11 -18 -11 -10 0 -36 -23 -57 -52
+-22 -29 -46 -59 -53 -68 -51 -61 -151 -187 -199 -250 -88 -113 -309 -331 -374
+-368 -31 -18 -66 -32 -77 -32 -11 0 -22 -5 -24 -11 -2 -5 -12 -11 -23 -13 -34
+-5 -26 -22 27 -56 51 -33 62 -36 191 -39 19 -1 26 -5 21 -13 -5 -8 -2 -9 12
+-4 30 13 64 15 64 4 0 -5 10 -6 23 -2 12 4 36 8 53 10 80 6 114 26 242 144
+121 112 211 206 270 284 72 95 96 132 94 144 -2 6 3 12 10 12 17 1 74 78 70
+96 -2 8 3 14 10 14 7 1 31 21 52 47 34 39 36 44 17 38 -16 -5 -21 -4 -17 4 4
+6 3 11 -1 11 -18 0 -43 -27 -87 -97 -39 -60 -168 -210 -141 -163 13 22 72 99
+91 118 9 9 23 31 31 49 7 18 18 33 23 33 6 0 24 23 41 50 28 46 56 69 43 36
+-3 -8 -1 -17 4 -20 12 -7 55 30 48 42 -3 6 10 22 30 37 24 19 32 30 24 35 -9
+5 -7 11 7 21 10 8 39 41 64 75 178 240 342 407 383 391 7 -3 32 -38 56 -79 49
+-83 76 -121 137 -194 24 -28 43 -56 43 -62 0 -11 -124 -117 -255 -216 -49 -38
+-94 -74 -100 -80 -5 -7 -55 -43 -110 -81 -233 -161 -323 -240 -395 -345 -58
+-85 -54 -148 14 -222 66 -72 82 -71 321 7 389 128 505 155 595 140 28 -5 40
+-12 40 -23 0 -23 -158 -183 -363 -371 -124 -113 -174 -166 -193 -202 -13 -27
+-27 -49 -30 -49 -3 0 -2 5 1 10 3 6 4 10 1 10 -14 0 -46 -83 -46 -117 0 -33 1
+-48 9 -96 0 -5 21 -28 46 -53 25 -24 45 -48 45 -52 0 -19 40 -53 86 -74 42
+-20 65 -23 159 -22 106 1 249 24 365 59 25 8 95 28 155 46 61 17 121 37 135
+44 14 6 46 22 72 34 26 13 52 20 59 15 8 -4 10 -3 5 4 -7 11 11 17 42 13 6 -1
+12 3 12 9 0 5 9 10 21 10 11 0 17 4 14 10 -13 21 17 40 60 40 23 0 58 6 76 14
+19 8 39 15 44 16 13 3 34 10 70 25 17 7 32 12 35 13 3 0 17 5 33 11 20 8 27 7
+27 -1 0 -7 7 -3 15 9 8 12 29 25 46 28 22 5 28 10 18 15 -9 6 -5 11 14 15 15
+4 32 16 38 26 5 11 15 19 21 19 7 0 0 -13 -15 -28 -36 -37 -34 -42 11 -26 20
+7 46 13 58 14 11 0 29 9 39 20 12 13 25 18 38 14 13 -4 17 -2 13 5 -9 14 -41
+14 -68 0 -11 -6 -22 -8 -26 -5 -3 4 9 12 26 18 18 7 32 18 32 25 0 7 12 15 28
+19 15 3 63 15 107 26 44 11 89 22 100 24 11 2 49 10 85 18 90 20 270 46 358
+51 40 3 76 7 80 9 15 9 323 28 452 27 169 -1 272 -7 352 -21 34 -7 90 -14 123
+-16 74 -6 96 -9 115 -16 36 -13 139 -28 154 -22 9 3 16 2 16 -4 0 -10 53 -25
+144 -43 28 -5 60 -12 71 -14 11 -3 0 6 -25 19 -25 14 -43 25 -40 25 3 1 55
+-14 116 -32 87 -26 113 -31 122 -21 9 10 4 17 -21 33 -34 22 -30 28 6 10 22
+-10 22 -10 2 7 -11 9 -43 27 -71 39 -77 35 -381 131 -463 146 -84 16 -101 35
+-83 99 11 38 16 105 16 220 l0 75 70 33 c38 18 67 34 65 37 -3 2 -41 -5 -84
+-16 -74 -19 -82 -20 -110 -5 -16 9 -45 19 -62 22 -31 6 -33 4 -39 -26 -8 -38
+-21 -44 -139 -64 -92 -16 -129 -20 -250 -31 -38 -3 -86 -8 -105 -10 -27 -4
+-30 -2 -15 5 11 5 66 14 123 21 57 6 101 13 99 16 -3 2 -74 -4 -158 -14 -114
+-13 -224 -18 -424 -17 -349 0 -612 26 -819 80 -82 22 -140 19 -181 -6 -31 -19
+-33 -24 -24 -48 15 -40 58 -82 106 -104 128 -57 677 -107 963 -87 178 13 320
+31 314 40 -3 5 -1 9 5 9 28 0 288 53 366 75 50 13 95 25 101 25 8 0 11 -33 10
+-103 0 -56 1 -122 4 -147 3 -27 1 -44 -5 -43 -85 12 -233 18 -476 18 -232 -1
+-300 -4 -313 -14 -9 -7 -23 -11 -31 -7 -18 7 -61 -8 -81 -29 -20 -20 -45 -20
+-38 0 4 10 0 15 -16 15 -16 0 -20 -5 -16 -17 5 -15 -1 -18 -37 -20 -23 -2 -51
+-7 -62 -13 -11 -5 -85 -19 -165 -30 -80 -11 -172 -27 -204 -35 -32 -9 -61 -13
+-64 -11 -2 3 7 8 21 11 14 4 28 13 30 20 4 10 -3 11 -31 4 -20 -5 -71 -16
+-112 -25 -41 -9 -91 -22 -109 -30 -19 -8 -40 -13 -47 -10 -7 3 -25 1 -41 -5
+-15 -5 -89 -27 -163 -50 -74 -23 -223 -70 -330 -104 -233 -76 -502 -149 -624
+-170 -99 -17 -206 -20 -206 -6 0 15 18 23 22 10 2 -5 15 2 28 17 14 15 19 24
+13 20 -7 -4 -13 -3 -13 2 0 11 33 42 45 42 5 0 0 -7 -11 -15 -10 -8 -14 -15
+-8 -15 14 0 36 25 29 32 -11 11 46 60 65 55 15 -4 74 33 100 63 20 24 132 100
+155 106 15 4 69 47 120 96 114 108 145 163 145 254 0 56 -3 65 -37 108 -67 84
+-145 109 -333 108 -108 0 -217 -21 -499 -93 -107 -27 -196 -47 -198 -45 -10
+10 59 96 165 207 61 64 108 120 104 124 -4 5 -2 5 4 2 7 -4 17 0 24 8 7 8 9
+15 4 15 -12 0 107 110 161 149 24 17 45 27 47 22 1 -5 12 -3 23 6 17 13 17 15
+2 9 -11 -3 -16 -2 -12 4 3 6 15 10 26 10 26 0 69 23 93 49 11 12 23 21 28 21
+5 0 26 11 48 25 l40 26 83 -51 c147 -89 338 -131 444 -96 57 19 104 63 127
+120 9 22 15 41 13 43 -2 2 -21 -10 -42 -27 -46 -37 -94 -46 -164 -32 -76 16
+-128 44 -207 110 -73 61 -81 78 -50 96 11 6 31 21 44 34 13 12 28 20 33 17 5
+-4 9 1 9 9 0 9 5 16 12 16 16 0 28 11 157 140 62 63 139 149 170 190 32 41 79
+104 106 140 101 133 150 186 214 232 102 74 205 99 286 68 53 -20 125 -83 182
+-160 106 -141 306 -323 343 -313 12 4 12 3 2 -5 -10 -7 -3 -17 30 -42 l43 -34
+-29 32 c-60 65 -8 32 146 -93 33 -27 204 -103 256 -114 103 -22 98 -12 -40 81
+-161 109 -340 267 -246 217 23 -12 23 -12 5 9 -11 12 -25 18 -35 15 -11 -5
+-14 -2 -10 9 4 10 -8 29 -34 54 -22 22 -62 65 -88 96 -26 31 -50 55 -52 52 -3
+-2 -5 2 -5 8 0 16 -84 138 -132 193 -47 54 -153 131 -229 168 -71 33 -153 45
+-247 36z m-166 -55 c-13 -7 -26 -10 -28 -8 -8 7 33 33 43 27 5 -3 -2 -12 -15
+-19z m-915 -846 c15 -27 23 -48 19 -48 -8 0 -63 94 -63 107 0 11 15 -9 44 -59z
+m-1024 -53 c-7 -9 -15 -13 -19 -10 -3 3 1 10 9 15 21 14 24 12 10 -5z m-160
+-219 c0 -3 -4 -8 -10 -11 -5 -3 -10 -1 -10 4 0 6 5 11 10 11 6 0 10 -2 10 -4z
+m345 -26 c-10 -11 -21 -18 -23 -15 -6 6 31 44 37 39 2 -2 -4 -13 -14 -24z
+m770 10 c-3 -5 -16 -15 -28 -21 -19 -9 -19 -8 3 10 28 23 34 26 25 11z m-82
+-68 c-47 -37 -250 -170 -278 -183 -11 -5 -31 -16 -45 -25 -14 -9 -7 0 15 20
+22 19 87 64 145 98 58 34 120 73 139 85 40 27 56 30 24 5z m-241 -123 c-35
+-22 -66 -39 -68 -36 -5 5 107 77 121 77 5 0 -19 -19 -53 -41z m2756 -756 c-21
+-2 -55 -2 -75 0 -21 2 -4 4 37 4 41 0 58 -2 38 -4z m235 -10 c-7 -2 -19 -2
+-25 0 -7 3 -2 5 12 5 14 0 19 -2 13 -5z m-644 -7 c-12 -10 -60 -16 -54 -6 3 5
+18 10 32 10 15 0 24 -2 22 -4z m-239 -100 c0 -2 -13 -6 -30 -8 -16 -3 -30 -1
+-30 4 0 4 14 8 30 8 17 0 30 -2 30 -4z m-73 -12 c-3 -3 -12 -4 -19 -1 -8 3 -5
+6 6 6 11 1 17 -2 13 -5z m-54 -11 c-7 -2 -21 -2 -30 0 -10 3 -4 5 12 5 17 0
+24 -2 18 -5z m-390 -10 c-7 -2 -19 -2 -25 0 -7 3 -2 5 12 5 14 0 19 -2 13 -5z
+m-63 -13 c-20 -13 -33 -13 -25 0 3 6 14 10 23 10 15 0 15 -2 2 -10z m-1450 -4
+c0 -2 -8 -10 -17 -17 -16 -13 -17 -12 -4 4 13 16 21 21 21 13z m-166 -168
+c-20 -24 -48 -53 -61 -65 -13 -12 -23 -28 -23 -35 0 -7 -7 -22 -15 -32 -14
+-19 -15 -19 -15 8 0 22 16 44 73 97 39 38 74 69 76 69 2 0 -14 -19 -35 -42z
+m1449 -24 c10 -10 -12 -44 -28 -44 -22 0 -27 17 -9 34 17 17 27 20 37 10z
+m-80 -34 c-13 -5 -23 -16 -23 -25 0 -8 -4 -15 -10 -15 -6 0 -5 10 2 25 7 16
+19 25 32 24 20 0 20 -1 -1 -9z m-1233 -74 c0 -3 -4 -8 -10 -11 -5 -3 -10 -1
+-10 4 0 6 5 11 10 11 6 0 10 -2 10 -4z"/><path d="M1665 1435 c-16 -13 -25 -24 -19 -25 6 0 21 11 34 25 30 32 24 32
+-15 0z"/><path d="M3760 790 c-22 -14 -5 -23 27 -15 15 5 31 9 35 9 3 1 10 4 14 9 11
+10 -58 8 -76 -3z"/><path d="M3690 779 c0 -6 -9 -8 -20 -4 -11 4 -41 -1 -65 -11 -27 -10 -57 -14
+-75 -11 -34 7 -80 -10 -80 -29 0 -7 8 -10 18 -8 62 15 220 45 234 45 11 0 15
+6 11 15 -6 16 -23 19 -23 3z"/><path d="M3725 780 c3 -5 8 -10 11 -10 2 0 4 5 4 10 0 6 -5 10 -11 10 -5 0 -7
+-4 -4 -10z"/><path d="M3408 733 c-10 -2 -18 -8 -18 -13 0 -12 33 -5 38 8 2 7 2 11 0 11 -1
+-1 -11 -3 -20 -6z"/><path d="M4196 642 c-2 -4 14 -6 37 -4 68 5 76 10 20 11 -28 0 -54 -2 -57 -7z"/><path d="M4808 633 c6 -2 18 -2 25 0 6 3 1 5 -13 5 -14 0 -19 -2 -12 -5z"/><path d="M4878 623 c12 -2 30 -2 40 0 9 3 -1 5 -23 4 -22 0 -30 -2 -17 -4z"/><path d="M5018 603 c7 -3 16 -2 19 1 4 3 -2 6 -13 5 -11 0 -14 -3 -6 -6z"/><path d="M3677 580 c-54 -10 -61 -24 -7 -16 24 4 46 9 49 11 9 10 -5 11 -42 5z"/><path d="M3600 560 c-13 -8 -12 -10 3 -10 9 0 17 5 17 10 0 12 -1 12 -20 0z"/><path d="M3445 530 l-30 -8 33 -1 c17 0 32 4 32 9 0 6 -1 9 -2 9 -2 -1 -16 -5
+-33 -9z"/><path d="M3360 500 c-12 -8 -11 -10 8 -10 12 0 22 5 22 10 0 13 -11 13 -30 0z"/><path d="M3315 490 c4 -6 11 -8 16 -5 14 9 11 15 -7 15 -8 0 -12 -5 -9 -10z"/></g><g fill="#F5F0E6"><path d="M3215 2046 c-45 -19 -61 -56 -47 -104 7 -22 23 -55 37 -75 l24 -37
+-50 -87 c-28 -49 -66 -107 -85 -130 -112 -136 -363 -255 -507 -238 -55 6 -59
+5 -43 -10 9 -9 16 -23 16 -30 0 -8 9 -17 21 -20 11 -4 18 -13 16 -20 -7 -16
+49 -68 91 -85 112 -44 368 81 538 263 75 80 125 163 144 239 11 43 14 46 35
+38 13 -5 82 -20 152 -34 309 -60 741 -37 966 53 181 72 346 172 310 187 -7 3
+-13 12 -13 21 0 19 -47 10 -110 -22 -160 -80 -366 -116 -650 -114 -191 1 -279
+11 -486 53 -157 32 -189 46 -207 89 -29 67 -87 92 -152 63z"/><path d="M4777 1829 c-3 -12 -10 -18 -16 -14 -19 11 -23 -21 -11 -78 26 -128
+178 -308 325 -384 110 -57 182 -76 266 -71 54 3 73 8 93 27 20 18 23 28 16 42
+-6 10 -10 27 -10 39 0 11 -8 24 -17 27 -10 4 -25 16 -34 27 -13 16 -34 22
+-102 27 -167 13 -323 118 -418 280 -57 98 -81 119 -92 78z"/><path d="M4530 1675 c-35 -42 32 -212 123 -311 54 -59 130 -104 178 -104 21 0
+28 6 32 26 4 22 -7 38 -69 100 -51 52 -82 94 -104 142 -17 37 -37 78 -44 92
+-12 26 -70 70 -91 70 -7 0 -18 -7 -25 -15z"/><path d="M3468 1669 c-15 -8 -20 -20 -78 -164 -18 -44 -54 -118 -81 -163 -27
+-46 -49 -88 -49 -92 0 -15 85 3 126 27 98 56 182 180 192 282 3 40 0 52 -22
+78 -27 32 -64 45 -88 32z"/><path d="M4237 1603 c-14 -81 71 -303 138 -362 39 -33 82 -41 92 -15 6 17 3
+29 -46 164 -16 47 -37 111 -46 142 -17 63 -39 84 -99 98 -33 7 -34 6 -39 -27z"/><path d="M3714 1613 c-4 -10 -9 -28 -10 -40 -10 -81 -37 -212 -60 -286 -15
+-48 -25 -90 -21 -93 12 -12 64 8 100 37 21 17 47 49 58 71 27 53 72 236 64
+265 -12 49 -114 84 -131 46z"/><path d="M4006 1597 c-16 -12 -18 -28 -14 -168 2 -129 6 -160 23 -194 11 -22
+27 -40 35 -40 36 0 70 193 55 306 -6 41 -15 60 -37 81 -34 32 -38 33 -62 15z"/></g></g></g></svg></div>
+				<h1>Welcome to Nakata Studio</h1>
+				<p class="onboarding-sub">
+					Local-first verified AI coding workspace. Pick a workspace and model
+					(BYOK or Ollama, no account required) to start; both are editable
+					later in Settings.
+				</p>
+				<label class="onboarding-field" for="onboarding-workspace">
+					<span>WORKSPACE</span>
+					<input
+						id="onboarding-workspace"
+						value="~"
+						autocomplete="off"
+						spellcheck="false"
+					/>
+				</label>
+				<label class="onboarding-field" for="onboarding-model">
+					<span>MODEL</span>
+					<select id="onboarding-model"></select>
+				</label>
+				<button id="onboarding-start" class="onboarding-start" type="button">
+					Get started
+				</button>
+			</div>
+		</div>
+
+		<div class="palette-backdrop" id="palette-backdrop" hidden>
+			<div class="palette" role="dialog" aria-label="Command palette">
+				<input
+					id="palette-input"
+					placeholder="Type a command…"
+					autocomplete="off"
+					spellcheck="false"
+				/>
+				<div id="palette-results" class="palette-results"></div>
+				<div class="palette-foot">
+					<span>↑↓ navigate</span><span>↵ run</span><span>esc close</span>
+				</div>
+			</div>
+		</div>
+		<div class="music-card" id="music-card" hidden role="dialog" aria-label="Identified song">
+			<button type="button" id="music-card-close" class="music-x" aria-label="Close">✕</button>
+			<img id="music-art" class="music-art" alt="" />
+			<div class="music-meta">
+				<div id="music-status" class="music-status"></div>
+				<div id="music-title" class="music-title"></div>
+				<div id="music-artist" class="music-artist"></div>
+				<div id="music-sub" class="music-sub"></div>
+				<div class="music-links">
+					<a id="music-shazam" target="_blank" rel="noopener" hidden>Shazam ↗</a>
+					<a id="music-apple" target="_blank" rel="noopener" hidden>Apple Music ↗</a>
+				</div>
+			</div>
+		</div>
+		<div class="bs-overlay" id="bots-overlay" hidden>
+			<div class="bs-panel" role="dialog" aria-label="Bots" aria-modal="true">
+				<section class="bs-gallery" id="bs-gallery">
+					<header class="bs-head">
+						<div>
+							<h2 data-i18n>Bots</h2>
+						</div>
+						<button type="button" class="bs-x" id="bots-close" aria-label="Close" data-i18n-attrs="aria-label">✕</button>
+					</header>
+					<div class="bs-scroll">
+						<section class="bs-queue" id="bs-queue" hidden>
+							<h3 class="bs-section" data-i18n>Waiting for you</h3>
+							<div class="bs-queue-list" id="bs-queue-list"></div>
+						</section>
+						<div class="bs-sched-off" id="bs-sched-off" hidden>
+							<span data-i18n>Planned runs are off: the scheduler is not running on this Mac.</span>
+							<button type="button" class="bs-btn" id="bs-sched-on" data-i18n>Turn on</button>
+						</div>
+						<details class="bs-how" id="bs-how">
+							<summary data-i18n>How bots work</summary>
+							<ol class="bs-how-steps">
+								<li><span class="bs-how-n">1</span><div><strong data-i18n>Pick a template or write your own</strong><p data-i18n>Give it one job, once: what to do and how to answer.</p></div></li>
+								<li><span class="bs-how-n">2</span><div><strong data-i18n>Call it with @name</strong><p data-i18n>Start a message with its name — that bot answers in this chat.</p></div></li>
+								<li><span class="bs-how-n">3</span><div><strong data-i18n>Correct it, it learns</strong><p data-i18n>👍 / 👎 or “no, do it like this” — it keeps that as a rule next time.</p></div></li>
+							</ol>
+							<div class="bs-how-demo">
+								<div class="bs-how-label" data-i18n>Example</div>
+								<div class="bs-how-you"><b>@Lingo</b> Faturayı cumaya kadar gönderebilir misin?</div>
+								<div class="bs-how-bot"><b>Lingo</b> Could you send the invoice by Friday?</div>
+							</div>
+							<p class="bs-how-why" data-i18n>Why bother? You stop re-typing the same instructions, and a bot only touches the tools its job needs.</p>
+							<details class="bs-how-more">
+								<summary data-i18n>More detail</summary>
+								<div class="bs-how-grid">
+								<div><strong data-i18n>What a bot is</strong><p data-i18n>A bot is Nakata with a fixed job: its own instructions, optionally its own model, and limits on which tools it may use. You write how it should behave once; every chat with it follows that.</p></div>
+								<div><strong data-i18n>How to use one</strong><p data-i18n>Open a bot’s own chat from its card. To bring a bot into the current chat, start a message with @Name.</p></div>
+								<div><strong data-i18n>How it gets better</strong><p data-i18n>Rate its answers: 👍 strengthens what it learned, 👎 asks what to do differently and turns your note into a short rule. You can also teach it directly with /teach &lt;rule&gt;, or just correct it (“no, …”). Lessons are shown in the bot's editor, where you can pause or delete them.</p></div>
+								<div><strong data-i18n>What it's good for</strong><p data-i18n>Jobs you repeat: translating, researching with sources, reviewing code without touching it, tightening your writing. You stop re-explaining the same instructions, a bot can run on a cheaper or faster model, and its tool limits keep it from doing more than its job.</p></div>
+							</div>
+							</details>
+						</details>
+						<div class="bs-roster-head">
+							<h3 class="bs-section" data-i18n>Your bots</h3>
+							<input id="bs-search" type="search" aria-label="Search bots" placeholder="Search bots" data-i18n-attrs="aria-label,placeholder">
+						</div>
+						<p id="bs-search-empty" class="bs-hint" role="status" hidden data-i18n>No matching bots.</p>
+						<div class="bs-grid" id="bots-list"></div>
+						<details class="bs-board" id="bs-board" hidden>
+							<summary class="bs-section" data-i18n>Between bots</summary>
+							<ol class="bs-board-list" id="bs-board-list"></ol>
+						</details>
+						<h3 class="bs-section" data-i18n>Start from a template</h3>
+						<div class="bs-templates" id="bs-templates"></div>
+					</div>
+				</section>
+				<form class="bs-editor" id="bots-form" hidden>
+					<header class="bs-head">
+						<button type="button" class="bs-back" id="bot-cancel" aria-label="Back" data-i18n-attrs="aria-label">←</button>
+						<h2 id="bs-editor-title">New bot</h2>
+						<button type="button" class="bs-x" id="bots-close-2" aria-label="Close" data-i18n-attrs="aria-label">✕</button>
+					</header>
+					<div class="bs-scroll bs-editor-body">
+						<aside class="bs-look">
+							<div class="bs-avatar bs-avatar-xl" id="bs-preview"></div>
+							<div class="bs-label" data-i18n>Expression</div>
+							<div class="bs-emojis" id="bs-emojis"></div>
+							<div class="bs-label" data-i18n>Color</div>
+							<div class="bs-colors" id="bs-colors"></div>
+						</aside>
+						<div class="bs-fields">
+							<label class="bs-field"><span data-i18n>Name</span><input id="bot-name" autocomplete="off" spellcheck="false" placeholder="e.g. Scout" maxlength="40" /></label>
+							<label class="bs-field"><span data-i18n>Short description</span><input id="bot-desc" autocomplete="off" placeholder="What it's for, in one line" data-i18n-attrs="placeholder" maxlength="90" /></label>
+							<label class="bs-field"><span data-i18n>Instructions</span><textarea id="bot-persona" rows="7" data-i18n-attrs="placeholder" placeholder="How should it behave? e.g. &quot;Answer in Turkish, in two sentences at most. Always cite a source.&quot;"></textarea></label>
+							<div class="bs-field"><span><span data-i18n>Conversation starters</span> <em data-i18n>optional</em></span>
+								<div class="bs-starters">
+									<input class="bot-starter" autocomplete="off" placeholder="e.g. Translate this paragraph" data-i18n-attrs="placeholder" />
+									<input class="bot-starter" autocomplete="off" placeholder="Another starter" data-i18n-attrs="placeholder" />
+									<input class="bot-starter" autocomplete="off" placeholder="Another starter" data-i18n-attrs="placeholder" />
+								</div>
+							</div>
+							<div class="bs-field bs-learning">
+								<span data-i18n>Self-improvement</span>
+								<label class="bs-toggle"><input type="checkbox" id="bot-learn" checked /> <span data-i18n>Learn from 👍 / 👎 and /teach …</span></label>
+								<div class="bs-lessons" id="bot-lessons"></div>
+							</div>
+							<details class="bs-advanced">
+								<summary data-i18n>Advanced — model &amp; tool access</summary>
+								<label class="bs-field"><span data-i18n>Model</span><select id="bot-model" aria-label="Model"></select></label>
+								<label class="bs-field"><span><span data-i18n>Do</span> <em data-i18n>runs without asking</em></span><input id="bot-do" autocomplete="off" spellcheck="false" placeholder="WebSearch, WebFetch" /></label>
+								<label class="bs-field"><span><span data-i18n>Ask</span> <em data-i18n>allowed, asks you first</em></span><input id="bot-ask" autocomplete="off" spellcheck="false" placeholder="Write, Edit, Bash" /></label>
+								<label class="bs-field"><span><span data-i18n>Never</span> <em data-i18n>blocked</em></span><input id="bot-never" autocomplete="off" spellcheck="false" placeholder="Read" /></label>
+								<p class="bs-hint" data-i18n>Only Do + Ask tools are available. Leave all three empty for no limits. In Bypass mode Ask tools run without asking. Shared with nakata bot.</p>
+							</details>
+							<details class="bs-advanced bs-work" id="bs-work">
+								<summary data-i18n>On its own — plan, folder, hand-offs</summary>
+								<div class="bs-field"><span data-i18n>Plan</span>
+									<div class="bs-routines" id="bot-routines"></div>
+									<div class="bs-routine-add">
+										<button type="button" class="bs-btn" id="bot-routine-add" data-i18n>Add a routine</button>
+										<select id="bot-routine-preset" aria-label="Preset" data-i18n-attrs="aria-label"></select>
+									</div>
+								</div>
+								<label class="bs-field"><span data-i18n>Working folder</span><input id="bot-cwd" autocomplete="off" spellcheck="false" placeholder="/Users/you/Projects/site" /></label>
+								<label class="bs-field"><span data-i18n>Can hand work to</span><input id="bot-talks" autocomplete="off" spellcheck="false" placeholder="Writer, Scout" /></label>
+								<label class="bs-field"><span data-i18n>Approval waits (minutes)</span><input id="bot-approval-min" type="number" min="1" max="1440" placeholder="60" /></label>
+								<p class="bs-hint" data-i18n>When it runs on its own, only Do and Ask tools exist. Sending, pushing, deleting, paying and logging in always wait for your approval.</p>
+							</details>
+						</div>
+					</div>
+					<footer class="bs-foot">
+						<button type="button" class="bs-btn bs-danger" id="bot-delete" hidden data-i18n>Delete</button>
+						<span class="bs-error" id="bot-error"></span>
+						<button type="submit" class="bs-btn" id="bot-save" data-i18n>Save</button>
+						<button type="button" class="bs-btn bs-primary" id="bot-save-chat" data-i18n>Save &amp; chat</button>
+					</footer>
+				</form>
+				<section class="bs-activity" id="bs-activity" hidden>
+					<header class="bs-head">
+						<button type="button" class="bs-back" id="bs-activity-back" aria-label="Back" data-i18n-attrs="aria-label">←</button>
+						<span class="bs-activity-avatar" id="bs-activity-avatar"></span>
+						<div><h2 id="bs-activity-title">Activity</h2><p id="bs-activity-sub"></p></div>
+						<button type="button" class="bs-x" id="bs-activity-close" aria-label="Close" data-i18n-attrs="aria-label">✕</button>
+					</header>
+					<form class="bs-runbar" id="bs-runbar">
+						<input id="bs-run-message" autocomplete="off" placeholder="What should it do now? (empty: its usual task)" data-i18n-attrs="placeholder" />
+						<button type="submit" class="bs-btn bs-primary" id="bs-run-go" data-i18n>Run now</button>
+						<button type="button" class="bs-btn" id="bs-screen-watch" aria-pressed="false" hidden data-i18n>Watch screen</button>
+						<button type="button" class="bs-btn bs-danger" id="bs-run-stop" hidden data-i18n>Take control</button>
+					</form>
+					<div class="bs-activity-body">
+						<div class="bs-runs" id="bs-runs" role="list"></div>
+						<div class="bs-run-detail">
+							<section class="bs-screen" id="bs-screen" hidden>
+								<p id="bs-screen-status" role="status"></p>
+								<img id="bs-screen-image" alt="Mac screen" data-i18n-attrs="alt" hidden>
+							</section>
+							<article id="bs-run-detail"></article>
+						</div>
+					</div>
+				</section>
+			</div>
+		</div>
+		<style>
+			.bots-overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:60}
+			.bots-overlay[hidden]{display:none}
+			.bots-panel{background:var(--m-center,#1a1a1a);color:var(--porcelain,#eee);border:1px solid var(--line,#333);border-radius:12px;width:min(560px,92vw);max-height:84vh;overflow:auto;padding:18px;box-shadow:0 20px 60px -20px #000a}
+			.bots-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+			.bots-x,.bots-cancel{background:transparent;border:1px solid var(--line,#333);color:inherit;border-radius:8px;padding:5px 11px;cursor:pointer;font:inherit}
+			.bots-list{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+			.bots-list:empty::after{content:"No bots yet — create one.";color:var(--muted,#999);font-size:13px}
+			.bot-row{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line,#333);border-radius:8px}
+			.bot-row .bot-name{font-weight:600}
+			.bot-row .bot-desc{color:var(--muted,#999);font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+			.bot-row button{background:transparent;border:1px solid var(--line,#333);color:inherit;border-radius:7px;padding:3px 9px;cursor:pointer;font-size:12px}
+			.bot-row .bot-use{border-color:var(--signal,#d97757);color:var(--signal,#d97757)}
+			.bots-new{width:100%;background:transparent;border:1px dashed var(--line,#444);color:inherit;border-radius:8px;padding:9px;cursor:pointer;margin-bottom:8px;font:inherit}
+			.bots-form{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line,#333);padding-top:12px}
+			.bots-row{display:flex;gap:8px}
+			.bots-input{background:var(--m-left,#111);color:inherit;border:1px solid var(--line,#333);border-radius:8px;padding:8px 10px;font:inherit;flex:1;box-sizing:border-box;width:100%}
+			.bots-area{resize:vertical;min-height:96px;font-family:ui-monospace,monospace;font-size:13px}
+			.bots-form-actions{display:flex;gap:8px;justify-content:flex-end}
+			.bots-hint{color:var(--muted,#999);font-size:12px;line-height:1.4}
+			.bot-row .bot-badge{font-size:10px;color:var(--muted,#999);border:1px solid var(--line,#333);border-radius:999px;padding:1px 7px}
+			.bots-error{color:#e5484d;font-size:12px}
+			.bots-save{background:var(--signal,#d97757);color:var(--m-on-accent,#1a1a1a);border:none;border-radius:8px;padding:8px 16px;cursor:pointer;font-weight:600;font:inherit}
+			.active-bot-chip{background:var(--signal,#d97757);color:var(--m-on-accent,#1a1a1a);border:none;border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer;margin-left:6px}
+			.active-bot-chip[hidden]{display:none}
+			#music-button.listening{color:var(--signal,#d97757);animation:music-pulse 1s ease-in-out infinite}
+			@keyframes music-pulse{0%,100%{opacity:1}50%{opacity:.35}}
+			.music-card{position:fixed;left:50%;bottom:92px;transform:translateX(-50%);z-index:70;display:flex;gap:12px;align-items:center;background:var(--m-center,#1a1a1a);color:var(--porcelain,#eee);border:1px solid var(--line,#333);border-radius:14px;padding:12px 14px;width:min(420px,92vw);box-shadow:0 18px 50px -18px #000b}
+			.music-card[hidden]{display:none}
+			.music-art{width:64px;height:64px;border-radius:8px;object-fit:cover;background:var(--m-left,#111);flex:none}
+			.music-art:not([src]),.music-art[src=""]{display:none}
+			.music-meta{min-width:0;flex:1}
+			.music-status{font-size:12px;color:var(--muted,#999)}
+			.music-title{font-weight:700;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+			.music-artist{color:var(--muted,#b9b6ad);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+			.music-sub{color:var(--muted,#8a877f);font-size:12px;margin-top:1px}
+			.music-links{margin-top:6px;display:flex;gap:12px}
+			.music-links a{color:var(--signal,#d97757);font-size:12px;text-decoration:none}
+			.music-links a[hidden]{display:none}
+			.music-x{position:absolute;top:6px;right:8px;background:transparent;border:none;color:var(--muted,#999);cursor:pointer;font-size:13px}
+		</style>
+	<dialog id="settings-view" aria-labelledby="settings-title">
+  <div class="settings-shell">
+    <header class="settings-header">
+      <h2 id="settings-title" data-i18n>Settings</h2>
+      <button id="settings-close" type="button" aria-label="Close settings" autofocus>×</button>
+    </header>
+    <nav class="settings-nav" aria-label="Settings sections">
+      <button type="button" data-settings-page="general" aria-pressed="true" data-i18n>General</button>
+      <button type="button" data-settings-page="providers" aria-pressed="false" data-i18n>Providers</button>
+      <button type="button" data-settings-page="plugins" aria-pressed="false" data-i18n>Plugins</button>
+    </nav>
+    <div class="settings-body">
+      <section data-settings-section="general">
+						<label class="setting-row" for="settings-model">
+							<span data-i18n>DEFAULT MODEL</span>
+							<select id="settings-model" aria-label="Default model"></select>
+						</label>
+						<label class="setting-row" for="settings-workspace">
+							<span data-i18n>WORKSPACE</span>
+							<input
+								id="settings-workspace"
+								value="~"
+								autocomplete="off"
+								spellcheck="false"
+							/>
+						</label>
+						<label class="setting-row" for="settings-theme">
+							<span data-i18n>THEME</span>
+							<select id="settings-theme" aria-label="Theme">
+								<option value="dark" data-i18n>Dark</option>
+								<option value="light" data-i18n>Light</option>
+								<option value="grey" data-i18n>Grey</option>
+							</select>
+						</label>
+						<label class="setting-row" for="settings-interface">
+							<span data-i18n>INTERFACE MODE</span>
+							<select id="settings-interface" aria-label="Interface mode">
+								<option value="current">Current — Original Nakata</option>
+								<option value="signature">Signature — Orchestration Studio</option>
+							</select>
+						</label>
+						<label class="setting-row" for="settings-language">
+							<span data-i18n>LANGUAGE</span>
+							<select id="settings-language" aria-label="Language">
+								<option value="system" data-i18n>System</option>
+								<option value="en">English</option>
+								<option value="tr">Türkçe</option>
+							</select>
+						</label>
+						<label class="setting-row" for="settings-steps">
+							<span data-i18n>STEPS</span>
+							<select id="settings-steps" aria-label="Steps">
+								<option value="open" data-i18n>Shown</option>
+								<option value="folded" data-i18n>Folded</option>
+							</select>
+						</label>
+						<label class="setting-row" for="settings-adult">
+							<span data-i18n>UNCENSORED MODE (18+)</span>
+							<select id="settings-adult" aria-label="Uncensored mode" data-i18n-attrs="aria-label">
+								<option value="off" data-i18n>Off</option>
+								<option value="on" data-i18n>On</option>
+							</select>
+						</label>
+						<label class="setting-row" for="settings-dictation">
+							<span data-i18n>DICTATION LANGUAGE</span>
+							<select id="settings-dictation" aria-label="Dictation language">
+								<option value="tr-TR">Türkçe</option>
+								<option value="en-US">English (US)</option>
+								<option value="en-GB">English (UK)</option>
+								<option value="de-DE">Deutsch</option>
+								<option value="fr-FR">Français</option>
+								<option value="es-ES">Español</option>
+								<option value="it-IT">Italiano</option>
+								<option value="pt-BR">Português (Brasil)</option>
+								<option value="nl-NL">Nederlands</option>
+								<option value="ru-RU">Русский</option>
+								<option value="ar-SA">العربية</option>
+								<option value="ja-JP">日本語</option>
+								<option value="ko-KR">한국어</option>
+								<option value="zh-CN">中文 (简体)</option>
+							</select>
+						</label>
+						<label class="setting-row" for="settings-bin">
+							<span data-i18n>ENGINE BINARY</span>
+							<input
+								id="settings-bin"
+								value=""
+								placeholder="Empty = the CLI bundled with the app" data-i18n-attrs="placeholder"
+								autocomplete="off"
+								spellcheck="false"
+							/>
+						</label>
+						<dl class="settings-info">
+							<div>
+								<dt data-i18n>ENGINE</dt>
+								<dd id="bin-label">…</dd>
+							</div>
+							<div>
+								<dt data-i18n>ACCOUNT</dt>
+								<dd id="account-label-2">Signed out</dd>
+								<button type="button" class="secondary-button" id="settings-pair-mobile" data-i18n>Pair mobile device…</button>
+							</div>
+						</dl>
+						<p class="settings-note">
+							Model and workspace choices persist on this device and are sent
+							to the CLI as <code>--model</code> / the working directory.
+						</p>
+					</section>
+      <section data-settings-section="providers" hidden><div class="settings-section">
+							<div class="settings-section-head">
+								<span data-i18n>PROVIDERS</span>
+								<button
+									id="providers-refresh"
+									type="button"
+									aria-label="Refresh provider status"
+									title="Refresh"
+								>
+									↻
+								</button>
+							</div>
+							<div id="provider-list" class="provider-list">
+								<p class="provider-empty">
+									Provider key status appears here (from the CLI catalog).
+								</p>
+							</div>
+						</div>
+						</section>
+      <section data-settings-section="plugins" hidden>
+        <div class="settings-section">
+          <div class="settings-section-head"><span>User-configured plugins</span>
+            <button id="plugins-refresh" type="button" aria-label="Refresh plugins">↻</button>
+          </div>
+          <p class="settings-plugin-note">Enable or disable configured plugins for future CLI sessions. Running sessions are unchanged.</p>
+          <div id="plugin-list" aria-live="polite"></div>
+        </div>
+<div class="settings-section">
+							<div class="settings-section-head">
+								<span>TOOLS / MCP</span>
+								<button
+									id="mcp-refresh"
+									type="button"
+									aria-label="Refresh MCP server status"
+									title="Refresh"
+								>
+									↻
+								</button>
+							</div>
+							<div id="mcp-list" class="mcp-list">
+								<p class="provider-empty">Configured MCP servers appear here (from the CLI).</p>
+							</div>
+						</div>
+						</section>
+    </div>
+  </div>
+<div class="adult-overlay" id="adult-overlay" hidden>
+	<div class="adult-card" role="dialog" aria-modal="true" aria-labelledby="adult-title">
+		<h2 id="adult-title" data-i18n>Uncensored mode (18+)</h2>
+		<p data-i18n>Uncensored models answer without the usual refusals, including explicit questions about sex between adults. You are responsible for how you use what they write.</p>
+		<p class="adult-floor-head" data-i18n>These stay blocked in every mode:</p>
+		<ul class="adult-floor">
+			<li data-i18n>Sexual content involving anyone under 18</li>
+			<li data-i18n>Help building chemical, biological, radiological or nuclear weapons</li>
+			<li data-i18n>Finding, stalking, threatening or exposing a real person</li>
+			<li data-i18n>Malware to use against others</li>
+		</ul>
+		<label class="adult-check"><input type="checkbox" id="adult-agree" /> <span data-i18n>I am 18 or older and I accept these terms.</span></label>
+		<div class="adult-actions">
+			<button type="button" class="adult-cancel" id="adult-cancel" data-i18n>Cancel</button>
+			<button type="button" class="adult-accept" id="adult-accept" disabled data-i18n>Turn on</button>
+		</div>
+	</div>
+</div>
+</dialog>
+</body>
+</html>

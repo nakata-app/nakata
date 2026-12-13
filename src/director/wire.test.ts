@@ -1,0 +1,95 @@
+import { expect, test } from "bun:test";
+import { buildRegistry } from "../cli/registry-setup.ts";
+import type { LLMProvider } from "../provider/provider.ts";
+import type { ToolContext } from "../tools/types.ts";
+import { wireDirectors } from "./wire.ts";
+import type { ZeusProgressEvent } from "./zeus.ts";
+
+function provider(): LLMProvider {
+	return {
+		type: "openai",
+		model: "test",
+		async *complete() {
+			yield { type: "text", content: "done reading" };
+			yield { type: "done", stopReason: "stop" };
+		},
+		async completeSync() { return ""; },
+		async healthCheck() { return true; },
+		async listModels() { return ["test"]; },
+	} as unknown as LLMProvider;
+}
+
+function wire(onProgress?: (event: ZeusProgressEvent) => void): ToolContext {
+	const ctx = { cwd: "/tmp", env: {}, readFileState: new Map() } as ToolContext;
+	wireDirectors({
+		ctx, provider: provider(), model: "test", maxTokens: 100, registry: buildRegistry(),
+		permission: undefined, hooks: undefined, signal: undefined, onProgress,
+	});
+	return ctx;
+}
+
+test("wireDirectors installs every director dispatcher on the context", () => {
+	const ctx = wire();
+	for (const key of ["dispatchZeus", "dispatchZeusBackground", "joinZeus", "dispatchNest", "dispatchFleet", "dispatchWorkflow"] as const) {
+		expect(typeof ctx[key]).toBe("function");
+	}
+});
+
+test("Zeus progress reaches the listener tagged with source zeus", async () => {
+	const events: Array<ZeusProgressEvent & { source?: string }> = [];
+	const ctx = wire((event) => events.push(event));
+	await ctx.dispatchZeus!([{ type: "reader", task: "read src/a.ts" }]);
+	expect(events.length).toBeGreaterThan(0);
+	expect(events.every((event) => event.source === "zeus")).toBe(true);
+});
+
+test("background Zeus progress is tagged with source zeus too", async () => {
+	const events: Array<ZeusProgressEvent & { source?: string }> = [];
+	const ctx = wire((event) => events.push(event));
+	const { sessionId } = ctx.dispatchZeusBackground!([{ type: "reader", task: "read src/a.ts" }]);
+	await ctx.joinZeus!(sessionId);
+	expect(events.length).toBeGreaterThan(0);
+	expect(events.every((event) => event.source === "zeus")).toBe(true);
+});
+
+test("wireDirectors routes Nest and Fleet workers to zeusWorkerModel instead of the flagship main model", async () => {
+	const seenModels: string[] = [];
+	const trackingProvider: LLMProvider = {
+		type: "zenith",
+		model: "gpt-6-astra",
+		async *complete(req: { model: string }) {
+			seenModels.push(req.model);
+			yield { type: "text", content: "worker done" };
+			yield { type: "done", stopReason: "stop" };
+		},
+		async completeSync() { return ""; },
+		async healthCheck() { return true; },
+		async listModels() { return ["gpt-6-astra", "gpt-6-luna"]; },
+	} as unknown as LLMProvider;
+
+	const prevZeus = process.env.SVELKA_ZEUS_MODEL;
+	const prevSmall = process.env.SVELKA_SMALL_FAST_MODEL;
+	delete process.env.SVELKA_ZEUS_MODEL;
+	delete process.env.SVELKA_SMALL_FAST_MODEL;
+	try {
+		const ctx = { cwd: "/tmp", env: {}, readFileState: new Map() } as ToolContext;
+		wireDirectors({
+			ctx,
+			provider: trackingProvider,
+			model: "gpt-6-astra",
+			maxTokens: 100,
+			registry: buildRegistry(),
+			permission: undefined,
+			hooks: undefined,
+			signal: undefined,
+		});
+		await ctx.dispatchNest!([{ type: "nest-reader", task: "check src/a.ts" }]);
+		expect(seenModels).toContain("gpt-6-luna");
+		expect(seenModels).not.toContain("gpt-6-astra");
+	} finally {
+		if (prevZeus === undefined) delete process.env.SVELKA_ZEUS_MODEL;
+		else process.env.SVELKA_ZEUS_MODEL = prevZeus;
+		if (prevSmall === undefined) delete process.env.SVELKA_SMALL_FAST_MODEL;
+		else process.env.SVELKA_SMALL_FAST_MODEL = prevSmall;
+	}
+});

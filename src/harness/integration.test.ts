@@ -1,0 +1,188 @@
+// Integration smoke test: proves the self-improving pipeline runs end-to-end
+// (self-repair + failure-memory + meta-improvement) on a failed episode, is
+// LLM-free and deterministic, and writes only under SVELKA_RUNTIME_HOME so a
+// test never touches the real ~/.svelka profile.
+
+import { describe, expect, test, afterAll } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { EpisodeOutcome, ToolTraceEntry, VerificationCheck } from "../evolution/types.ts";
+import { runSelfImprovingPipeline } from "./integration.ts";
+import { appendEpisodeOutcome } from "../evolution/store.ts";
+
+const originalHome = process.env.SVELKA_RUNTIME_HOME;
+const testHome = mkdtempSync(join(tmpdir(), "svelka-harness-int-"));
+process.env.SVELKA_RUNTIME_HOME = testHome;
+
+afterAll(() => {
+	if (originalHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+	else process.env.SVELKA_RUNTIME_HOME = originalHome;
+	rmSync(testHome, { recursive: true, force: true });
+});
+
+function tool(name: string, isError: boolean): ToolTraceEntry {
+	return { sequence: 1, name, inputHash: "in", resultHash: "out", isError, durationMs: 10 };
+}
+
+function check(name: string, status: VerificationCheck["status"]): VerificationCheck {
+	return { name, status, required: true, durationMs: 10 };
+}
+
+function baseEpisode(overrides: Partial<EpisodeOutcome>): EpisodeOutcome {
+	return {
+		version: 1,
+		episodeId: "ep-int",
+		sessionId: "sess-int",
+		repository: { cwdDigest: "d", initialHead: null, attestation: "a" },
+		hashes: { model: "m", prompt: "p", toolSchema: "t" },
+		toolTrace: [tool("bash", true)],
+		workspace: { beforeHash: "a", afterHash: "b" },
+		mutations: [],
+		checks: [check("verify", "failed")],
+		stopReason: "429 rate limit",
+		durationMs: 100,
+		tokens: { input: 10, output: 4 },
+		costUsd: 0.001,
+		outcome: "FAILED",
+		startedAt: new Date(0).toISOString(),
+		finishedAt: new Date(1000).toISOString(),
+		...overrides,
+	};
+}
+
+function failedEpisode(): EpisodeOutcome {
+	return baseEpisode({});
+}
+
+describe("runSelfImprovingPipeline", () => {
+	test("reserved holdout episodes cannot seed proposals through any mining input", () => {
+		const home = mkdtempSync(join(tmpdir(), "svelka-holdout-"));
+		try {
+			const episode = baseEpisode({episodeId:"training"});
+			const heldout = baseEpisode({episodeId:"reserved"});
+			appendEpisodeOutcome({episode:heldout, home});
+			const result = runSelfImprovingPipeline({episode, otherEpisodes:[heldout], holdoutEpisodes:[heldout], home});
+			expect(result.evolutionClusters).toEqual([]);
+			expect(result.evolutionSuggestions).toEqual([]);
+			const control = runSelfImprovingPipeline({episode, otherEpisodes:[baseEpisode({episodeId:"training-2"})], holdoutEpisodes:[heldout], home});
+			expect(control.evolutionClusters.length).toBeGreaterThan(0);
+			expect(control.evolutionClusters.every(cluster => !cluster.episodeIds.includes("reserved"))).toBe(true);
+		} finally { rmSync(home, {recursive:true,force:true}); }
+	});
+	test("runs on a FAILED episode and produces a non-empty report", () => {
+		// An isolated home matters: the failure memory is idempotent per
+		// episodeId, so reusing the operator's real store silently returns a
+		// null record once "ep-int" has been recorded on this machine.
+		const home = mkdtempSync(join(tmpdir(), "svelka-int-report-"));
+		try {
+			const result = runSelfImprovingPipeline({ episode: failedEpisode(), home });
+			expect(result.episodeId).toBe("ep-int");
+			// A failed episode must be picked up by self-repair + failure memory.
+			expect(result.selfRepair).not.toBeNull();
+			expect(result.selfRepair!.attempted).toBe(true);
+			expect(result.failureRecord).not.toBeNull();
+			// Report must be non-empty and mention the failure class.
+			expect(result.report.length).toBeGreaterThan(0);
+			expect(result.report).toContain("Self-Repair");
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	test("skips self-repair for a VERIFIED episode (no failure signals)", () => {
+		const verified = baseEpisode({
+			outcome: "VERIFIED",
+			stopReason: "",
+			toolTrace: [tool("bash", false)],
+			checks: [check("verify", "passed")],
+		});
+		const result = runSelfImprovingPipeline({ episode: verified });
+		expect(result.selfRepair).toBeNull();
+		expect(result.failureRecord).toBeNull();
+	});
+
+	test("is deterministic and does not throw", () => {
+		expect(() => runSelfImprovingPipeline({ episode: failedEpisode() })).not.toThrow();
+		const a = runSelfImprovingPipeline({ episode: failedEpisode() });
+		const b = runSelfImprovingPipeline({ episode: failedEpisode() });
+		expect(a.selfRepair?.diagnosis.failureClass).toBe(b.selfRepair?.diagnosis.failureClass);
+	});
+
+	test("a healthy episode still reconciles the store and applies nothing twice", () => {
+		const isolated = mkdtempSync(join(tmpdir(), "svelka-harness-reconcile-"));
+		try {
+			const metaRoot = join(isolated, ".svelka", "meta-improvement");
+			mkdirSync(metaRoot, { recursive: true });
+			// The state a live profile reached: one rule accepted twice under two ids,
+			// both listed in applied.json, written while the old generation path ran.
+			const first = {
+				id: "p-accepted-1",
+				domain: "workflow",
+				improvement: { content: "Break a no-mutation turn into smaller sub-tasks." },
+				triggerPattern: "3 recent episodes produced no mutations",
+				evidenceEpisodeIds: ["e-1", "e-2", "e-3"],
+				confidence: 0.8,
+				createdAt: "2026-01-01T00:00:00.000Z",
+				validated: true,
+				status: "accepted",
+			};
+			const second = { ...first, id: "p-accepted-2", createdAt: "2026-01-02T00:00:00.000Z" };
+			writeFileSync(join(metaRoot, "proposals.json"), JSON.stringify([first, second], null, 2), {
+				mode: 0o600,
+			});
+			writeFileSync(join(metaRoot, "applied.json"), JSON.stringify([first, second], null, 2), {
+				mode: 0o600,
+			});
+
+			const verified = baseEpisode({
+				episodeId: "ep-healthy",
+				outcome: "VERIFIED",
+				stopReason: "",
+				toolTrace: [tool("bash", false)],
+				checks: [check("verify", "passed")],
+			});
+			const result = runSelfImprovingPipeline({ episode: verified, home: isolated });
+
+			// Self-repair is still skipped for a healthy episode...
+			expect(result.selfRepair).toBeNull();
+			// ...but the loop now closes anyway, so a pending copy of an applied rule
+			// is expired instead of being applied a second time.
+			expect(result.proposalReview?.expired).toBe(1);
+			const proposals = JSON.parse(readFileSync(join(metaRoot, "proposals.json"), "utf8")) as
+				Array<{ id: string; status: string }>;
+			expect(proposals.find((p) => p.id === "p-accepted-2")?.status).toBe("expired");
+			const applied = JSON.parse(readFileSync(join(metaRoot, "applied.json"), "utf8")) as
+				Array<{ id: string }>;
+			expect(applied.map((p) => p.id)).toEqual(["p-accepted-1"]);
+		} finally {
+			rmSync(isolated, { recursive: true, force: true });
+		}
+	});
+
+	test("explicit home isolates every self-improvement store from runtimeHome", () => {
+		const isolated = mkdtempSync(join(tmpdir(), "svelka-harness-explicit-"));
+		try {
+			const unique = baseEpisode({ episodeId: "ep-explicit-home" });
+			runSelfImprovingPipeline({ episode: unique, home: isolated });
+
+			const isolatedEpisodes = join(isolated, ".svelka", "meta-improvement", "episodes.jsonl");
+			const isolatedFailures = join(isolated, ".svelka", "failure-memory", "failures.jsonl");
+			expect(existsSync(isolatedEpisodes)).toBe(true);
+			expect(existsSync(isolatedFailures)).toBe(true);
+			expect(readFileSync(isolatedEpisodes, "utf8")).toContain("ep-explicit-home");
+			expect(readFileSync(isolatedFailures, "utf8")).toContain("ep-explicit-home");
+
+			const ambientEpisodes = join(testHome, ".svelka", "meta-improvement", "episodes.jsonl");
+			const ambientFailures = join(testHome, ".svelka", "failure-memory", "failures.jsonl");
+			if (existsSync(ambientEpisodes)) {
+				expect(readFileSync(ambientEpisodes, "utf8")).not.toContain("ep-explicit-home");
+			}
+			if (existsSync(ambientFailures)) {
+				expect(readFileSync(ambientFailures, "utf8")).not.toContain("ep-explicit-home");
+			}
+		} finally {
+			rmSync(isolated, { recursive: true, force: true });
+		}
+	});
+});

@@ -1,0 +1,250 @@
+import { describe, expect, test } from "bun:test";
+import { PromptCacheKeepalive } from "./cache-keepalive.ts";
+import type { LLMProvider } from "../provider/provider.ts";
+import type { CompletionRequest, ConversationMessage } from "../types/core.ts";
+
+function fakeProvider(onComplete?: (req: CompletionRequest) => void): LLMProvider {
+	return {
+		type: "openai",
+		model: "test-model",
+		complete: async function* () {},
+		completeSync: async (req: CompletionRequest) => {
+			onComplete?.(req);
+			return "ok";
+		},
+		healthCheck: async () => true,
+		listModels: async () => ["test-model"],
+	};
+}
+
+describe("PromptCacheKeepalive", () => {
+	test("skips ping when messages length is less than 2", async () => {
+		let completed = false;
+		const provider = fakeProvider(() => { completed = true; });
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys prompt",
+			getTools: () => [],
+			getMessages: () => [{ type: "user", content: "hi" }],
+			isBusy: () => false,
+			minPromptChars: 0,
+		});
+
+		const sent = await keepalive.executePing();
+		expect(sent).toBe(false);
+		expect(completed).toBe(false);
+		expect(keepalive.pingCount).toBe(0);
+	});
+
+	test("skips ping when prompt is below minimum characters threshold", async () => {
+		let completed = false;
+		const provider = fakeProvider(() => { completed = true; });
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys",
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "m1" },
+				{ type: "assistant", content: "m2" },
+			],
+			isBusy: () => false,
+			minPromptChars: 50_000,
+		});
+
+		const sent = await keepalive.executePing();
+		expect(sent).toBe(false);
+		expect(completed).toBe(false);
+	});
+
+	test("skips ping when session is busy", async () => {
+		let completed = false;
+		const provider = fakeProvider(() => { completed = true; });
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys prompt".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "m1" },
+				{ type: "assistant", content: "m2" },
+			],
+			isBusy: () => true,
+			minPromptChars: 0,
+		});
+
+		const sent = await keepalive.executePing();
+		expect(sent).toBe(false);
+		expect(completed).toBe(false);
+	});
+
+	test("pings through a busy turn while a tool is executing", async () => {
+		// Mid-turn regression: a long build/test/fetch is the one window where
+		// the prompt-cache TTL lapses; the ping must go through while the tool
+		// runs, not wait for the turn to end.
+		let completed = false;
+		let skipReason = "";
+		const provider = fakeProvider(() => { completed = true; });
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys prompt".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "m1" },
+				{ type: "assistant", content: "m2" },
+			],
+			isBusy: () => true,
+			isToolRunning: () => true,
+			minPromptChars: 0,
+			onPing: (status, details) => {
+				if (status === "skipped") skipReason = details ?? "";
+			},
+		});
+
+		const sent = await keepalive.executePing();
+		expect(sent).toBe(true);
+		expect(completed).toBe(true);
+		expect(keepalive.pingCount).toBe(1);
+		expect(skipReason).toBe("");
+	});
+
+	test("provider_streaming skip reschedules instead of killing the chain", async () => {
+		// Chain-death regression: while a provider response streams the ping is
+		// skipped, but the next tick must still be scheduled so a tool that
+		// starts later (isToolRunning flips true) still gets pings.
+		let completed = false;
+		let skipReason = "";
+		const provider = fakeProvider(() => { completed = true; });
+		let toolRunning = false;
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys prompt".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "m1" },
+				{ type: "assistant", content: "m2" },
+			],
+			isBusy: () => true,
+			isToolRunning: () => toolRunning,
+			minPromptChars: 0,
+			intervalMs: 5,
+			onPing: (status, details) => {
+				if (status === "skipped") skipReason = details ?? "";
+			},
+		});
+
+		// Provider streaming: skip, but the chain survives.
+		const first = await keepalive.executePing();
+		expect(first).toBe(false);
+		expect(completed).toBe(false);
+		expect(skipReason).toBe("provider_streaming");
+
+		// The skipped tick rescheduled: a scheduled timer must fire the ping
+		// once the tool phase begins (isToolRunning → true).
+		toolRunning = true;
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(completed).toBe(true);
+		keepalive.disarm();
+	});
+
+	test("dispatches keepalive ping with correct options and appends ephemeral user message", async () => {
+		let capturedRequest: CompletionRequest | null = null;
+		const provider = fakeProvider((req) => { capturedRequest = req; });
+		const messages: ConversationMessage[] = [
+			{ type: "user", content: "write a poem about space" },
+			{ type: "assistant", content: "stars shining in the void" },
+		];
+
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "custom-model",
+			getSystemPrompt: () => "system prompt".repeat(100),
+			getTools: () => [{ name: "t1", description: "d1", parametersJsonSchema: {} }],
+			getMessages: () => messages,
+			isBusy: () => false,
+			minPromptChars: 0,
+		});
+
+		const sent = await keepalive.executePing();
+		expect(sent).toBe(true);
+		expect(keepalive.pingCount).toBe(1);
+		expect(capturedRequest).not.toBeNull();
+		expect(capturedRequest!.model).toBe("custom-model");
+		expect(capturedRequest!.isKeepalive).toBe(true);
+		expect(capturedRequest!.maxTokens).toBe(1);
+		expect(capturedRequest!.toolChoice).toBe("none");
+		expect(capturedRequest!.tools.length).toBe(1);
+		expect(capturedRequest!.tools[0]!.name).toBe("t1");
+		// Last message in capturedRequest should be ephemeral user message
+		expect(capturedRequest!.messages.length).toBe(3);
+		expect(capturedRequest!.messages[2]!.type).toBe("user");
+		expect(capturedRequest!.messages[2]!.content).toBe(" ");
+	});
+
+	test("caps at maxPings during an idle period", async () => {
+		let pingCount = 0;
+		const provider = fakeProvider(() => { pingCount++; });
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys prompt".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "m1" },
+				{ type: "assistant", content: "m2" },
+			],
+			isBusy: () => false,
+			minPromptChars: 0,
+			maxPings: 2,
+		});
+
+		expect(await keepalive.executePing()).toBe(true);
+		expect(await keepalive.executePing()).toBe(true);
+		// 3rd ping should be rejected because maxPings is 2
+		expect(await keepalive.executePing()).toBe(false);
+		expect(pingCount).toBe(2);
+		expect(keepalive.pingCount).toBe(2);
+
+		// Disarming resets ping count
+		keepalive.disarm();
+		expect(keepalive.pingCount).toBe(0);
+	});
+
+	test("handles provider errors gracefully without throwing", async () => {
+		const provider: LLMProvider = {
+			type: "openai",
+			model: "test-model",
+			complete: async function* () {},
+			completeSync: async () => {
+				throw new Error("503 Service Unavailable");
+			},
+			healthCheck: async () => false,
+			listModels: async () => [],
+		};
+
+		let loggedError = "";
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "test-model",
+			getSystemPrompt: () => "sys prompt".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "m1" },
+				{ type: "assistant", content: "m2" },
+			],
+			isBusy: () => false,
+			minPromptChars: 0,
+			onPing: (status, details) => {
+				if (status === "error") loggedError = details ?? "";
+			},
+		});
+
+		const sent = await keepalive.executePing();
+		expect(sent).toBe(false);
+		expect(loggedError).toBe("503 Service Unavailable");
+		expect(keepalive.pingCount).toBe(0);
+	});
+});

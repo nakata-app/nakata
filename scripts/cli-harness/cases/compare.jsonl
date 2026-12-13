@@ -1,0 +1,4 @@
+{"id":"ping","prompt":"Reply with exactly one word: pong\nNo other text.","expect":"pong"}
+{"id":"arith","prompt":"What is 17 * 19? Reply with only the integer, nothing else.","expect":"323"}
+{"id":"json-mini","prompt":"Return a JSON object with keys ok (boolean true) and n (number 3). No markdown fence, JSON only.","expect":"/\"ok\"\\s*:\\s*true/"}
+{"id":"reason-short","prompt":"A bat and ball cost $1.10. The bat costs $1 more than the ball. How much does the ball cost in cents? Reply with only the integer cents.","expect":"5"}

@@ -1,0 +1,25 @@
+{
+  "name": "svelka-vscode",
+  "displayName": "Nakata",
+  "description": "Run the Nakata verified coding agent from VS Code.",
+  "version": "0.1.0",
+  "publisher": "svelka",
+  "license": "UNLICENSED",
+  "repository": { "type": "git", "url": "https://github.com/nakata-app/svelka.git" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other", "Machine Learning"],
+  "activationEvents": ["onCommand:nakata.ask", "onCommand:svelka.ask"],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [{ "command": "nakata.ask", "title": "Nakata: Ask about this workspace" }],
+    "configuration": {
+      "title": "Nakata",
+      "properties": {
+        "nakata.executable": { "type": "string", "default": "nakata", "description": "Nakata CLI executable path." },
+        "nakata.model": { "type": "string", "default": "", "description": "Optional model override." }
+      }
+    }
+  },
+  "scripts": { "build": "esbuild src/extension.ts --bundle --platform=node --external:vscode --outfile=dist/extension.js", "package": "vsce package" },
+  "devDependencies": { "@types/vscode": "^1.90.0", "@vscode/vsce": "^3.6.0", "esbuild": "^0.25.0", "typescript": "^6.0.0" }
+}

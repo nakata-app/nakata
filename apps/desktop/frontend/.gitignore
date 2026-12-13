@@ -1,0 +1,2 @@
+# Temporary native/frontend QA exports; never stage generated artifacts.
+.phase*-output/

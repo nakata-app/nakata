@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "allowedProviders": [
+    "anthropic"
+  ],
+  "allowedCommands": [
+    "help",
+    "status",
+    "doctor"
+  ],
+  "allowedLocalTools": [
+    "Read",
+    "LS",
+    "Glob",
+    "Grep",
+    "AskUserQuestion"
+  ],
+  "allowedExternalTools": [
+    "WebFetch",
+    "MCP"
+  ],
+  "allowedServices": [],
+  "allowedMcpServers": [
+    "approved-company-drive"
+  ],
+  "allowedMcpTools": {
+    "approved-company-drive": [
+      "search_documents",
+      "get_document_metadata"
+    ]
+  },
+  "allowedEgressHosts": [
+    "ai-gateway.company.example",
+    "docs.company.example"
+  ],
+  "blockedTools": [
+    "Bash"
+  ],
+  "dataClassDestinations": {
+    "financial": [],
+    "personal": [],
+    "confidential": []
+  },
+  "allowImagePayloads": false,
+  "allowAudioPayloads": false
+}
