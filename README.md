@@ -18,6 +18,15 @@ bun run bin/nakata.ts -p "find the flaky test in src/ and tell me why it fails"
 
 Coming from the old `svelka-cli` package? Run `npm uninstall -g svelka-cli` first: both packages provide the `nakata` command, so installing one over the other fails.
 
+The execution guard (the sandbox that confines tool writes, `guard/`) is optional. Build it with Go and point the CLI at it:
+
+```sh
+(cd guard && go build -o ../nakata-execution-guard ./cmd/nakata-execution-guard)
+export NAKATA_EXECUTION_GUARD_BIN="$PWD/nakata-execution-guard"
+```
+
+Without that binary the CLI runs unconfined and prints a one-line `[guard]` notice. Set `NAKATA_REQUIRE_EXECUTION_GUARD=1` to fail closed instead.
+
 ## License & Security
 
 - **License:** [Apache-2.0](LICENSE) (see [NOTICE](NOTICE) for third-party attributions).

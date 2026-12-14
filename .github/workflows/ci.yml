@@ -19,6 +19,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Go for the execution guard
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: guard/go.mod
+          cache: false
+
       - name: Install current native Wire smoke dependency
         run: |
           test "$(uname -s)" = "Darwin"
@@ -32,6 +38,12 @@ jobs:
 
       - name: Install voice smoke dependency
         run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
+
+      - name: Build execution guard
+        run: |
+          (cd guard && go build -o "$RUNNER_TEMP/nakata-execution-guard" ./cmd/nakata-execution-guard)
+          "$RUNNER_TEMP/nakata-execution-guard" version
+          echo "NAKATA_EXECUTION_GUARD_BIN=$RUNNER_TEMP/nakata-execution-guard" >> "$GITHUB_ENV"
 
       - name: Type-check
         run: bun run typecheck
@@ -59,6 +71,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Go for the execution guard
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: guard/go.mod
+          cache: false
+
       - name: Install current native Wire smoke dependency
         run: |
           test "$(uname -s)" = "Darwin"
@@ -72,6 +90,12 @@ jobs:
 
       - name: Install voice smoke dependency
         run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
+
+      - name: Build execution guard
+        run: |
+          (cd guard && go build -o "$RUNNER_TEMP/nakata-execution-guard" ./cmd/nakata-execution-guard)
+          "$RUNNER_TEMP/nakata-execution-guard" version
+          echo "NAKATA_EXECUTION_GUARD_BIN=$RUNNER_TEMP/nakata-execution-guard" >> "$GITHUB_ENV"
 
       - name: Type-check
         run: bun run typecheck
