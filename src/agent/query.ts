@@ -372,6 +372,17 @@ export function isEvolutionEnabled(
 	return evolution.enabled !== false;
 }
 
+let guardNoticeEmitted = false;
+
+/** One line on stderr the first time a turn runs without an installed guard binary. */
+function guardUnavailableNotice(): void {
+	if (guardNoticeEmitted || process.env.NAKATA_QUIET === "1") return;
+	guardNoticeEmitted = true;
+	process.stderr.write(
+		"[guard] execution guard binary not installed; running without it (set NAKATA_EXECUTION_GUARD_BIN, build guard/, or NAKATA_REQUIRE_EXECUTION_GUARD=1 to fail closed)\n",
+	);
+}
+
 // ── runQuery ─────────────────────────────────────────────────────────────────
 
 /**
@@ -452,12 +463,18 @@ export async function* runQuery(
 		opts.permission?.ctx.cwd ??
 		(guardConfig ? process.cwd() : undefined);
 	const guardDisabled = opts.executionGuard === false;
+	// Fail-closed is a promise to callers that asked for the guard. Callers that asked
+	// for nothing (plain `nakata -p`, source checkouts) keep working without the binary.
+	const guardRequired =
+		opts.executionGuard === true ||
+		guardConfig !== undefined ||
+		process.env.NAKATA_REQUIRE_EXECUTION_GUARD === "1";
 	const guardBinary = guardDisabled
 		? null
 		: resolveExecutionGuardBinary(guardConfig?.binaryPath);
 	let guardSession: ExecutionGuardSession | null = null;
 	if (!guardDisabled && guardWorkspace && guardWorkspace !== process.env.HOME) {
-		if (!guardBinary) {
+		if (!guardBinary && guardRequired) {
 			yield {
 				type: "error",
 				outcome: "FAILED",
@@ -466,6 +483,9 @@ export async function* runQuery(
 			};
 			return;
 		}
+		if (!guardBinary) guardUnavailableNotice();
+	}
+	if (guardBinary && guardWorkspace && guardWorkspace !== process.env.HOME) {
 		try {
 			const goalText =
 				lastUserForGoal?.type === "user" && typeof lastUserForGoal.content === "string"
