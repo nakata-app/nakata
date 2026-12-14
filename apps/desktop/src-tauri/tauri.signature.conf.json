@@ -1,0 +1,29 @@
+{
+  "productName": "Nakata Signature Preview",
+  "identifier": "com.nakata.signature.preview",
+  "app": {
+    "windows": [
+      {
+        "title": "Nakata Signature Preview",
+        "width": 1440,
+        "height": 920,
+        "minWidth": 880,
+        "minHeight": 620,
+        "resizable": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob: https://upload.wikimedia.org https://thumb.wikimedia.org; frame-src 'self' http: https:; media-src 'self' http: https: blob:"
+    }
+  },
+  "bundle": {
+    "targets": [
+      "app"
+    ],
+    "macOS": {
+      "signingIdentity": "-"
+    },
+    "createUpdaterArtifacts": false
+  }
+}

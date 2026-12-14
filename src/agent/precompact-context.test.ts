@@ -1,0 +1,61 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HookManager } from "../hooks/manager.ts";
+import { appendMessage, createSession, readSession } from "../session/store.ts";
+import type { LLMProvider } from "../provider/provider.ts";
+import type { ConversationMessage } from "../types/core.ts";
+import { compact } from "./compaction.ts";
+import { compactAnchored } from "./compaction-enhanced.ts";
+import { compactAndPersist, runQuery } from "./query.ts";
+
+const instruction = "Preserve the unresolved queue ordering test and its file path.";
+const messages: ConversationMessage[] = Array.from({ length: 10 }, (_, i) => ({
+	type: i % 2 ? "assistant" : "user", content: `Conversation ${i}`,
+}));
+function fixture() {
+	const summaries: string[] = [];
+	const provider: LLMProvider = {
+		type: "custom", model: "test",
+		async *complete() { yield { type: "text", content: "Done." }; yield { type: "done", stopReason: "stop" }; },
+		async completeSync(request) { summaries.push(request.messages.at(-1)!.content); return "<summary>Current task preserved.</summary>"; },
+		async healthCheck() { return true; }, async listModels() { return ["test"]; },
+	};
+	const hooks = new HookManager({ settings: {}, cwd: "/fixture", env: {}, sessionId: "test", transcriptPath: "",
+		plugins: { async executeHook(event) { return event === "PreCompact" ? [{ custom_instructions: instruction }] : []; } },
+	});
+	return { provider, summaries, hooks };
+}
+
+test("PreCompact custom instructions reach the real query summarizer", async () => {
+	const f = fixture();
+	for await (const _event of runQuery({ provider: f.provider, model: "test", systemPrompt: "test", messages,
+		tools: [], executeTool: async () => ({ content: "unused" }), maxTokens: 100, maxTurns: 1,
+		evolution: { enabled: false }, corrections: { enabled: false }, hooks: f.hooks,
+		compact: { enabled: true, thresholdTokens: 1, keepRecent: 2 },
+	})) { /* consume the production query path */ }
+	expect(f.summaries).toHaveLength(1);
+	expect(f.summaries[0]).toContain(instruction);
+});
+
+test("persisted preflight compaction forwards hook guidance before runQuery", async () => {
+	const home = mkdtempSync(join(tmpdir(), "precompact-persist-"));
+	try {
+		const session = createSession(home, home);
+		for (const message of messages) appendMessage(session, message);
+		const f = fixture();
+		const prior = readSession(session.id, home, home);
+		const result = await compactAndPersist(prior, f.provider, "test", session, { thresholdTokens: 1, cwd: home, hooks: f.hooks });
+		expect(result.compacted).toBe(true);
+		expect(f.summaries[0]).toContain(instruction);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+for (const summarize of [compact, compactAnchored]) {
+	test(`${summarize.name} preserves bounded custom compaction context`, async () => {
+		const f = fixture();
+		await summarize(messages, f.provider, "test", { keepRecent: 2, customInstructions: instruction });
+		expect(f.summaries[0]).toContain(instruction);
+	});
+}

@@ -1,0 +1,43 @@
+name: Enterprise Security Lab
+
+on:
+  push:
+    paths:
+      - "src/security/enterprise-*.ts"
+      - "src/security/enterprise-*.test.ts"
+      - "scripts/enterprise-test-lab.ts"
+      - "package.json"
+      - "bun.lock"
+      - ".github/workflows/enterprise-security-lab.yml"
+  pull_request:
+    paths:
+      - "src/security/enterprise-*.ts"
+      - "src/security/enterprise-*.test.ts"
+      - "scripts/enterprise-test-lab.ts"
+      - "package.json"
+      - "bun.lock"
+      - ".github/workflows/enterprise-security-lab.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  enterprise-security-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run test:enterprise-lab
+      - name: Upload enterprise evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nakata-enterprise-security-evidence
+          path: artifacts/enterprise-test-lab/
+          if-no-files-found: warn
+          retention-days: 90

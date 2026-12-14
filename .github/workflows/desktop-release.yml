@@ -1,0 +1,152 @@
+name: Desktop Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # The hermetic test battery exercises native macOS Seatbelt, Wire and plist
+    # behaviour; run it on the same platform as the canonical CI job.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install current native Wire smoke dependency
+        run: |
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+          mkdir -p "$RUNNER_TEMP/wire"
+          npm install --prefix "$RUNNER_TEMP/wire" --no-save --package-lock=false --ignore-scripts wire-darwin-arm64@0.1.1
+          WIRE_BIN="$RUNNER_TEMP/wire/node_modules/wire-darwin-arm64/wire"
+          test -x "$WIRE_BIN"
+          "$WIRE_BIN" listen --help | grep -q -- '--json'
+          echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
+
+      - name: Install voice smoke dependency
+        run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
+
+      - name: Type-check
+        run: bun run typecheck
+
+      - name: Smoke battery (hermetic, no network/model)
+        run: bun run test
+        env:
+          PYTHONPATH: ${{ runner.temp }}/svelka-python
+
+      - name: Lint
+        run: bun run lint
+
+  release:
+    needs: verify
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: Nakata.dmg
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: Nakata.msi
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: Nakata.deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Tauri Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev libglib2.0-dev
+        env:
+          DEBIAN_FRONTEND: noninteractive
+
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        run: bun install --frozen-lockfile
+
+      # `build-desktop-sidecar.ts` runs the hermetic smoke battery again.
+      # Keep its native Wire and Python voice prerequisites available in this
+      # matrix job too; verify-job environment variables do not cross jobs.
+      - name: Install native macOS smoke dependencies
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = "arm64"
+          mkdir -p "$RUNNER_TEMP/wire"
+          npm install --prefix "$RUNNER_TEMP/wire" --no-save --package-lock=false --ignore-scripts wire-darwin-arm64@0.1.1
+          WIRE_BIN="$RUNNER_TEMP/wire/node_modules/wire-darwin-arm64/wire"
+          test -x "$WIRE_BIN"
+          "$WIRE_BIN" listen --help | grep -q -- '--json'
+          python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/svelka-python" numpy
+          echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=$RUNNER_TEMP/svelka-python" >> "$GITHUB_ENV"
+
+      - name: Type-check
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Build sidecar
+        run: bun run scripts/build-desktop-sidecar.ts
+
+      - name: Build desktop bundle
+        working-directory: apps/desktop
+        run: bun run build ${{ matrix.os == 'ubuntu-latest' && '--bundles deb' || '' }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional Apple Developer ID signing + notarization (gracefully
+          # builds ad-hoc when these repository secrets are unset).
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          overwrite_files: true
+          files: |
+            apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+            apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+          fail_on_unmatched_files: false

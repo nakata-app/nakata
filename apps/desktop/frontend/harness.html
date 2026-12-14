@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>harness</title>
+		<link rel="stylesheet" href="/dist/index-tya2ba5y.css" />
+		<script>
+			// Stub the Tauri bridge BEFORE the bundle runs. list_dir/read_file
+			// serve a tiny fixture workspace; run_svelka returns a canned result.
+			const FIXTURE = {
+				"": [
+					{ name: "src", path: "src", isDir: true },
+					{ name: "package.json", path: "package.json", isDir: false },
+					{ name: "README.md", path: "README.md", isDir: false },
+				],
+				src: [
+					{ name: "main.ts", path: "src/main.ts", isDir: false },
+					{ name: "util.ts", path: "src/util.ts", isDir: false },
+				],
+			};
+			const FILES = {
+				"package.json": '{\n  "name": "harness-fixture",\n  "version": "0.1.0"\n}\n',
+				"README.md": "# Harness fixture\n",
+				"src/main.ts": 'export const main = () => "hello";\n',
+				"src/util.ts": 'export const util = 42;\n',
+			};
+			window.__TAURI__ = {
+				core: {
+					invoke: async (command, payload = {}) => {
+						const log = window.__HARNESS__.calls;
+						log.push({ command, payload });
+						switch (command) {
+							case "list_dir":
+								return FIXTURE[payload.path || ""] ?? [];
+							case "read_file":
+								return FILES[payload.path] ?? "";
+							case "write_file":
+								FILES[payload.path] = payload.content;
+								return null;
+							case "run_svelka":
+								window.__HARNESS__.activeRunId =
+									payload.requestId ?? "run-fixture-1";
+								return {
+									isError: false,
+									result: "Verified: fixture run complete.",
+									sessionId: "sess-fixture-1",
+								};
+							case "cancel_run":
+								return null;
+							default:
+								throw new Error(`unexpected command: ${command}`);
+						}
+					},
+				},
+			};
+			window.__HARNESS__ = { calls: [], results: [] };
+			window.__HARNESS__.activeRunId = null;
+			window.__HARNESS__.emit = (event) => {
+				const cb = window.__HARNESS__.listeners?.["svelka://run-event"];
+				if (cb)
+					cb({
+						runId: window.__HARNESS__.activeRunId ?? "run-fixture-1",
+						event,
+					});
+			};
+			window.__HARNESS__.emitAs = (runId, event) => {
+				const cb = window.__HARNESS__.listeners?.["svelka://run-event"];
+				if (cb) cb({ runId: runId ?? "run-fixture-1", event });
+			};
+			window.__HARNESS__.check = (name, ok, detail = "") => {
+				window.__HARNESS__.results.push(
+					`${ok ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`,
+				);
+			};
+			window.confirm = () => true;
+		</script>
+		<script type="module">
+			// Load the REAL bundled app so we exercise production code paths.
+			await import("/dist/index-tya2ba5y.js");
+			await new Promise((r) => setTimeout(r, 300));
+
+			const H = window.__HARNESS__;
+			const $ = (sel) => document.querySelector(sel);
+			const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+			// 1. Root tree loaded: dirs first, sorted.
+			const rootNames = $$("#file-tree .tree-row").map((n) => n.textContent);
+			H.check(
+				"root tree renders dirs first sorted",
+				rootNames.join(",") === "src,package.json,README.md",
+				rootNames.join(","),
+			);
+
+			// 2. Expand a directory (lazy load).
+			const srcRow = $$("#file-tree .tree-row").find((n) =>
+				n.textContent.includes("src"),
+			);
+			srcRow?.click();
+			await new Promise((r) => setTimeout(r, 150));
+			const srcChildren = $$("#file-tree .tree-children .tree-row").map((n) =>
+				n.textContent.trim(),
+			);
+			H.check(
+				"directory expands and lazy-loads children",
+				srcChildren.join(",") === "main.ts,util.ts",
+				srcChildren.join(","),
+			);
+
+			// 3. Open a file from the tree → editor tab + CodeMirror content.
+			const fileRow = $$("#file-tree .tree-row").find((n) =>
+				n.textContent.includes("package.json"),
+			);
+			fileRow?.click();
+			await new Promise((r) => setTimeout(r, 150));
+			const tabs = $$("#editor-tabs .editor-tab").map((n) =>
+				n.textContent.trim(),
+			);
+			const cm = $("#editor-host .cm-editor");
+			const cmText = cm?.textContent ?? "";
+			H.check(
+				"file opens as an editor tab",
+				tabs.includes("package.json"),
+				tabs.join(","),
+			);
+			H.check(
+				"CodeMirror renders the file content",
+				Boolean(cm) && cmText.includes('"name": "harness-fixture"'),
+				cm ? cmText.slice(0, 60) : "no cm-editor",
+			);
+
+			// 4. Switch to another tab keeps both open.
+			$$("#editor-tabs .editor-tab")
+				.find((n) => n.textContent.includes("main.ts"))
+				?.click();
+			await new Promise((r) => setTimeout(r, 100));
+			H.check(
+				"second file opens in its own tab",
+				$$("#editor-tabs .editor-tab").length === 2,
+				$$("#editor-tabs .editor-tab").length,
+			);
+
+			// 5. Conversation run end-to-end with the runner.
+			const input = $("#prompt-input");
+			input.value = "fix the fixture";
+			$("#prompt-form").requestSubmit();
+			await new Promise((r) => setTimeout(r, 250));
+			const msgs = $$("#messages .message").map((n) => n.textContent);
+			H.check(
+				"user prompt appears in conversation",
+				msgs.some((m) => m.includes("fix the fixture")),
+				msgs.join(" | "),
+			);
+			H.check(
+				"runner invoked run_svelka with stream-json",
+				H.calls.some(
+					(c) =>
+						c.command === "run_svelka" && c.payload.prompt === "fix the fixture",
+				),
+				JSON.stringify(H.calls[H.calls.length - 1]?.payload),
+			);
+
+			// 6. Status reflects a verified exit, not a false claim.
+			H.check(
+				"status shows verified exit",
+				$("#connection-label").textContent === "Verified exit",
+				$("#connection-label").textContent,
+			);
+
+			// Report into a dedicated node for headless scraping.
+			const report = document.createElement("pre");
+			report.id = "harness-report";
+			report.textContent = H.results.join("\n");
+			document.body.append(report);
+			document.title = H.results.some((r) => r.startsWith("FAIL"))
+				? "HARNESS_FAIL"
+				: "HARNESS_PASS";
+		</script>
+	</head>
+	<body></body>
+</html>

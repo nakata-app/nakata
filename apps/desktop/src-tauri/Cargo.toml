@@ -1,0 +1,34 @@
+[package]
+name = "nakata-desktop"
+version = "0.1.34"
+description = "Nakata desktop client"
+edition = "2021"
+
+# Security note (Dependabot #1, glib VariantStrIter medium):
+# Linux target pulls glib 0.18 via tauri → gtk 0.18. Patched glib is ≥0.20,
+# but gtk@0.18 requires glib ^0.18 (cargo refuses 0.20). Latest tauri 2.11.5
+# still locks this stack. No local bump until upstream tauri/wry move gtk-rs.
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-updater = { version = "2", optional = true }
+portable-pty = "0.9"
+png = "0.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.25", features = ["highsierra"] }
+core-foundation = "0.10"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = "0.3"
+objc2 = "0.6"
+
+[features]
+default = ["updater"]
+updater = ["dep:tauri-plugin-updater"]
+custom-protocol = ["tauri/custom-protocol"]

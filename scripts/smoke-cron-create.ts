@@ -1,0 +1,114 @@
+#!/usr/bin/env bun
+
+// Smoke test: CronCreate tool, validation, cron expression checks, plist/crontab
+// generation. Hermetic except for filesystem writes to a temp dir.
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cronCreateTool } from "../src/tools/cron-create.ts";
+import type { ToolContext } from "../src/tools/types.ts";
+
+let pass = 0;
+let fail = 0;
+function check(name: string, cond: boolean): void {
+	if (cond) {
+		pass++;
+		console.error(`  ok   ${name}`);
+	} else {
+		fail++;
+		console.error(`  FAIL ${name}`);
+	}
+}
+
+const tmpDir = mkdtempSync(join(tmpdir(), "svelka-cron-test-"));
+
+function makeCtx(env: Record<string, string> = {}): ToolContext {
+	return { cwd: tmpDir, env, readFileState: new Map() };
+}
+
+async function call(
+	input: Record<string, unknown>,
+	env: Record<string, string> = {},
+): Promise<{ c: string; err: boolean }> {
+	const r = await cronCreateTool.execute(input, makeCtx(env));
+	return { c: typeof r.content === "string" ? r.content : "", err: Boolean(r.isError) };
+}
+
+async function main(): Promise<void> {
+	// ── validation errors ──────────────────────────────────────────────────────
+
+	check("missing label errors", (await call({ cron_expr: "0 8 * * *", prompt: "p" })).err);
+	check("label with space errors", (await call({ label: "my label", cron_expr: "0 8 * * *", prompt: "p" })).err);
+	check("missing cron_expr errors", (await call({ label: "test", prompt: "p" })).err);
+	check("missing prompt errors", (await call({ label: "test", cron_expr: "0 8 * * *" })).err);
+	check("empty prompt errors", (await call({ label: "test", cron_expr: "0 8 * * *", prompt: "" })).err);
+
+	// ── cron expression validation ──────────────────────────────────────────────
+
+	const validCronCases: [string, boolean][] = [
+		["0 8 * * *", true],
+		["*/15 * * * *", true],
+		["0 9 * * 1", true],
+		["30 14 1 1 *", true],
+		["0 8 * * * *", false],   // 6 fields -> invalid
+		["abc * * * *", false],   // non-numeric
+		["", false],               // empty
+		["0 8 *", false],          // too few fields
+	];
+	for (const [expr, valid] of validCronCases) {
+		const r = await call({ label: "t", cron_expr: expr, prompt: "p" });
+		if (valid) {
+			// Valid cron should not produce a "cron_expr" error (may produce other
+			// platform errors like launchd complex-expression error, that's fine)
+			const cronError = r.err && r.c.includes("cron_expr must be a valid");
+			check(`valid cron "${expr}" passes validation`, !cronError);
+		} else {
+			check(`invalid cron "${expr}" fails validation`, r.err && r.c.includes("cron_expr must be a valid"));
+		}
+	}
+
+	// ── macOS launchd: complex cron rejected gracefully ──────────────────────────
+
+	// "*/15 * * * *" is valid cron but launchd doesn't support it (step syntax)
+	// Only test this on darwin since the code path is platform-guarded
+	if (process.platform === "darwin") {
+		const r = await call({ label: "complex", cron_expr: "*/15 * * * *", prompt: "p" });
+		// Should produce an error explaining launchd limitation
+		check(
+			"complex cron on macOS rejected with launchd explanation",
+			r.err && r.c.includes("launchd"),
+		);
+	}
+
+	// ── NAKATA_BIN + legacy SVELKA_BIN override ───────────────────────────────
+
+	// We can't fully test plist creation without root/launchd, but we CAN test
+	// that the tool accepts the new NAKATA_BIN value without rejecting it.
+	// On macOS we'll get a launchctl error (since we're in a tmp dir), but NOT a
+	// validation error.
+	if (process.platform === "darwin") {
+		const r = await call(
+			{ label: "bin-test", cron_expr: "0 8 * * *", prompt: "run tests" },
+			{ NAKATA_BIN: "/usr/local/bin/nakata-custom", SVELKA_BIN: "/usr/local/bin/legacy-svelka" },
+		);
+		// Should not produce a validation error; may produce launchctl load issue
+		const validationError =
+			r.err &&
+			(r.c.includes("label is required") ||
+				r.c.includes("cron_expr must be") ||
+				r.c.includes("prompt is required"));
+		check("custom NAKATA_BIN accepted ahead of legacy SVELKA_BIN", !validationError);
+	}
+
+	console.error(`\nsmoke-cron-create: ${pass} passed, ${fail} failed`);
+	process.exit(fail === 0 ? 0 : 1);
+}
+
+main().finally(() => {
+	try {
+		rmSync(tmpDir, { recursive: true, force: true });
+	} catch {
+		// ignore cleanup errors in tests
+	}
+});

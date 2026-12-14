@@ -1,0 +1,86 @@
+{
+	"name": "nakata",
+	"version": "0.1.34",
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/nakata-app/nakata.git"
+	},
+	"homepage": "https://nakata.app/nakata-cli",
+	"bugs": {
+		"url": "https://github.com/nakata-app/nakata/issues"
+	},
+	"type": "module",
+	"packageManager": "bun@1.4.2",
+	"bin": {
+		"nakata": "bin/nakata.ts",
+		"nakata-gateway": "bin/nakata-gateway.ts",
+		"nakata-imessage": "bin/nakata-imessage.ts",
+		"nakata-telegram": "bin/nakata-telegram.ts",
+		"nakata-advisor-mcp": "bin/nakata-advisor-mcp.ts",
+		"nakata-agent-mcp": "bin/nakata-agent-mcp.ts",
+		"nakata-peer-mcp": "bin/nakata-peer-mcp.ts",
+		"nakata-peer-mcp-http": "bin/nakata-peer-mcp-http.ts",
+		"svelka": "bin/svelka.ts",
+		"svelka-gateway": "bin/svelka-gateway.ts",
+		"svelka-imessage": "bin/svelka-imessage.ts",
+		"svelka-telegram": "bin/svelka-telegram.ts",
+		"svelka-advisor-mcp": "bin/svelka-advisor-mcp.ts",
+		"svelka-agent-mcp": "bin/svelka-agent-mcp.ts",
+		"svelka-peer-mcp": "bin/svelka-peer-mcp.ts",
+		"svelka-peer-mcp-http": "bin/svelka-peer-mcp-http.ts"
+	},
+	"files": [
+		"npm",
+		"README.md"
+	],
+	"scripts": {
+		"start": "bun run bin/nakata.ts",
+		"gateway": "bun run bin/nakata-gateway.ts",
+		"imessage": "bun run bin/nakata-imessage.ts",
+		"build": "bash scripts/build-nakata.sh",
+		"build:quick": "bash scripts/build-nakata.sh --skip-tests",
+		"deploy:live": "bash scripts/deploy-nakata-live.sh",
+		"test:build-isolation": "node --test scripts/build-nakata-isolation.test.mjs",
+		"test": "bun run scripts/test-all.ts",
+		"test:live": "bun run scripts/smoke.ts",
+		"smoke": "bun run scripts/smoke.ts",
+		"smoke:hooks": "bun run scripts/smoke-hooks.ts && bun run scripts/smoke-hooks-integration.ts",
+		"redteam:hf": "bun run scripts/redteam-hf.ts",
+		"redteam:web-audit": "bun run scripts/redteam-web-audit.ts",
+		"redteam:web-exploit": "bun run scripts/redteam-web-exploit.ts",
+		"harness": "bun run scripts/cli-harness.ts",
+		"harness:compare": "bun run scripts/cli-harness.ts --clis opencode --cases scripts/cli-harness/cases/compare.jsonl",
+		"bench:reliability": "bun run scripts/bench-reliability.ts",
+		"bench:aggregate": "bun run scripts/bench-aggregate.ts",
+		"bench:coding-suite": "bun run scripts/coding-suite.ts",
+		"canary:provider": "bun run scripts/canary-provider.ts",
+		"typecheck": "tsc --noEmit",
+		"lint": "sh -c 'if [ \"$1\" = \"--write=false\" ]; then exec biome check; else exec biome check \"$@\"; fi' --",
+		"lint:write": "biome check --write --unsafe",
+		"quality": "bun run typecheck && bun run lint",
+		"test:refactor": "node --test scripts/refactor-integrity.test.mjs && node scripts/refactor-integrity.mjs --repository-policy",
+		"verify": "bun run typecheck && bun run lint && bun run test:refactor && bun run test:build-isolation && bun run test && bun run build",
+		"scim:serve": "bun run bin/internal/nakata-enterprise-scim.ts",
+		"test:enterprise-lab": "bun run scripts/enterprise-test-lab.ts"
+	},
+	"dependencies": {
+		"@alcalzone/ansi-tokenize": "^0.3.1",
+		"diff": "^9.0.0",
+		"emoji-regex": "^10.6.0",
+		"get-east-asian-width": "^1.7.0",
+		"highlight.js": "^11.11.1",
+		"playwright-core": "^1.65.0",
+		"strip-ansi": "^7.2.0",
+		"supports-hyperlinks": "^4.6.0",
+		"ws": "^8.23.1"
+	},
+	"devDependencies": {
+		"@babel/core": "^8.1.0",
+		"@biomejs/biome": "2.5.6",
+		"@types/node": "^26.6.6",
+		"@types/ws": "^8.18.2",
+		"bun-types": "^1.4.4",
+		"typescript": "^7.0.2"
+	}
+}
