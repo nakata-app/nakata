@@ -1,0 +1,22 @@
+/* Nakata brand mark (brand/nakata-mark.svg): cream brush mark on a clay tile.
+ * The tile is part of the SVG, so the mark is a fixed brand colour and does not
+ * follow the theme foreground. These rules only size and round the two slots
+ * that carry it; styles.css is untouched. */
+.mark {
+	width: 24px;
+	height: 24px;
+	border-radius: 6px;
+	overflow: hidden;
+}
+.onboarding-mark {
+	width: 48px;
+	height: 48px;
+	border-radius: 12px;
+	overflow: hidden;
+	background: none;
+	box-shadow: none;
+}
+.onboarding-mark svg {
+	width: 100%;
+	height: 100%;
+}

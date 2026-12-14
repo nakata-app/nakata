@@ -1,0 +1,194 @@
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
+import { redactSecrets } from "../agent/secret-guard.ts";
+import { profileMemoryNamespace } from "../profile/runtime.ts";
+import type { FetchLike } from "./mnemonics-turn.ts";
+import { trackMemoryOperation } from "./pending.ts";
+
+const DEFAULT_TIMEOUT_MS = 750;
+const MAX_USER_CHARS = 1_200;
+const MAX_ASSISTANT_CHARS = 2_400;
+
+export interface WriteTurnMemoryOptions {
+	userText: string;
+	assistantText: string;
+	cwd: string;
+	sessionId: string;
+	outcome?: string;
+	sprScore?: number;
+	signal?: AbortSignal;
+	fetchImpl?: FetchLike;
+	url?: string;
+	timeoutMs?: number;
+}
+
+export interface WriteTurnMemoryResult {
+	stored: boolean;
+	id?: number;
+	action?: string;
+}
+
+// Match complete worktree paths before generic temporary paths. In particular,
+// a home-prefix must not remain when redacting an absolute peer worktree.
+const EPHEMERAL_PATH_LEAK_RE =
+	/(?:\/(?:Users|home)\/[^/\s]+|~)?\/(?:\.svelka|\.nakata|\.git)\/(?:peer-)?worktrees\/[^\s'",;)]+|(?:\.svelka|\.nakata|\.git)\/(?:peer-)?worktrees\/[^\s'",;)]+|\/(?:private\/)?(?:var\/tmp|tmp|var\/folders)\/[^\s'",;)]+/g;
+
+/** Terminal-RSI RSR leakage filter (q_leak) for persisted user and assistant text. */
+export function sanitizeEphemeralLeakage(value: string): string {
+	return value.replace(EPHEMERAL_PATH_LEAK_RE, (match) =>
+		/\/(?:peer-)?worktrees\//.test(match) ? "<worktree>" : "<ephemeral>",
+	);
+}
+
+function normalized(value: string): string {
+	return redactSecrets(sanitizeEphemeralLeakage(value)).text
+		.replace(/[\u0000-\u001f\u007f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function bounded(value: string, max: number): string {
+	return normalized(value).slice(0, max);
+}
+
+function boundedOutcome(value: string): string {
+	const cleaned = normalized(value);
+	if (cleaned.length <= MAX_ASSISTANT_CHARS) return cleaned;
+	const separator = " … ";
+	const tailBudget = Math.floor(MAX_ASSISTANT_CHARS * 0.55);
+	const marker = cleaned.lastIndexOf("Verified runbook:");
+	// Keep the whole verified tail when it fits, not just arbitrary last bytes.
+	const tailStart = marker >= 0 && cleaned.length - marker <= tailBudget
+		? marker : cleaned.length - tailBudget;
+	const tail = cleaned.slice(tailStart);
+	return cleaned.slice(0, MAX_ASSISTANT_CHARS - separator.length - tail.length) +
+		separator + tail;
+}
+
+export function turnMemoryCanonicalKey(
+	sessionId: string,
+	userText: string,
+	verified = true,
+): string {
+	const digest = createHash("sha256")
+		.update(userText.trim())
+		.digest("hex")
+		.slice(0, 20);
+	// Backward compatibility: verified episodes retain the historical slot so
+	// new verified runs continue to supersede stale verified results already
+	// stored in Mnemonics. Ambient/inconclusive outcomes get a separate slot;
+	// weaker evidence must never archive a previously VERIFIED memory.
+	const prefix = verified ? "svelka:episode" : "svelka:episode:ambient";
+	return `${prefix}:${sessionId.slice(0, 48)}:${digest}`;
+}
+
+export function buildTurnMemoryPayload(options: WriteTurnMemoryOptions) {
+	const user = bounded(options.userText, MAX_USER_CHARS);
+	const assistant = boundedOutcome(options.assistantText);
+	if (!user || !assistant) return null;
+	const project = basename(options.cwd.replace(/\/+$/, "")) || options.cwd;
+	const text = [
+		`Nakata episode for project ${project}.`,
+		`User request: ${user}`,
+		`Outcome: ${assistant}`,
+	].join("\n");
+	const verified = options.outcome === "VERIFIED";
+	return {
+		texts: [text],
+		ns: profileMemoryNamespace(),
+		summary: (() => {
+			const runbookAt = assistant.search(/Verified runbook:/i);
+			return assistant.slice(runbookAt >= 0 ? runbookAt : 0, (runbookAt >= 0 ? runbookAt : 0) + 300);
+		})(),
+		meta: {
+			kind: "episode",
+			source: "svelka",
+			project: options.cwd,
+			cwd: options.cwd,
+			session: options.sessionId,
+			verified,
+			strict_success: verified,
+			evidence_count: 1,
+			evidence_type: verified ? "verified_turn" : "ambient_turn",
+			confidence: verified ? 1 : 0.55,
+			...(typeof options.sprScore === "number"
+				? { spr_score: options.sprScore }
+				: {}),
+			...(options.outcome ? { outcome: options.outcome } : {}),
+		},
+		// Verified work is durable default-tier memory. An inconclusive/unknown
+		// outcome is still useful as short-lived episodic context, but it must
+		// decay quickly instead of competing with established project facts.
+		tier: verified ? 1 : 2,
+		canonical_key: turnMemoryCanonicalKey(options.sessionId, user, verified),
+		...(verified
+			? {
+					retire_canonical_keys: [
+						turnMemoryCanonicalKey(options.sessionId, user, false),
+					],
+				}
+			: {}),
+	};
+}
+
+
+export function writeTurnMemory(
+	options: WriteTurnMemoryOptions,
+): Promise<WriteTurnMemoryResult | null> {
+	return trackMemoryOperation(writeTurnMemoryRequest(options));
+}
+
+async function writeTurnMemoryRequest(
+	options: WriteTurnMemoryOptions,
+): Promise<WriteTurnMemoryResult | null> {
+	if (process.env.SVELKA_MEMORY_WRITEBACK === "0") return null;
+	const root = (
+		options.url ??
+		process.env.SVELKA_MNEMONICS_URL?.trim() ??
+		""
+	).replace(/\/+$/, "");
+	if (!root) return null;
+	if (!options.userText.trim() || options.userText.trim().startsWith("/")) return null;
+
+	const payload = buildTurnMemoryPayload(options);
+	if (!payload) return null;
+
+	const parsedTimeout = options.timeoutMs ??
+		Number.parseInt(process.env.SVELKA_MEMORY_WRITEBACK_TIMEOUT_MS ?? "", 10);
+	const timeoutMs =
+		Number.isFinite(parsedTimeout) && parsedTimeout > 0
+			? parsedTimeout
+			: DEFAULT_TIMEOUT_MS;
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	const onAbort = (): void => controller.abort(options.signal?.reason);
+	options.signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		const response = await (options.fetchImpl ?? fetch)(`${root}/ingest`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(payload),
+			signal: controller.signal,
+		});
+		if (!response.ok) return { stored: false };
+		const body = (await response.json()) as Record<string, unknown>;
+		const canonical =
+			body.canonical && typeof body.canonical === "object"
+				? body.canonical as Record<string, unknown>
+				: null;
+		return {
+			stored: true,
+			...(canonical && typeof canonical.id === "number"
+				? { id: canonical.id }
+				: {}),
+			...(canonical && typeof canonical.action === "string"
+				? { action: canonical.action }
+				: {}),
+		};
+	} catch {
+		return { stored: false };
+	} finally {
+		clearTimeout(timer);
+		options.signal?.removeEventListener("abort", onAbort);
+	}
+}

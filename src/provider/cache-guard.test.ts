@@ -1,0 +1,145 @@
+import { describe, test, expect, beforeEach } from "bun:test";
+import {
+	recordPromptState,
+	checkCacheBreak,
+	notifyCompaction,
+	resetCacheGuard,
+} from "./cache-guard";
+
+const SYSTEM = [{ type: "text", text: "you are svelka" }];
+const TOOLS = [{ name: "Read" }, { name: "Bash" }];
+
+function snap(over: Partial<Parameters<typeof recordPromptState>[0]> = {}) {
+	return recordPromptState({
+		model: "test-model",
+		system: SYSTEM,
+		tools: TOOLS,
+		firstMessage: "hello",
+		systemChars: 100,
+		...over,
+	});
+}
+
+describe("cache-guard", () => {
+	beforeEach(() => resetCacheGuard());
+
+	test("first observation sets baseline, never a break", () => {
+		const key = snap();
+		expect(checkCacheBreak(key, 50_000, 0)).toBeNull();
+	});
+
+	test("stable prefix + stable cache reads: no break", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		key = snap();
+		expect(checkCacheBreak(key, 50_500, 200)).toBeNull();
+	});
+
+	test("small drop (under 2k tokens) is not a break", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		key = snap();
+		expect(checkCacheBreak(key, 48_500, 0)).toBeNull();
+	});
+
+	test("big drop with a system prompt change names the cause", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		key = snap({ system: [{ type: "text", text: "you are svelka v2" }], systemChars: 120 });
+		const out = checkCacheBreak(key, 1_000, 49_000);
+		expect(out).toContain("system prompt changed");
+		expect(out).toContain("+20 chars");
+	});
+
+	test("big drop with a tool set change names the tool", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		key = snap({ tools: [...TOOLS, { name: "WebFetch" }] });
+		const out = checkCacheBreak(key, 1_000, 49_000);
+		expect(out).toContain("tools changed");
+		expect(out).toContain("+WebFetch");
+	});
+
+	test("big drop with unchanged prompt under TTL is labeled server-side", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		key = snap();
+		const out = checkCacheBreak(key, 1_000, 49_000);
+		expect(out).toContain("server-side");
+	});
+
+	test("compaction suppresses the expected drop", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		notifyCompaction("test-model");
+		key = snap();
+		expect(checkCacheBreak(key, 5_000, 0)).toBeNull();
+	});
+
+	test("model change is named as the cause", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		key = recordPromptState({
+			model: "test-model",
+			system: SYSTEM,
+			tools: TOOLS,
+			firstMessage: "hello",
+			systemChars: 100,
+			thinking: { budget: 5000 },
+		});
+		const out = checkCacheBreak(key, 1_000, 49_000);
+		expect(out).toContain("thinking/temperature knob changed");
+	});
+
+	test("concurrent conversations (different first message) are isolated", () => {
+		const a = snap({ firstMessage: "conversation A" });
+		const b = snap({ firstMessage: "conversation B" });
+		expect(a).not.toBe(b);
+		checkCacheBreak(a, 50_000, 0);
+		// B's first observation must not compare against A's baseline.
+		expect(checkCacheBreak(b, 1_000, 0)).toBeNull();
+	});
+
+	test("keepalive ping refreshes lastCallAt without polluting sequence or false break", () => {
+		const m1 = { role: "user", content: "hello" };
+		const m2 = { role: "assistant", content: "hi there" };
+		const baseMessages = [m1, m2];
+
+		const key = recordPromptState({
+			model: "test-model",
+			system: SYSTEM,
+			tools: TOOLS,
+			firstMessage: "hello",
+			systemChars: 100,
+			messages: baseMessages,
+		});
+		checkCacheBreak(key, 50_000, 0);
+
+		// Idle keepalive with dummy ping message
+		const keepaliveKey = recordPromptState({
+			model: "test-model",
+			system: SYSTEM,
+			tools: TOOLS,
+			firstMessage: "hello",
+			systemChars: 100,
+			messages: [...baseMessages, { role: "user", content: " " }],
+			isKeepalive: true,
+		});
+		expect(keepaliveKey).toBe(key);
+		expect(checkCacheBreak(keepaliveKey, 50_000, 0, true)).toBeNull();
+
+		// Real next user turn arrives later
+		const realTurnKey = recordPromptState({
+			model: "test-model",
+			system: SYSTEM,
+			tools: TOOLS,
+			firstMessage: "hello",
+			systemChars: 100,
+			messages: [...baseMessages, { role: "user", content: "can you help me write tests?" }],
+		});
+		expect(realTurnKey).toBe(key);
+		// Should NOT claim "message prefix rewritten" or break
+		const breakResult = checkCacheBreak(realTurnKey, 50_500, 500);
+		expect(breakResult).toBeNull();
+	});
+});

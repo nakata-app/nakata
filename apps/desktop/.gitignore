@@ -1,0 +1,4 @@
+# Generated QA build artifacts, never stage in Signature commits.
+.phase*-target/
+frontend/.phase*-build/
+frontend/.phase*-output/

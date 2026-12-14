@@ -1,0 +1,1389 @@
+/* Nakata Signature Interface
+ * Inspiration: quiet native desktop rhythm, not third-party assets.
+ * The Current interface remains byte-for-byte visually unchanged by these selectors.
+ * User can collapse the right rail without losing its live tool state.
+ */
+/* The new Focus control belongs only to Signature; Current retains its
+ * previous top-bar geometry and controls. */
+html.minimal #m-focus { display:none; }
+.swarm-evaluation { display:none; }
+html.minimal.ui-signature .left-panel {
+  border-right: 1px solid color-mix(in srgb,var(--line) 65%,transparent);
+}
+html.minimal.ui-signature .wordmark {
+  min-height: 57px;
+  padding-inline: 17px;
+}
+html.minimal.ui-signature .m-primary-nav {
+  gap: 3px;
+  padding: 7px 11px 16px;
+}
+html.minimal.ui-signature .m-primary-item {
+  min-height: 35px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  font-weight: 520;
+  font-size: 13px;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+html.minimal.ui-signature .m-primary-item:hover,
+html.minimal.ui-signature .m-primary-item:focus-visible {
+  background: color-mix(in srgb,var(--porcelain) 9%,transparent);
+}
+html.minimal.ui-signature .m-primary-icon { width: 20px; height: 20px; }
+html.minimal.ui-signature .m-primary-icon svg { width: 18px; height: 18px; }
+.m-project-current { display: none; }
+html.minimal.ui-signature .m-project-current:not(:empty) {
+  display: inline;
+  margin-left: auto;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--m-side-muted);
+  font: 500 11px/1 var(--font-ui);
+}
+.signature-shortcut { display: none; }
+html.minimal.ui-signature .signature-shortcut {
+  display: inline;
+  margin-left: auto;
+  color: var(--m-side-muted);
+  font: 500 11px/1 var(--font-ui);
+}
+html.minimal.ui-signature #new-thread-worktree {
+  display: flex;
+  width: calc(100% - 38px);
+  margin: 0 19px 9px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--m-side-muted);
+  font-size: 11px;
+}
+html.minimal.ui-signature #new-thread-worktree:hover,
+html.minimal.ui-signature #new-thread-worktree:focus-visible {
+  background: color-mix(in srgb,var(--porcelain) 8%,transparent);
+  color: var(--porcelain);
+}
+html.minimal.ui-signature #new-thread-worktree kbd { font: 500 11px/1 var(--font-ui); }
+html.minimal.ui-signature .thread-list {
+  padding-top: 4px;
+}
+html.minimal.ui-signature .session-group {
+  margin: 17px 18px 7px;
+  padding: 0;
+  color: var(--m-side-muted);
+  font: 600 10px/1.2 var(--font-ui);
+  letter-spacing: .08em !important;
+  text-transform: uppercase !important;
+}
+html.minimal.ui-signature .session-group-list {
+  display: grid;
+  gap: 2px;
+}
+html.minimal.ui-signature .session-thread .session-snippet {
+  padding-right: 0;
+  font-size: inherit;
+}
+html.minimal.ui-signature .session-thread .session-meta {
+  display: inline;
+  flex: none;
+  margin-left: auto;
+  color: var(--m-side-muted);
+  font: 400 10px/1.2 var(--font-ui);
+}
+html.minimal.ui-signature .session-thread:is(:hover,:focus-within) .session-meta { opacity: 0; }
+html.minimal.ui-signature .session-thread:focus-within .session-more { display: grid; place-items: center; }
+html.minimal.ui-signature .thread {
+  border-radius: 9px;
+  margin-inline: 8px;
+  width: calc(100% - 16px);
+  min-height: 36px;
+  padding: 7px 11px;
+}
+html.minimal.ui-signature .thread:hover {
+  background: color-mix(in srgb,var(--porcelain) 8%,transparent);
+}
+html.minimal.ui-signature .thread.active {
+  background: var(--raised);
+  box-shadow: inset 2px 0 var(--signal);
+  color: var(--porcelain);
+  font-weight: 550;
+}
+html.minimal.ui-signature .thread.session-thread {
+  min-height: 32px;
+  padding-block: 5px;
+  /* The absolute-positioned ⋮ control is always visible on the active row.
+   * Reserve its 26px width + its 6px inset + breathing room so the age
+   * label never renders beneath the control. */
+  padding-right: 40px;
+  gap: 8px;
+  font-size: 12px;
+}
+html.minimal.ui-signature .session-thread .session-snippet {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+html.minimal.ui-signature .session-thread .session-meta {
+  flex: 0 0 auto;
+}
+html.minimal.ui-signature .sidebar-foot {
+  margin: 8px;
+  padding: 11px 10px;
+  border-radius: 11px;
+  border-top: 1px solid color-mix(in srgb,var(--porcelain) 10%,transparent);
+}
+html.minimal.ui-signature .workspace {
+  grid-template-rows: 54px minmax(0,1fr) auto auto auto;
+  background: var(--m-center);
+}
+html.minimal.ui-signature .topbar {
+  padding: 0 23px;
+  border-bottom: 1px solid color-mix(in srgb,var(--line) 65%,transparent);
+  background: var(--m-center);
+  gap: 12px;
+}
+html.minimal.ui-signature .session-title { color: var(--porcelain); font-size: 13px; font-weight: 580; min-height: 30px; padding: 7px 9px; margin-left: -9px; border-radius: 9px; }
+html.minimal.ui-signature .session-model { font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.minimal.ui-signature .conversation { padding-top: 25px; }
+html.minimal.ui-signature .messages,
+html.minimal.ui-signature .intro { max-width: 780px; width: min(100%,780px); }
+html.minimal.ui-signature .messages { gap: 25px; }
+html.minimal.ui-signature .message.user {
+  max-width: 78%;
+  background: var(--graphite);
+  border: 1px solid color-mix(in srgb,var(--line) 60%,transparent);
+  border-radius: 15px;
+}
+html.minimal.ui-signature .composer {
+  width: min(780px,calc(100% - 40px));
+  margin-bottom: 18px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--graphite);
+  box-shadow: 0 9px 30px -18px #0009;
+}
+html.minimal.ui-signature .composer textarea { padding: 18px 18px 11px; }
+html.minimal.ui-signature .composer-bar { gap: 12px; padding: 7px 12px 11px 13px; }
+html.minimal.ui-signature .composer-options { gap: 5px; }
+html.minimal.ui-signature .composer .attach-button,
+html.minimal.ui-signature .composer #model-picker,
+html.minimal.ui-signature .composer .effort-picker,
+html.minimal.ui-signature .composer .composer-usage { min-height: 30px; border-radius: 9px; }
+html.minimal.ui-signature .composer .send-area button { width: 32px; height: 32px; border-radius: 9px; }
+html.minimal.ui-signature .composer:focus-within {
+  border-color: color-mix(in srgb,var(--signal) 50%,var(--line));
+  box-shadow: 0 0 0 2px color-mix(in srgb,var(--signal) 10%,transparent);
+}
+html.minimal.ui-signature .right-rail { border-left: 1px solid color-mix(in srgb,var(--line) 75%,transparent); }
+html.minimal.ui-signature .rail-tabs { background: var(--m-right); }
+html.minimal.ui-signature :is(.m-primary-item,.thread,.composer,.rail-tab):focus-visible,
+html.minimal.ui-signature #m-focus:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: -2px;
+}
+html.minimal.ui-signature #m-focus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: none;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font: 530 11px var(--font-ui);
+  cursor: pointer;
+  transition: background var(--duration-fast),color var(--duration-fast);
+}
+html.minimal.ui-signature #m-focus:hover,
+html.minimal.ui-signature #m-focus[aria-pressed="true"] {
+  background: var(--graphite);
+  color: var(--porcelain);
+}
+html.minimal.ui-signature #m-focus .m-focus-icon { display: inline-grid;place-items: center;width: 15px;height: 15px; }
+html.minimal.ui-signature #m-focus svg { width: 15px;height: 15px; }
+html.minimal.ui-signature.m-focus .shell {
+  grid-template-columns: 0 var(--left-width,264px) 6px minmax(0,1fr) 0 0;
+}
+html.minimal.ui-signature.m-focus #rail-resizer,
+html.minimal.ui-signature.m-focus #right-rail { visibility: hidden; pointer-events:none; }
+html.minimal.ui-signature.m-focus .editor-pane:not([hidden]) { right:0; }
+/* Swarm: a calmer studio inside the workspace, with readable main controls. */
+html.minimal.ui-signature .multi-mode-bar {
+  height: 48px;
+  background: var(--m-center);
+  padding-inline: 24px;
+}
+html.minimal.ui-signature .swarm-inner { gap: 20px; padding-top: 28px; max-width: 1330px; }
+html.minimal.ui-signature .swarm-heading h1 { font-size: clamp(28px,3vw,36px); letter-spacing:-.035em !important; }
+html.minimal.ui-signature .swarm-mission-card,
+html.minimal.ui-signature .swarm-network-panel,
+html.minimal.ui-signature .swarm-inspector-panel,
+html.minimal.ui-signature .swarm-bottom-card,
+html.minimal.ui-signature .swarm-metrics {
+  background: color-mix(in srgb,var(--m-right) 75%,var(--m-center));
+  border: 1px solid var(--line);
+  border-radius: 15px;
+}
+html.minimal.ui-signature .swarm-network-panel,
+html.minimal.ui-signature .swarm-inspector-panel,
+html.minimal.ui-signature .swarm-bottom-card { padding: 20px; }
+html.minimal.ui-signature .swarm-mission-card { padding: 20px; gap: 18px; }
+html.minimal.ui-signature .swarm-mission-card textarea,
+html.minimal.ui-signature .swarm-mission-card select,
+html.minimal.ui-signature .swarm-inspector-panel textarea,
+html.minimal.ui-signature .swarm-url-actions input,
+html.minimal.ui-signature .swarm-memory-actions input,
+html.minimal.ui-signature .swarm-add-agent select {
+  border-radius: 10px;
+  min-height: 37px;
+  background: var(--m-center);
+}
+html.minimal.ui-signature .swarm-primary,
+html.minimal.ui-signature .swarm-secondary,
+html.minimal.ui-signature .swarm-danger { border-radius: 9px; min-height: 37px; }
+html.minimal.ui-signature #swarm-network { background: var(--m-center);border-radius: 12px; }
+html.minimal.ui-signature .swarm-inspector-panel .swarm-bridge-actions { border-radius:10px;background:var(--m-center); }
+html.minimal.ui-signature .swarm-panel-head strong { font-weight: 600; }
+@media (max-width:1150px) {
+  html.minimal.ui-signature .m-focus-label { display:none; }
+}
+@media (max-width:820px) {
+  html.minimal.ui-signature .m-primary-item { font-size:12px; }
+  html.minimal.ui-signature .topbar { padding-inline:12px; }
+  html.minimal.ui-signature .composer { width:calc(100% - 22px); }
+}
+@media (prefers-reduced-motion:reduce) {
+  html.minimal.ui-signature .m-primary-item,
+  html.minimal.ui-signature .composer,
+  html.minimal.ui-signature #m-focus { transition:none; }
+}
+
+
+/* Signature — quiet, symmetric agent orchestration with real event data. */
+html.minimal.ui-signature .swarm-inner {
+  --swarm-glow: color-mix(in srgb,var(--signal) 20%,transparent);
+  max-width:1400px;
+}
+html.minimal.ui-signature .swarm-network-panel {
+  position:relative;
+  overflow:hidden;
+  border-color:color-mix(in srgb,var(--line) 70%,var(--signal));
+}
+html.minimal.ui-signature #swarm-network {
+  background:
+    radial-gradient(ellipse 45% 60% at 50% 44%,var(--swarm-glow),transparent),
+    var(--m-center);
+  border-color:color-mix(in srgb,var(--line) 75%,transparent);
+}
+html.minimal.ui-signature .swarm-network-node circle {
+  stroke-width:1.9;
+}
+html.minimal.ui-signature .swarm-network-node.selected circle {
+  filter: drop-shadow(0 0 9px var(--swarm-glow));
+}
+html.minimal.ui-signature .swarm-network-edge.active {
+  stroke-width:2.4;
+  opacity:.93;
+}
+html.minimal.ui-signature .swarm-center-ring {
+  stroke-width:2;
+  opacity:.56;
+}
+html.minimal.ui-signature .swarm-center-circle {
+  stroke-width:2.5;
+}
+html.minimal.ui-signature .swarm-network-panel .swarm-panel-head strong {
+  font-size:16px;
+}
+html.minimal.ui-signature .swarm-metrics > div { padding:17px 20px; }
+html.minimal.ui-signature .swarm-metrics strong { font-size:19px; }
+html.minimal.ui-signature .swarm-mission-card {
+  box-shadow:0 8px 32px -28px #0009;
+}
+html.minimal.ui-signature .swarm-inspector-panel > label { margin-top:9px; }
+html.minimal.ui-signature .swarm-activity-row { grid-template-columns:16px 1fr; }
+html.minimal.ui-signature .swarm-activity-dot { margin-left:4px; }
+html.minimal.ui-signature .swarm-activity-row div { font-size:12px; }
+html.minimal.ui-signature .swarm-evaluation {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:14px;
+  border:1px solid var(--line);
+  background:color-mix(in srgb,var(--signal) 5%,var(--m-right));
+  padding:16px 20px;
+  border-radius:15px;
+}
+html.minimal.ui-signature .swarm-evaluation-title {
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+  font-size:13px;
+}
+html.minimal.ui-signature .swarm-evaluation-title > span {
+  font:550 10px/1.4 var(--font-ui);
+  color:var(--muted);
+}
+html.minimal.ui-signature .swarm-evaluation-title strong { font-weight:620; }
+html.minimal.ui-signature .swarm-evaluation-track {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+}
+html.minimal.ui-signature .swarm-evaluation-step {
+  padding:6px 11px;
+  border:1px solid var(--line);
+  border-radius:999px;
+  background:var(--m-center);
+  font-size:11px;
+  font-weight:570;
+}
+html.minimal.ui-signature .swarm-evaluation-arrow { color:var(--muted);font-size:13px; }
+html.minimal.ui-signature .swarm-evaluation-status {
+  color:var(--muted);
+  font:550 11px var(--font-ui);
+}
+@media(max-width:990px) {
+  html.minimal.ui-signature .swarm-evaluation {
+    align-items:flex-start;
+    flex-direction:column;
+  }
+}
+
+/* Signature v2: the original in-chat orchestration graphic language. */
+html.minimal.ui-signature:not([data-theme="light"]) {
+  --m-left: #202227;
+  --m-center: #0c0e12;
+  --m-right: #111318;
+  --m-side-ink: #d8dade;
+  --m-side-muted: #a0a3ac;
+  --graphite: #1a1d23;
+  --slate: #15171c;
+  --raised: #25282f;
+  --line: #32343c;
+  --porcelain: #ebecef;
+  --muted: #979ba5;
+  --signal: #d5d8df;
+  --m-on-accent: #0c0e12;
+  --amber: #a5a9b2;
+  --warn: #a5a9b2;
+  --fault: #c7cad1;
+  --ok: #b5b9c1;
+  --m-danger: #c7cad1;
+  --obsidian: #0c0e12;
+  --code: #090a0d;
+  --font-mono: "SF Mono","SFMono-Regular",Menlo,Consolas,monospace;
+  --m-shadow: 0 15px 35px -18px #0008;
+}
+html.minimal.ui-signature[data-theme="light"] {
+  --m-left:#e8e9eb;
+  --m-center:#fafbfc;
+  --m-right:#f0f1f3;
+  --m-side-ink:#363839;
+  --graphite:#eceef0;
+  --slate:#f6f7f8;
+  --raised:#fff;
+  --porcelain:#28292e;
+  --muted:#62656d;
+  --m-side-muted:#62656d;
+  --signal:#343942;
+  --m-on-accent:#ffffff;
+  --line:#d5d7dc;
+  --obsidian:#fafbfc;
+  --code:#eff0f2;
+  --amber:#646a74;
+  --warn:#646a74;
+  --fault:#4e545e;
+  --ok:#646a74;
+  --m-danger:#4e545e;
+}
+html.minimal.ui-signature .wordmark-text {
+  font-weight:650;
+  letter-spacing:-.028em !important;
+}
+html.minimal.ui-signature .m-primary-nav { padding-top:13px; }
+html.minimal.ui-signature .m-primary-item {
+  border-radius:11px;
+  color:var(--m-side-ink);
+  font-weight:480;
+}
+html.minimal.ui-signature .topbar { border-bottom-color:var(--line); }
+html.minimal.ui-signature .session-title {
+  font-size:13px;
+  font-weight:610;
+  letter-spacing:-.016em !important;
+}
+html.minimal.ui-signature .message { color:var(--porcelain); }
+html.minimal.ui-signature .message.user {
+  border-color:var(--line);
+  background:var(--graphite);
+}
+html.minimal.ui-signature .composer {
+  border-radius:14px;
+  border-color:#3b3d45;
+  background:var(--graphite);
+  box-shadow:0 14px 36px -24px #000e;
+}
+html.minimal.ui-signature[data-theme="light"] .composer {border-color:var(--line);}
+html.minimal.ui-signature .swarm-inner {
+  max-width:1510px;
+  gap:19px;
+  padding-top:35px;
+}
+html.minimal.ui-signature .swarm-heading h1 {
+  font-size:clamp(33px,3.6vw,48px);
+  font-weight:670;
+  letter-spacing:-.052em !important;
+}
+html.minimal.ui-signature .swarm-heading p {
+  color:var(--muted);
+  font-size:13px;
+  line-height:1.5;
+  letter-spacing:.005em !important;
+}
+html.minimal.ui-signature .multi-mode-mark,
+html.minimal.ui-signature .swarm-section-kicker,
+html.minimal.ui-signature .swarm-eyebrow,
+html.minimal.ui-signature .swarm-mission-card label,
+html.minimal.ui-signature .swarm-metrics span,
+html.minimal.ui-signature .swarm-inspector-panel>label,
+html.minimal.ui-signature .swarm-add-agent label {
+  font-family:var(--font-mono) !important;
+  font-size:11px !important;
+  letter-spacing:.04em !important;
+  font-weight:560;
+  color:var(--muted);
+}
+html.minimal.ui-signature .swarm-mission-card,
+html.minimal.ui-signature .swarm-network-panel,
+html.minimal.ui-signature .swarm-inspector-panel,
+html.minimal.ui-signature .swarm-bottom-card,
+html.minimal.ui-signature .swarm-metrics,
+html.minimal.ui-signature .swarm-evaluation {
+  border-color:var(--line);
+  border-radius:18px;
+  background:var(--slate);
+}
+html.minimal.ui-signature .swarm-columns {
+  grid-template-columns:minmax(0,1fr) minmax(308px,.42fr);
+  gap:16px;
+}
+html.minimal.ui-signature .swarm-mission-card { gap:22px; }
+html.minimal.ui-signature .swarm-metrics { overflow:hidden; }
+html.minimal.ui-signature .swarm-metrics strong {
+  color:var(--porcelain);
+  font-size:21px;
+}
+html.minimal.ui-signature .swarm-safety-label { font:550 10px var(--font-mono);letter-spacing:.025em; }
+html.minimal.ui-signature .swarm-network-stage { overflow-x:auto; }
+html.minimal.ui-signature #swarm-network.signature-architecture {
+  display:block;
+  max-height:none;
+  min-height:0;
+  height:auto;
+  width:100%;
+  min-width:0;
+  box-sizing:border-box;
+  border-radius:15px;
+  background:var(--m-center);
+  border:1px solid var(--line);
+}
+html.minimal.ui-signature .swarm-sig-spine,
+html.minimal.ui-signature .swarm-sig-link {
+  fill:none;
+  stroke:var(--muted);
+  stroke-width:1.1;
+  stroke-opacity:.33;
+  stroke-dasharray:3 6;
+}
+html.minimal.ui-signature .swarm-sig-link {stroke:var(--signal);stroke-opacity:.27;}
+html.minimal.ui-signature .swarm-sig-controller rect {
+  fill:var(--raised);
+  stroke:var(--signal);
+  stroke-width:1.7;
+}
+html.minimal.ui-signature .swarm-sig-controller-mark {
+  fill:var(--signal);
+  opacity:.96;
+}
+html.minimal.ui-signature .swarm-sig-controller-glyph {
+  fill:none;
+  stroke:var(--m-on-accent);
+  stroke-width:1.75;
+  stroke-linecap:round;
+}
+html.minimal.ui-signature .swarm-sig-kicker {
+  font:550 11px var(--font-mono);
+  letter-spacing:.09em;
+  fill:var(--signal);
+}
+html.minimal.ui-signature .swarm-sig-center-name {
+  font:650 20px var(--font-ui);
+  letter-spacing:-.03em;
+  fill:var(--porcelain);
+}
+html.minimal.ui-signature .swarm-sig-agent {
+  cursor:pointer;
+  outline:none;
+}
+html.minimal.ui-signature .swarm-sig-agent > rect:first-child {
+  fill:var(--slate);
+  stroke:var(--line);
+  stroke-width:1.4;
+  transition:stroke var(--duration-fast),fill var(--duration-fast);
+}
+html.minimal.ui-signature .swarm-sig-focus-ring {
+  fill:none;
+  stroke:var(--signal);
+  stroke-width:2;
+  opacity:0;
+  pointer-events:none;
+}
+html.minimal.ui-signature .swarm-sig-agent:focus-visible .swarm-sig-focus-ring {opacity:1;}
+html.minimal.ui-signature .swarm-sig-agent .swarm-sig-agent-icon {
+  fill:var(--graphite);
+  stroke:var(--line);
+}
+html.minimal.ui-signature .swarm-sig-agent-index {
+  fill:var(--porcelain);
+  font:650 13px var(--font-mono);
+  text-anchor:middle;
+}
+html.minimal.ui-signature .swarm-sig-agent-name {
+  fill:var(--porcelain);
+  font:650 18px var(--font-ui);
+}
+html.minimal.ui-signature .swarm-sig-agent-meta {
+  fill:var(--muted);
+  font:500 12px var(--font-mono);
+  letter-spacing:.025em;
+}
+html.minimal.ui-signature .swarm-sig-agent.queued > rect:first-child {stroke:color-mix(in srgb,var(--signal) 50%,var(--line));}
+html.minimal.ui-signature .swarm-sig-agent.selected > rect:first-child,
+html.minimal.ui-signature .swarm-sig-agent:focus-visible > rect:first-child {
+  stroke:var(--signal);
+  stroke-width:2;
+  fill:var(--raised);
+}
+html.minimal.ui-signature .swarm-sig-agent.selected .swarm-sig-agent-icon { fill:var(--signal);stroke:var(--signal); }
+html.minimal.ui-signature .swarm-sig-agent.selected .swarm-sig-agent-index {fill:var(--m-on-accent);}
+html.minimal.ui-signature .swarm-sig-handoff {
+  stroke:var(--signal);
+  stroke-width:1.6;
+  opacity:.65;
+}
+html.minimal.ui-signature .swarm-sig-gate rect:first-child {
+  fill:var(--graphite);
+  stroke:var(--line);
+  stroke-width:1.4;
+}
+html.minimal.ui-signature .swarm-sig-gate-mark {
+  fill:var(--slate);
+  stroke:var(--signal);
+  stroke-width:1.1;
+}
+html.minimal.ui-signature .swarm-sig-gate-glyph {
+  fill:none;
+  stroke:var(--signal);
+  stroke-width:2;
+  stroke-linecap:round;
+  stroke-linejoin:round;
+}
+html.minimal.ui-signature .swarm-sig-gate-title {
+  fill:var(--porcelain);
+  font:640 18px var(--font-ui);
+}
+html.minimal.ui-signature .swarm-sig-gate-subtitle {
+  fill:var(--muted);
+  font:500 11px var(--font-ui);
+}
+html.minimal.ui-signature .swarm-inspector-panel { gap:12px; }
+html.minimal.ui-signature .swarm-inspector-panel .swarm-panel-head strong { font-size:17px; }
+html.minimal.ui-signature .swarm-inspector-panel .swarm-goal { font-size:13px;line-height:1.5;color:var(--porcelain); }
+html.minimal.ui-signature .swarm-inspector-panel > label { font-size:11px !important; }
+html.minimal.ui-signature .swarm-inspector-panel textarea { padding:12px 13px;font:13px/1.6 var(--font-ui); }
+html.minimal.ui-signature #swarm-agent-prompt { min-height:160px; }
+html.minimal.ui-signature #swarm-agent-reply { min-height:112px;font:13px/1.6 var(--font-ui); }
+html.minimal.ui-signature .swarm-inspector-panel button { min-height:40px;font-size:12px;white-space:normal; }
+html.minimal.ui-signature .swarm-url-actions { display:grid;grid-template-columns:repeat(2,minmax(0,1fr)); }
+html.minimal.ui-signature .swarm-url-actions input { grid-column:1/-1;font-size:12px; }
+html.minimal.ui-signature .swarm-bridge-actions { flex-wrap:wrap; }
+html.minimal.ui-signature .swarm-bridge-actions span,
+html.minimal.ui-signature .swarm-inspector-note { font-size:11px;line-height:1.5; }
+html.minimal.ui-signature .swarm-inspector-panel :is(button,textarea,input):focus-visible {
+  outline:2px solid var(--signal);
+  outline-offset:2px;
+}
+html.minimal.ui-signature .swarm-evaluation {background:color-mix(in srgb,var(--signal) 5%,var(--slate));}
+html.minimal.ui-signature .swarm-evaluation-step {background:var(--graphite);border-color:var(--line);}
+html.minimal.ui-signature .swarm-activity-dot.reply,
+html.minimal.ui-signature .swarm-activity-dot.handoff {background:var(--signal);}
+
+/* The original curated diagram: controller → two independent minds → gate.
+ * These inline SVGs are purely visual workflow connectors, never activity claims.
+ */
+.multi-signature-branch,
+.multi-signature-converge,
+.multi-signature-symbol {display:none;}
+html.minimal.ui-signature .multi-signature-branch,
+html.minimal.ui-signature .multi-signature-converge {
+  display:block;
+  height:70px;
+  width:calc(100% + var(--multi-diagram-gap));
+  margin-inline:calc(var(--multi-diagram-gap) / -2);
+  flex:none;
+  overflow:visible;
+  pointer-events:none;
+}
+html.minimal.ui-signature .multi-signature-converge {height:64px;}
+html.minimal.ui-signature .multi-connector-narrow {display:none;}
+html.minimal.ui-signature .multi-signature-branch path,
+html.minimal.ui-signature .multi-signature-converge path {
+  stroke:var(--signal);
+  stroke-width:1.25;
+  stroke-opacity:.46;
+  fill:none;
+  stroke-linecap:round;
+  stroke-linejoin:round;
+  vector-effect:non-scaling-stroke;
+}
+html.minimal.ui-signature .multi-signature-branch circle,
+html.minimal.ui-signature .multi-signature-converge circle {fill:var(--signal);opacity:.58;}
+html.minimal.ui-signature .multi-signature-branch :is(.multi-route-a,.multi-route-b,.multi-route-narrow),
+html.minimal.ui-signature .multi-signature-converge .multi-route-gate {
+  stroke-opacity:.24;
+  transition:stroke-opacity var(--duration-base) var(--ease-out);
+}
+html.minimal.ui-signature #multi-guided:is([data-stage="await_a"],[data-stage="await_final"]) .multi-route-a,
+html.minimal.ui-signature #multi-guided[data-stage="await_b"] .multi-route-b,
+html.minimal.ui-signature #multi-guided:is([data-stage="await_a"],[data-stage="await_b"],[data-stage="await_final"]) .multi-signature-branch .multi-route-narrow,
+html.minimal.ui-signature #multi-guided[data-stage="complete"] .multi-signature-converge .multi-route-gate {
+  stroke-opacity:.7;
+}
+html.minimal.ui-signature .multi-inner {
+  --multi-diagram-gap:20px;
+  max-width:1150px;
+  gap:0;
+  padding-top:38px;
+}
+html.minimal.ui-signature .multi-title-row {margin-bottom:25px;}
+html.minimal.ui-signature .multi-title-row h1 {font-weight:680;font-size:clamp(30px,3.4vw,45px);}
+html.minimal.ui-signature .multi-eyebrow,
+html.minimal.ui-signature .multi-node-kicker,
+html.minimal.ui-signature .multi-agent-kicker,
+html.minimal.ui-signature .multi-field label,
+html.minimal.ui-signature .multi-operation-title {
+  font-family:var(--font-mono);
+  font-size:11px;
+  letter-spacing:.04em !important;
+  font-weight:550;
+}
+html.minimal.ui-signature .multi-title-row p {font-size:13px;line-height:1.5;}
+html.minimal.ui-signature .multi-setup-card {
+  border-radius:16px;
+  padding:20px 23px;
+  margin-bottom:27px;
+  background:var(--slate);
+}
+html.minimal.ui-signature .multi-controller-wrap .multi-down-stem,
+html.minimal.ui-signature .multi-verify-wrap .multi-down-stem {display:none;}
+html.minimal.ui-signature .multi-controller-node {
+  width:min(550px,100%);
+  min-height:103px;
+  padding:22px 24px;
+  border-radius:18px;
+  background:var(--raised);
+  border:1px solid var(--signal);
+  box-shadow:0 15px 40px -30px #000d;
+}
+html.minimal.ui-signature .multi-controller-node strong {font-size:18px;font-weight:650;}
+html.minimal.ui-signature .multi-controller-node small {font-size:12px;}
+html.minimal.ui-signature .multi-node-icon {
+  width:49px;
+  height:49px;
+  border-radius:12px;
+  color:var(--signal);
+  background:color-mix(in srgb,var(--signal) 11%,var(--slate));
+  border:1px solid color-mix(in srgb,var(--signal) 36%,var(--line));
+}
+html.minimal.ui-signature .multi-classic-glyph {display:none;}
+html.minimal.ui-signature .multi-signature-symbol {display:block;width:26px;height:26px;}
+html.minimal.ui-signature .multi-agents {gap:var(--multi-diagram-gap);}
+html.minimal.ui-signature .multi-agent-card {
+  background:var(--slate);
+  padding:23px;
+  border-radius:18px;
+  border-color:var(--line);
+}
+html.minimal.ui-signature .multi-agent-card.multi-active {
+  border-color:var(--signal);
+  background:var(--raised);
+}
+html.minimal.ui-signature .multi-avatar {border-radius:12px;width:49px;height:49px;font-size:20px;}
+html.minimal.ui-signature .multi-agent-head h2 {font-size:20px;font-weight:650;}
+html.minimal.ui-signature .multi-agent-card > p {font-size:13px;line-height:1.5;}
+html.minimal.ui-signature .multi-agent-preview {
+  border-radius:11px;
+  background:var(--m-center);
+  padding:15px;
+  font-size:13px;
+  line-height:1.6;
+}
+html.minimal.ui-signature .multi-verify-wrap {margin:0 0 29px;}
+html.minimal.ui-signature .multi-verify-card {
+  width:min(780px,100%);
+  background:var(--slate);
+  border-radius:18px;
+  border-color:var(--line);
+  padding:19px 22px;
+}
+html.minimal.ui-signature .multi-verify-icon {
+  width:48px;
+  height:48px;
+  border-radius:12px;
+  color:var(--signal);
+}
+html.minimal.ui-signature .multi-verify-copy strong {font-size:17px;}
+html.minimal.ui-signature .multi-verify-copy small {font-size:12px;}
+html.minimal.ui-signature .multi-operation-grid {gap:18px;}
+html.minimal.ui-signature .multi-operation-card {
+  border-radius:17px;
+  padding:24px;
+  background:var(--slate);
+}
+html.minimal.ui-signature .multi-operation-title {
+  padding-bottom:12px;
+  border-bottom:1px solid var(--line);
+  margin-bottom:9px;
+}
+html.minimal.ui-signature .multi-operation-card textarea {font:13px/1.6 var(--font-ui);}
+html.minimal.ui-signature .multi-footnote {margin-top:22px;}
+@media(max-width:1220px){
+ html.minimal.ui-signature .swarm-columns {grid-template-columns:minmax(0,1fr);}
+}
+@media(max-width:890px){
+ html.minimal.ui-signature .multi-signature-branch,
+ html.minimal.ui-signature .multi-signature-converge {height:40px;}
+}
+@media(max-width:680px){
+ html.minimal.ui-signature .multi-agents {grid-template-columns:minmax(0,1fr);}
+ html.minimal.ui-signature .multi-signature-branch,
+ html.minimal.ui-signature .multi-signature-converge {width:100%;margin-inline:0;}
+ html.minimal.ui-signature .multi-connector-wide {display:none;}
+ html.minimal.ui-signature .multi-connector-narrow {display:block;}
+ html.minimal.ui-signature #multi-b-card {position:relative;}
+ html.minimal.ui-signature #multi-b-card::before {
+  content:"";
+  position:absolute;
+  left:50%;
+  top:calc(-1 * var(--multi-diagram-gap) - 1px);
+  height:calc(var(--multi-diagram-gap) + 2px);
+  border-left:1px solid var(--signal);
+  opacity:.46;
+  pointer-events:none;
+ }
+}
+@media (prefers-reduced-motion:reduce){
+ html.minimal.ui-signature .swarm-sig-agent > rect:first-child {transition:none;}
+ html.minimal.ui-signature .multi-signature-branch :is(.multi-route-a,.multi-route-b,.multi-route-narrow),
+ html.minimal.ui-signature .multi-signature-converge .multi-route-gate {transition:none;}
+}
+
+
+/* Signature uses a neutral interface, but the Nakata logo is a brand asset:
+ * retain its black/ivory colors in both Signature and Current. */
+html.minimal.ui-signature .wordmark svg,
+html.minimal.ui-signature .onboarding-mark svg {
+  filter:none;
+}
+html.minimal.ui-signature .wordmark-text {
+  color:var(--porcelain);
+}
+html.minimal.ui-signature .swarm-heading h1 span,
+html.minimal.ui-signature .multi-title-row h1 span {
+  color:var(--porcelain);
+}
+html.minimal.ui-signature .swarm-primary,
+html.minimal.ui-signature .multi-primary {
+  color:var(--m-on-accent);
+  background:var(--signal);
+  border-color:var(--signal);
+}
+html.minimal.ui-signature .swarm-sig-controller-mark {
+  fill:var(--porcelain);
+}
+html.minimal.ui-signature .swarm-sig-controller-glyph {
+  stroke:var(--m-center);
+}
+html.minimal.ui-signature .swarm-sig-agent.selected .swarm-sig-agent-icon {
+  fill:var(--signal);
+}
+
+/* app.js applies the theme to <body> as well as the root. In light mode the
+ * existing body palette would otherwise reintroduce orange in Signature. */
+html.minimal.ui-signature body[data-theme="light"] {
+  --m-left:#e8e9eb;
+  --m-center:#fafbfc;
+  --m-right:#f0f1f3;
+  --graphite:#eceef0;
+  --slate:#f6f7f8;
+  --raised:#fff;
+  --porcelain:#28292e;
+  --muted:#62656d;
+  --m-side-muted:#62656d;
+  --signal:#343942;
+  --m-on-accent:#ffffff;
+  --line:#d5d7dc;
+  --obsidian:#fafbfc;
+  --code:#eff0f2;
+  --amber:#646a74;
+  --warn:#646a74;
+  --fault:#4e545e;
+  --ok:#646a74;
+  --m-danger:#4e545e;
+}
+
+html.minimal.ui-signature .app-switch button.active { background:var(--graphite); color:var(--porcelain); }
+html.minimal.ui-signature #web-expand {
+  background:var(--signal);
+  border-color:var(--signal);
+  color:var(--m-on-accent);
+}
+html.minimal.ui-signature #web-expand:hover {
+  background:var(--porcelain);
+  border-color:var(--porcelain);
+  color:var(--m-center);
+}
+html.minimal.ui-signature .swarm-danger,
+html.minimal.ui-signature .git-error,
+html.minimal.ui-signature .git-badge,
+html.minimal.ui-signature .message.error {
+  color:var(--fault);
+}
+html.minimal.ui-signature .send-area .stop-button:hover {
+  background:var(--porcelain);
+  color:var(--m-center);
+}
+html.minimal.ui-signature .git-filter.active,
+html.minimal.ui-signature .git-badge,
+html.minimal.ui-signature .provider-key.set,
+html.minimal.ui-signature .provider-key.missing,
+html.minimal.ui-signature .mcp-mode.lazy,
+html.minimal.ui-signature .mcp-mode.eager {
+  border-color:var(--line);
+  background:var(--graphite);
+}
+html.minimal.ui-signature .git-filter.active { color:var(--porcelain); }
+html.minimal.ui-signature .git-badge.staged { color:var(--ok); background:var(--graphite); }
+html.minimal.ui-signature :is(.artifact-status.accepted,.artifact-status.rejected) { background:var(--graphite); }
+html.minimal.ui-signature :is(.artifact-action.accept,.artifact-action.reject,.git-commit-row button) { border-color:var(--line); }
+html.minimal.ui-signature .git-commit-row button:hover { background:var(--graphite); }
+html.minimal.ui-signature .tl-entry.tl-tool { border-left-color:var(--line); }
+html.minimal.ui-signature .diff-card {
+  --diff-add-bg:color-mix(in srgb,var(--signal) 12%,transparent);
+  --diff-add-fg:var(--porcelain);
+  --diff-del-bg:color-mix(in srgb,var(--signal) 5%,transparent);
+  --diff-del-fg:var(--porcelain);
+}
+html.minimal.ui-signature :is(.model-menu-heading,.model-menu-empty,.scheduled-title,.scheduled-detail,.scheduled-hint,.app-switch button:not(.active)) {
+  color:var(--muted);
+  opacity:1;
+}
+html.minimal.ui-signature .message.user.queued,
+html.minimal.ui-signature .multi-field textarea::placeholder,
+html.minimal.ui-signature .multi-operation-card textarea::placeholder,
+html.minimal.ui-signature .multi-chat-save input::placeholder,
+html.minimal.ui-signature .swarm-mission-card textarea::placeholder,
+html.minimal.ui-signature .swarm-inspector-panel textarea::placeholder,
+html.minimal.ui-signature .swarm-url-actions input::placeholder,
+html.minimal.ui-signature .swarm-memory-actions input::placeholder {
+  opacity:1;
+}
+html.minimal.ui-signature .status-dot.running { animation-name:signature-pulse; }
+@keyframes signature-pulse {
+  50% { box-shadow:0 0 0 8px color-mix(in srgb,var(--signal) 4%,transparent); }
+}
+
+/* At 1080px and below the standard workspace hides the sidebar grid
+ * children. In full-window Multi mode the browser then auto-places the
+ * surviving tool rail in the zero-width first column. Keep Signature's
+ * actual orchestration surface anchored to the sixth (flexible) track. */
+html.minimal.ui-signature body.multi-max .right-rail {
+  grid-column: 6;
+  grid-row: 1;
+  min-width: 0;
+  /* Multi-max moves the rail to the top-left (row 1), where the overlaid macOS
+   * traffic lights float. Reserve the same titlebar strip the sidebar does so
+   * the tab row clears them instead of hiding the first tab under them. */
+  padding-top: var(--titlebar-inset);
+}
+
+html.minimal.ui-signature :is(.rail-tabs,.editor-tabs,.webpane-head,.terminal-head,.git-head) {
+  background:var(--m-right);
+  border-color:var(--line);
+}
+html.minimal.ui-signature :is(.rail-tab,.editor-tab) {
+  color:var(--muted);
+  font:550 11px/1 var(--font-ui);
+  letter-spacing:0;
+}
+html.minimal.ui-signature :is(.rail-tab,.editor-tab).active {
+  color:var(--porcelain);
+  border-bottom-color:var(--signal);
+}
+html.minimal.ui-signature :is(.rail-tab,.editor-tab):focus-visible {
+  outline:2px solid var(--signal);
+  outline-offset:-2px;
+}
+html.minimal.ui-signature :is(.setting-row input,.setting-row select,.file-search,.webpane-url,.git-commit-row input) {
+  box-sizing:border-box;
+  min-height:32px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background-color:var(--graphite);
+  color:var(--porcelain);
+  font:12px/1.35 var(--font-ui);
+}
+html.minimal.ui-signature :is(.setting-row input,.setting-row select,.file-search,.webpane-url,.git-commit-row input):focus-visible {
+  border-color:var(--signal);
+  outline:2px solid var(--signal);
+  outline-offset:1px;
+}
+html.minimal.ui-signature :is(.webpane-btn,.terminal-actions button,.git-action,.git-commit-row button) {
+  box-sizing:border-box;
+  min-height:30px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:transparent;
+  color:var(--porcelain);
+  font:550 11px/1 var(--font-ui);
+}
+html.minimal.ui-signature :is(.webpane-btn,.terminal-actions button,.git-action,.git-commit-row button):hover {
+  background:var(--graphite);
+}
+html.minimal.ui-signature :is(.webpane-btn,.terminal-actions button,.git-action,.git-commit-row button):focus-visible {
+  outline:2px solid var(--signal);
+  outline-offset:2px;
+}
+
+html.minimal.ui-signature .session-group {
+  margin-block: 19px 6px;
+  color: var(--m-side-muted);
+  font: 550 11px/1.2 var(--font-ui);
+  letter-spacing: 0 !important;
+  text-transform: lowercase !important;
+}
+html.minimal.ui-signature .session-group::first-letter { text-transform: uppercase; }
+html.minimal.ui-signature .session-thread .session-snippet { min-width: 0; }
+html.minimal.ui-signature .session-thread.active .session-meta { color: var(--m-side-muted); }
+html.minimal.ui-signature .rail-tabs {
+  gap: 3px;
+  min-width: 0;
+  padding: 4px 7px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+html.minimal.ui-signature .rail-tabs::-webkit-scrollbar { display: none; }
+html.minimal.ui-signature .rail-tab {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding-inline: 10px;
+  border-bottom-width: 2px;
+  white-space: nowrap;
+}
+html.minimal.ui-signature .rail-tab[data-rail-tab="terminal"] {
+  order: 1;
+  align-self: center;
+  height: 27px;
+  margin: 0 0 4px auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+html.minimal.ui-signature .rail-tab[data-rail-tab="terminal"][aria-expanded="true"] {
+  color: var(--porcelain);
+  background: var(--graphite);
+}
+html.minimal.ui-signature .terminal {
+  min-width: 0;
+  height: var(--term-height, 228px);
+  background: var(--m-center);
+  border-top: 1px solid var(--line);
+}
+html.minimal.ui-signature .terminal-head {
+  gap: 12px;
+  min-height: 39px;
+  box-sizing: border-box;
+  padding: 4px 14px;
+  color: var(--porcelain);
+  font: 500 11px/1.2 var(--font-ui);
+  letter-spacing: 0;
+}
+html.minimal.ui-signature .terminal-head > span:first-child { display: none; }
+.signature-terminal-title,.signature-terminal-status { display: none; }
+html.minimal.ui-signature .signature-terminal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  font: 600 12px/1 var(--font-ui);
+}
+html.minimal.ui-signature .signature-terminal-mark {
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--graphite);
+  font: 600 11px/1 var(--font-mono);
+}
+html.minimal.ui-signature .signature-terminal-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  margin-left: auto;
+  color: var(--muted);
+  font: 500 11px/1 var(--font-ui);
+  white-space: nowrap;
+}
+html.minimal.ui-signature .signature-terminal-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--muted);
+}
+html.minimal.ui-signature .signature-terminal-status[data-state="running"]::before { background: var(--porcelain); }
+html.minimal.ui-signature .terminal-actions { gap: 6px; }
+html.minimal.ui-signature .terminal-actions button { min-height: 25px; padding-inline: 8px; }
+html.minimal.ui-signature .terminal-actions button[hidden] { display: none; }
+html.minimal.ui-signature .terminal-actions button:disabled { opacity: .45; cursor: default; }
+html.minimal.ui-signature #term-kill { min-width: 25px; font-size: 13px; }
+html.minimal.ui-signature .term-output {
+  padding: 13px 16px;
+  color: var(--porcelain);
+  background: var(--m-center);
+  font: 12px/1.55 var(--font-mono);
+  tab-size: 4;
+}
+html.minimal.ui-signature .term-input-row {
+  min-height: 40px;
+  box-sizing: border-box;
+  gap: 10px;
+  padding: 6px 15px;
+  background: var(--m-right);
+}
+html.minimal.ui-signature .term-input-row:focus-within { box-shadow: inset 0 0 0 1px var(--signal); }
+html.minimal.ui-signature .term-prompt { color: var(--porcelain); font: 600 14px/1 var(--font-mono); }
+html.minimal.ui-signature .term-input-row input { color: var(--porcelain); font: 12px/1.5 var(--font-mono); }
+html.minimal.ui-signature .term-input-row input::placeholder { color: var(--muted); opacity: 1; }
+html.minimal.ui-signature .term-input-row input:disabled { cursor: not-allowed; }
+@media (max-width: 780px) {
+  html.minimal.ui-signature .terminal-head { gap: 8px; padding-inline: 9px; }
+  html.minimal.ui-signature .signature-terminal-status { font-size: 10px; }
+  html.minimal.ui-signature .terminal-actions button { padding-inline: 5px; }
+}
+
+/* Native Signature composer: one calm surface, clearly grouped real controls.
+ * Current is unchanged. The native model/effort selects keep existing handlers. */
+.composer .signature-effort-control { display:contents; }
+.composer .signature-effort-icon,.composer .signature-effort-caption {display:none;}
+html.minimal.ui-signature .composer {
+  width:min(810px,calc(100% - 34px));
+  border-radius:17px;
+  background:var(--graphite);
+  border-color:color-mix(in srgb,var(--line) 95%,transparent);
+  box-shadow:0 12px 34px -28px #000c;
+  overflow:visible;
+}
+html.minimal.ui-signature .composer textarea {
+  min-height:64px;
+  max-height:220px;
+  font-size:14px;
+  line-height:1.55;
+  padding:20px 19px 10px;
+  caret-color:var(--porcelain);
+}
+html.minimal.ui-signature .composer textarea::placeholder {
+  color:var(--muted);
+  opacity:.92;
+}
+html.minimal.ui-signature .composer-bar {
+  padding:6px 12px 12px 14px;
+  gap:12px;
+  min-height:49px;
+}
+html.minimal.ui-signature .composer-options {gap:6px;flex:1;min-width:0;flex-wrap:wrap;}
+html.minimal.ui-signature .composer #model-picker {
+  flex:0 1 auto;
+  max-width:180px;
+  min-width:75px;
+  height:34px;
+  border:1px solid transparent;
+  border-radius:10px;
+  padding:6px 8px;
+  background:transparent;
+  color:var(--porcelain);
+  font:550 12px/1.25 var(--font-ui);
+  letter-spacing:0;
+  text-overflow:ellipsis;
+}
+html.minimal.ui-signature .composer #model-picker:hover {
+  background:color-mix(in srgb,var(--porcelain) 6%,transparent);
+}
+html.minimal.ui-signature .composer .attach-button {
+  flex:none;
+  min-width:34px;
+  width:34px;
+  height:34px;
+  border:0;
+  border-radius:10px;
+  background:transparent;
+  color:var(--muted);
+  font-size:21px;
+  font-weight:300;
+}
+html.minimal.ui-signature .composer .attach-button:hover {
+  background:color-mix(in srgb,var(--porcelain) 7%,transparent);
+  color:var(--porcelain);
+}
+html.minimal.ui-signature .composer .signature-effort-control {
+  display:inline-flex;
+  flex:none;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  min-height:34px;
+  padding:0 5px 0 10px;
+  border:1px solid var(--line);
+  border-radius:10px;
+  color:var(--muted);
+  background:color-mix(in srgb,var(--porcelain) 4%,transparent);
+}
+html.minimal.ui-signature .composer .signature-effort-icon {
+  display:block;
+  flex:none;
+  width:16px;
+  height:16px;
+}
+html.minimal.ui-signature .composer .signature-effort-caption {
+  display:inline;
+  color:var(--muted);
+  font:520 11px var(--font-ui);
+}
+html.minimal.ui-signature .composer .signature-effort-control:focus-within {
+  outline:2px solid var(--signal);
+  outline-offset:2px;
+}
+html.minimal.ui-signature .composer .effort-picker {
+  display:block;
+  max-width:92px;
+  min-height:28px;
+  margin:0;
+  padding:4px 6px;
+  border:0;
+  border-radius:7px;
+  background:transparent;
+  color:var(--porcelain);
+  font:580 12px var(--font-ui);
+  outline:0;
+}
+html.minimal.ui-signature .composer .effort-picker:hover {
+  background:color-mix(in srgb,var(--porcelain) 8%,transparent);
+}
+html.minimal.ui-signature .composer .composer-usage {
+  min-width:36px;
+  height:32px;
+  border:0;
+  background:transparent;
+  color:var(--muted);
+}
+html.minimal.ui-signature .composer .send-area button#send-button {
+  flex:none;
+  width:35px;
+  height:35px;
+  border-radius:11px;
+  background:var(--signal);
+  color:var(--m-on-accent);
+  font-size:19px;
+  font-weight:540;
+  transition:filter 120ms ease,transform 120ms ease;
+}
+html.minimal.ui-signature .composer .send-area button#send-button:not(:disabled):hover {
+  filter:brightness(1.08);
+  transform:translateY(-1px);
+}
+html.minimal.ui-signature .composer :is(#model-picker,.attach-button,#send-button):focus-visible {
+  outline:2px solid var(--signal);
+  outline-offset:2px;
+}
+@container (max-width:470px) {
+  html.minimal.ui-signature .composer .signature-effort-caption {display:none;}
+  html.minimal.ui-signature .composer .composer-usage {display:none;}
+}
+@media(prefers-reduced-motion:reduce){
+  html.minimal.ui-signature .composer .send-area button#send-button {transition:none;}
+  html.minimal.ui-signature .composer .send-area button#send-button:hover {transform:none;}
+}
+
+/* Signature: condensed command bursts instead of walls of "Ran ...".
+ * Every genuine event remains expandable; running/errors stay visible. */
+html.minimal.ui-signature .run-step-command-group {
+  list-style:none;
+  margin:1px 0 4px -3px;
+  color:var(--muted);
+}
+html.minimal.ui-signature .run-command-details > summary {
+  display:flex;
+  align-items:center;
+  min-height:28px;
+  width:fit-content;
+  padding:4px 9px;
+  border:1px solid color-mix(in srgb,var(--porcelain) 9%,transparent);
+  border-radius:9px;
+  background:color-mix(in srgb,var(--porcelain) 4%,transparent);
+  color:var(--muted);
+  font:520 11px/1.4 var(--font-ui);
+  cursor:pointer;
+  list-style:none;
+}
+html.minimal.ui-signature .run-command-details > summary::-webkit-details-marker{display:none}
+html.minimal.ui-signature .run-command-details > summary::before {
+  content:"›";
+  margin-right:7px;
+  font-size:16px;
+  line-height:1;
+
+}
+html.minimal.ui-signature .run-command-details[open] > summary::before{transform:rotate(90deg)}
+html.minimal.ui-signature .run-command-details > summary:hover,
+html.minimal.ui-signature .run-command-details > summary:focus-visible {
+  color:var(--porcelain);
+  border-color:color-mix(in srgb,var(--porcelain) 23%,transparent);
+}
+html.minimal.ui-signature .run-command-details > summary:focus-visible {
+  outline:2px solid var(--signal);
+  outline-offset:2px;
+}
+html.minimal.ui-signature .run-command-items {
+  list-style:none;
+  display:grid;
+  gap:7px;
+  margin:6px 0 4px 13px;
+  padding:3px 0 3px 12px;
+  border-left:1px solid var(--line);
+}
+html.minimal.ui-signature .run-command-items .run-step-icon{
+  margin-left:0;
+}
+
+html.minimal.ui-signature .msg-feedback {
+  margin-left:4px;
+}
+html.minimal.ui-signature .msg-feedback[aria-pressed="true"] {
+  background:var(--graphite);
+  color:var(--porcelain);
+}
+html.minimal.ui-signature .msg-feedback:focus-visible {
+  outline:2px solid var(--signal);
+  outline-offset:2px;
+}
+html.minimal.ui-signature .msg-feedback:disabled {
+  cursor:not-allowed;
+  opacity:.45;
+}
+
+html.ui-signature .preview { grid-template-rows:40px minmax(0,1fr); }
+html.ui-signature .preview-head { gap:10px; }
+html.ui-signature #preview-path { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+html.ui-signature .preview-modes { display:flex;flex:none;gap:3px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--graphite); }
+html.ui-signature .preview-modes button { border:0;border-radius:5px;padding:5px 8px;background:transparent;color:var(--muted);font:600 10px/1 var(--font-ui);cursor:pointer; }
+html.ui-signature .preview-modes button[aria-pressed="true"] { background:var(--slate);color:var(--porcelain); }
+html.ui-signature .preview-modes button:focus-visible,
+html.ui-signature .diff-card-path:is(button):focus-visible { outline:2px solid var(--signal);outline-offset:2px; }
+html.ui-signature .preview-document .artifact-sandbox-frame { width:100%;height:100%;min-height:420px;border:0;border-radius:10px;background:#fff; }
+html.ui-signature .preview-document { min-height:0;overflow:auto;padding:20px 18px 28px;color:var(--porcelain);font:13px/1.65 var(--font-ui); }
+html.ui-signature .preview-document .md-root { gap:13px; }
+html.ui-signature .preview-document .md-h { margin:10px 0 0;letter-spacing:-.025em; }
+html.ui-signature .preview-document .md-h1 { font-size:22px; }
+html.ui-signature .preview-document .md-h2 { font-size:18px; }
+html.ui-signature .preview-document .md-p { line-height:1.7; }
+html.ui-signature .preview-document .md-table { width:100%; }
+html.ui-signature .preview-document .md-table :is(th,td) { padding:8px 10px; }
+html.ui-signature .preview-document .md-code-block { margin:2px 0; }
+html.ui-signature .preview-document .md-code-pre { max-height:none; }
+html.ui-signature .diff-card-path:is(button) { border:0;padding:0;background:transparent;font:inherit;text-align:left;cursor:pointer; }
+html.ui-signature .diff-card-path:is(button):hover { color:var(--signal);text-decoration:underline; }
+
+.signature-workflow-access { display:none; }
+html.minimal.ui-signature .signature-workflow-access {
+  display:block;
+  position:relative;
+  flex:none;
+  z-index:75;
+  color:var(--porcelain);
+}
+html.minimal.ui-signature .signature-workflow-access summary {
+  list-style:none;
+  cursor:pointer;
+  padding:6px 10px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--m-right);
+  color:var(--muted);
+  font:550 11px/1 var(--font-ui);
+  white-space:nowrap;
+}
+html.minimal.ui-signature .signature-workflow-access summary::-webkit-details-marker {display:none;}
+html.minimal.ui-signature .signature-workflow-access[open] summary,
+html.minimal.ui-signature .signature-workflow-access summary:hover {color:var(--porcelain);background:var(--graphite);}
+html.minimal.ui-signature .signature-workflow-access summary:focus-visible {outline:2px solid var(--signal);outline-offset:2px;}
+html.minimal.ui-signature .signature-workflow-panel {
+  position:absolute;
+  top:calc(100% + 8px);
+  right:0;
+  width:min(320px,calc(100vw - 24px));
+  box-sizing:border-box;
+  padding:6px 15px;
+  border:1px solid var(--line);
+  border-radius:12px;
+  background:var(--raised);
+  box-shadow:var(--m-shadow);
+}
+html.minimal.ui-signature .signature-workflow-panel > div {padding:11px 0;}
+html.minimal.ui-signature .signature-workflow-panel > div + div {border-top:1px solid var(--line);}
+html.minimal.ui-signature .signature-workflow-panel span {display:block;margin-bottom:4px;color:var(--muted);font:550 10px/1.3 var(--font-ui);}
+html.minimal.ui-signature .signature-workflow-panel strong {display:block;font:600 12px/1.35 var(--font-ui);overflow-wrap:anywhere;}
+html.minimal.ui-signature .signature-workflow-panel p {margin:4px 0 0;color:var(--muted);font:400 11px/1.5 var(--font-ui);}
+html.minimal.ui-signature .toast {
+  left:auto;
+  right:18px;
+  bottom:54px;
+  transform:none;
+  max-width:min(320px,calc(100vw - 36px));
+  padding:9px 13px;
+  border-radius:9px;
+  border-color:var(--line);
+  border-left:2px solid var(--signal);
+  background:var(--raised);
+  color:var(--porcelain);
+  box-shadow:var(--m-shadow);
+  font:500 12px/1.4 var(--font-ui);
+}
+@media(max-width:620px){
+  html.minimal.ui-signature .signature-workflow-access summary {font-size:0;padding:7px 8px;}
+  html.minimal.ui-signature .signature-workflow-access summary::after {content:"Access";font-size:11px;}
+  html.minimal.ui-signature .signature-workflow-panel {position:fixed;top:46px;right:12px;}
+}
+
+html.minimal.ui-signature .topbar .session-head { flex: 1 1 0; min-width: 0; overflow: hidden; }
+html.minimal.ui-signature .signature-workflow-access { flex: 0 1 auto; min-width: 0; }
+html.minimal.ui-signature .signature-workflow-access > summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

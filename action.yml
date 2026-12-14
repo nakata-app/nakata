@@ -1,0 +1,41 @@
+name: "Nakata verified agent"
+description: "Run Nakata in a GitHub Actions workspace"
+inputs:
+  prompt:
+    description: "Instruction for Nakata"
+    required: true
+  model:
+    description: "Optional model id"
+    required: false
+    default: ""
+  version:
+    description: "nakata-cli npm version"
+    required: false
+    default: "latest"
+  working-directory:
+    description: "Workspace directory"
+    required: false
+    default: "."
+runs:
+  using: "composite"
+  steps:
+    - name: Install Nakata CLI
+      shell: bash
+      # Versions up to 0.1.22 were published only as svelka-cli: fall back for pinned old versions.
+      run: npm install --global "nakata-cli@${SVELKA_VERSION}" || npm install --global "svelka-cli@${SVELKA_VERSION}"
+      env:
+        SVELKA_VERSION: ${{ inputs.version }}
+    - name: Run Nakata
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        args=(-p "$SVELKA_PROMPT" --json)
+        if [[ -n "$SVELKA_MODEL_INPUT" ]]; then args+=(--model "$SVELKA_MODEL_INPUT"); fi
+        cli="$(command -v nakata || command -v svelka)"
+        "$cli" "${args[@]}"
+      env:
+        SVELKA_PROMPT: ${{ inputs.prompt }}
+        SVELKA_MODEL_INPUT: ${{ inputs.model }}
+branding:
+  icon: "shield"
+  color: "blue"

@@ -1,0 +1,129 @@
+import { describe, expect, test } from "bun:test";
+import type { LLMProvider } from "../provider/provider.ts";
+import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
+import type { RunAgentOptions } from "./engine.ts";
+import {
+	POST_TOOL_RECOVERY_PROMPT,
+	prepareProviderWorkingSet,
+	resolveEngineRunLimits,
+} from "./engine-working-set.ts";
+import { LocalToolOperationManager } from "./operation-runtime.ts";
+import { createTurnGuardState } from "./turn-guard.ts";
+
+function makeBaseOpts(overrides: Partial<RunAgentOptions> = {}): RunAgentOptions {
+	const tools: ToolDefinition[] = [
+		{ name: "Read", description: "Read file", parametersJsonSchema: { type: "object" } },
+	];
+	return {
+		provider: {
+			type: "openai",
+			model: "gpt-5",
+			complete: async function* () {},
+			completeSync: async () => "",
+			healthCheck: async () => true,
+			listModels: async () => ["gpt-5"],
+		} as LLMProvider,
+		systemPrompt: "sys",
+		model: "gpt-5",
+		maxTokens: 1024,
+		tools,
+		executeTool: async () => ({ content: "" }),
+		messages: [{ type: "user", content: "hello" }],
+		...overrides,
+	};
+}
+
+describe("engine-working-set", () => {
+	test("resolveEngineRunLimits honors explicit options and derives bounded adaptive cap", () => {
+		const limits = resolveEngineRunLimits(makeBaseOpts({ maxTurns: 10, adaptiveTurns: true }));
+		expect(limits.initialMaxTurns).toBe(10);
+		expect(limits.isAdaptiveTurnsEnabled).toBe(true);
+		expect(limits.adaptiveTurnsCap).toBe(15);
+		expect(limits.maxRunInputTokens).toBe(Infinity);
+	});
+
+	test("prepareProviderWorkingSet enforces prefixStableTools and injects recovery + plan prompts cleanly", async () => {
+		const guard = createTurnGuardState(1024);
+		const opMgr = new LocalToolOperationManager();
+		const baseMsgs: ConversationMessage[] = [{ type: "user", content: "work" }];
+
+		const nonStable = await prepareProviderWorkingSet({
+			opts: makeBaseOpts({ prefixStableTools: false, currentPlan: () => "Plan: step 1" }),
+			messages: baseMsgs,
+			guard,
+			operationManager: opMgr,
+			deferredSteering: undefined,
+			deferredSystems: undefined,
+			lastInput: 0,
+			inputBudgetFinalizing: true,
+			wallClockFinalizing: false,
+			reconcileOnlyNextAttempt: true,
+			contextOverflowScale: 1,
+			workingSetSummaryPending: false,
+			workingSetSummaryDisabled: false,
+		});
+		expect(nonStable.suppressTools).toBe(true);
+		expect(nonStable.toolsForTurn).toEqual([]);
+		expect(nonStable.providerMessages.at(-2)?.content).toBe("Plan: step 1");
+		expect(nonStable.providerMessages.at(-1)?.content).toBe(POST_TOOL_RECOVERY_PROMPT);
+
+		const stable = await prepareProviderWorkingSet({
+			opts: makeBaseOpts({ prefixStableTools: true, currentPlan: () => "Plan: step 1" }),
+			messages: baseMsgs,
+			guard,
+			operationManager: opMgr,
+			deferredSteering: undefined,
+			deferredSystems: undefined,
+			lastInput: 0,
+			inputBudgetFinalizing: false,
+			wallClockFinalizing: true,
+			reconcileOnlyNextAttempt: false,
+			contextOverflowScale: 1,
+			workingSetSummaryPending: false,
+			workingSetSummaryDisabled: false,
+		});
+		expect(stable.suppressTools).toBe(true);
+		expect(stable.toolsForTurn.length).toBe(1);
+		expect(stable.toolChoiceForTurn).toBe("none");
+		expect(stable.providerMessages.some((m) => m.content === "Plan: step 1")).toBe(false);
+	});
+
+	test("prepareProviderWorkingSet materializes speculative asyncPending placeholder results without mutating canonical history", async () => {
+		const guard = createTurnGuardState(1024);
+		const opMgr = new LocalToolOperationManager();
+		const started = opMgr.submit(
+			{ id: "t1", name: "Read", input: { path: "a.ts" } },
+			() => new Promise(() => {}),
+		);
+		guard.asyncPending = {
+			calls: [{ id: "t1", name: "Read", input: { path: "a.ts" } }],
+			operations: [{ index: 0, operationId: started.id }],
+			startedAt: Date.now(),
+		};
+		const canonical: ConversationMessage[] = [
+			{ type: "user", content: "read a.ts" },
+			{ type: "assistant", content: "", toolCalls: [{ id: "t1", name: "Read", input: { path: "a.ts" } }] },
+		];
+
+		const prepared = await prepareProviderWorkingSet({
+			opts: makeBaseOpts(),
+			messages: canonical,
+			guard,
+			operationManager: opMgr,
+			deferredSteering: [{ type: "user", content: "steered note" }],
+			deferredSystems: undefined,
+			lastInput: 0,
+			inputBudgetFinalizing: false,
+			wallClockFinalizing: false,
+			reconcileOnlyNextAttempt: false,
+			contextOverflowScale: 1,
+			workingSetSummaryPending: false,
+			workingSetSummaryDisabled: false,
+		});
+
+		expect(canonical.length).toBe(2);
+		expect(prepared.providerMessages.length).toBe(4);
+		expect(prepared.providerMessages[2]?.type).toBe("tool_result");
+		expect(prepared.providerMessages[3]).toEqual({ type: "user", content: "steered note" });
+	});
+});

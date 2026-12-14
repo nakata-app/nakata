@@ -1,0 +1,43 @@
+/* Grey theme (Settings → Theme): the warm grey palette the minimal
+ * UI shipped with before 509fa954. The default dark theme went near-black, so
+ * the warm grey lives on here as its own choice instead of replacing it.
+ *
+ * Loaded after focus-studio.css on purpose: Signature mode skins itself with
+ * `html.minimal.ui-signature:not([data-theme="light"])`, which would otherwise
+ * win for any theme that is not "light". The ui-signature selector below
+ * matches that specificity and comes later, so Grey stays warm grey in both
+ * interface modes. */
+
+/* Classic layout (styles.css tokens). */
+html[data-theme="grey"],
+body[data-theme="grey"] {
+	--obsidian: #262624; /* warm charcoal canvas */
+	--slate: #262624;
+	--graphite: #30302e; /* raised: composer, cards, user bubble */
+	--porcelain: #f5f4ee; /* warm off-white text */
+	--muted: #9a978d;
+	--line: #3a3a37;
+	--code: #1f1f1d;
+	--signal: #d97757; /* clay accent */
+}
+
+/* Minimal layout (minimal.css tokens). */
+html.minimal[data-theme="grey"],
+html.minimal body[data-theme="grey"],
+html.minimal.ui-signature[data-theme="grey"] {
+	--m-left: #1f1e1c; /* sidebar, one step darker than the canvas */
+	--m-center: #262624;
+	--m-right: #2a2a28;
+	--obsidian: #262624;
+	--slate: #262624;
+	--graphite: #30302e;
+	--raised: #30302e;
+	--code: #1f1f1d;
+	--line: #3a3a37;
+	--porcelain: #f5f4ee;
+	--muted: #9a978d;
+	--m-side-ink: #c3c2b8;
+	--m-side-muted: #898782;
+	--signal: #d97757;
+	--m-on-accent: #262624;
+}

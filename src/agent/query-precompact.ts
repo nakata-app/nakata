@@ -1,0 +1,110 @@
+// Pre-run compaction for runQuery (Step 1): fit the history into the context
+// budget and summarise it when it crosses the threshold. Split out of runQuery;
+// a failure is returned instead of yielded so the generator emits it in place.
+import type { ConversationMessage } from "../types/core.ts";
+import { notifyCompaction } from "../provider/cache-guard.ts";
+import { smallFastModel } from "../provider/index.ts";
+import { loadPreviousSummary, savePreviousSummary } from "../session/summary.ts";
+import { compact, fitContextBudget, shouldCompact } from "./compaction.ts";
+import { compactAnchored } from "./compaction-enhanced.ts";
+import type { QueryOptions } from "./query.ts";
+import { loadWorkState, saveWorkState } from "./workstate.ts";
+
+export type PrecompactResult =
+	| { ok: true; messages: ConversationMessage[] }
+	| { ok: false; error: string };
+
+export async function precompactMessages(
+	opts: Pick<QueryOptions, "compact" | "hooks" | "model" | "provider" | "session" | "signal">,
+	initial: ConversationMessage[],
+): Promise<PrecompactResult> {
+	let messages = initial;
+	if (opts.compact?.enabled) {
+		const thresholdTokens = opts.compact.thresholdTokens;
+		// Bound summary input without splitting tool groups or losing user intent.
+		const MAX_CTX = 150_000;
+		const known = opts.compact.knownContextTokens;
+		if (known === undefined || known > MAX_CTX) {
+			try {
+				const fitted = fitContextBudget(messages, MAX_CTX);
+				messages = fitted.messages;
+				if (fitted.changed) notifyCompaction(opts.model);
+			} catch (error) {
+				return { ok: false, error: error instanceof Error ? error.message : String(error) };
+			}
+		}
+		if (
+			shouldCompact(messages, {
+				thresholdTokens,
+				model: opts.model,
+				actualTokens: opts.compact.knownContextTokens,
+			})
+		) {
+			let customInstructions: string | undefined;
+			if (opts.hooks) {
+				const hook = await opts.hooks.run("PreCompact", { trigger: "auto" });
+				customInstructions = hook.additionalContext;
+			}
+			try {
+				// Use anchored summary if session handle available
+				if (opts.session) {
+					const prevSummary = loadPreviousSummary(opts.session.handle.path);
+					const workState = loadWorkState(opts.session.cwd);
+					const {
+						messages: compacted,
+						summary,
+						workStateUpdate,
+					} = await compactAnchored(
+						messages,
+						opts.provider,
+						smallFastModel(opts.model),
+						{
+							signal: opts.signal,
+							keepRecent: opts.compact.keepRecent,
+							customInstructions,
+							previousSummary: prevSummary,
+							workState,
+						},
+					);
+					opts.signal?.throwIfAborted();
+					if (summary) savePreviousSummary(opts.session.handle.path, summary);
+					if (workStateUpdate) {
+						try {
+							saveWorkState(opts.session.cwd, workStateUpdate);
+						} catch {
+							/* best-effort; session history is the source of truth */
+						}
+					}
+					messages = compacted;
+				} else {
+					messages = await compact(messages, opts.provider, opts.model, {
+						signal: opts.signal,
+						thresholdTokens,
+						keepRecent: opts.compact.keepRecent,
+						customInstructions,
+					});
+				}
+				notifyCompaction(opts.model);
+			} catch (err) {
+				opts.signal?.throwIfAborted();
+				// Keep fitting history intact when the summary provider is unavailable.
+				// If trimming is needed, only whole older groups may be evicted.
+				const errMsg =
+					err instanceof Error ? err.message : String(err);
+				const diagnostic: ConversationMessage = {
+					type: "system",
+					content:
+						`[SYSTEM: compaction failed (${errMsg.slice(0, 120)}); retaining available history within the context budget]`,
+				};
+				try {
+					const fitted = fitContextBudget([...messages, diagnostic], MAX_CTX);
+					messages = fitted.messages;
+					if (fitted.changed) notifyCompaction(opts.model);
+				} catch (error) {
+					return { ok: false, error: error instanceof Error ? error.message : String(error) };
+				}
+			}
+		}
+	}
+	return { ok: true, messages };
+}

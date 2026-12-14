@@ -1,0 +1,3 @@
+{"id":"ping","prompt":"Reply with exactly one word: pong\nNo other text."}
+{"id":"arith","prompt":"What is 17 * 19? Reply with only the integer, nothing else."}
+{"id":"json-mini","prompt":"Return a JSON object with keys ok (boolean true) and n (number 3). No markdown fence, JSON only."}

@@ -1,0 +1,42 @@
+/* Calm reading typography for chat messages (system sans, roomy leading).
+   Loaded last so it wins over theme files. */
+html body .message.assistant {
+	font-family: var(--font-ui);
+	font-size: 15px;
+	line-height: 1.7;
+	letter-spacing: 0;
+	-webkit-font-smoothing: antialiased;
+	text-rendering: optimizeLegibility;
+}
+html body .message.user {
+	font-size: 15px;
+	line-height: 1.6;
+	-webkit-font-smoothing: antialiased;
+}
+html body .message .md-root { gap: 14px; }
+html body .message .md-p { line-height: 1.7; }
+html body .message .md-list { gap: 8px; padding-left: 22px; }
+html body .message .md-list li { line-height: 1.65; padding-left: 2px; }
+html body .message .md-h {
+	font-family: var(--font-ui);
+	font-weight: 600;
+	margin: 10px 0 0;
+	letter-spacing: -0.01em;
+}
+html body .message strong, html body .message b { font-weight: 600; }
+html body .message .md-inline-code {
+	font-family: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, monospace;
+	font-size: 0.84em;
+	padding: 0.12em 0.38em;
+	border-radius: 5px;
+	color: inherit;
+	background: color-mix(in srgb, currentColor 8%, transparent);
+	border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+	white-space: break-spaces;
+}
+html body .message .md-code {
+	font-family: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, monospace;
+	font-size: 13px;
+	line-height: 1.6;
+}
+html body .message .md-table { font-family: var(--font-ui); font-size: 14px; }

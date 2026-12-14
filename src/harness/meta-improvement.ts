@@ -1,0 +1,832 @@
+// Meta-Improvement Loop — detect patterns across episodes and optimize
+// prompts, tools, and workflows.
+//
+// Design (from AutoAgent meta-agent framework):
+//   1. OBSERVE: collect episode outcomes over a sliding window
+//   2. ANALYZE: detect structural patterns (tool misuse, prompt drift, cost spikes)
+//   3. PROPOSE: generate improvement proposals (prompt edits, tool additions, workflow changes)
+//   4. VALIDATE: run regression guard before accepting
+//   5. ACCEPT: persist only validated proposal state; source/config application is separate
+//
+// This module is a PURE STATE LAYER: it never calls the model. It analyzes
+// episode traces and produces improvement proposals that the agent can apply.
+//
+// Store layout (~/.svelka/meta-improvement/):
+//   episodes.jsonl      — sliding window of recent episode summaries
+//   proposals.json      — improvement proposals (mutable)
+//   applied.json        — accepted improvements (mutable)
+//   proposal-log.jsonl  — every proposal create/accept/reject, append-only
+
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { runtimeHome } from "../profile/runtime.ts";
+import { redactSecrets } from "../agent/secret-guard.ts";
+import type { EpisodeOutcome } from "../evolution/types.ts";
+import { atomicWriteFile } from "../utils/atomic-write.ts";
+import { withDirLock } from "../utils/dir-lock.ts";
+import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
+import { assertNoSymlinkAncestors } from "../utils/private-path.ts";
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+export type ImprovementDomain = "prompt" | "tool_selection" | "workflow" | "error_handling";
+
+export type ProposalStatus =
+  | "proposed"
+  | "validated"
+  | "accepted"
+  | "rejected"
+  | "expired";
+
+export interface EpisodeSummary {
+  episodeId: string;
+  timestamp: string;
+  outcome: string;
+  toolCalls: string[];
+  failedTools: string[];
+  failedChecks: string[];
+  mutations: number;
+  durationMs: number;
+  tokens: { input: number; output: number };
+  stopReason: string;
+}
+
+export interface ImprovementProposal {
+  id: string;
+  createdAt: string;
+  domain: ImprovementDomain;
+  status: ProposalStatus;
+  /** What the improvement proposes. */
+  description: string;
+  /** The pattern that triggered this proposal. */
+  triggerPattern: string;
+  /** Evidence: episodes that support this proposal. */
+  evidenceEpisodeIds: string[];
+  /** Confidence based on evidence count and consistency. */
+  confidence: number;
+  /** The actual improvement to apply (prompt edit, tool config, etc.). */
+  improvement: {
+    type: "add_to_prompt" | "add_tool_config" | "modify_workflow" | "add_guardrail";
+    target: string; // file path or config key
+    content: string; // the actual change
+  };
+  /** Whether this has been validated by regression guard. */
+  validated: boolean;
+  /** When accepted/applied. */
+  appliedAt?: string;
+  /**
+   * Provenance: the counter-free key of the detected pattern this came from
+   * (`tool_selection:tool-failures:Bash`). Grouping for dedup uses the
+   * improvement payload instead, so proposals written before this field existed
+   * still group correctly; this field explains WHY a proposal was raised.
+   */
+  patternKey?: string;
+}
+
+export interface MetaPaths {
+  root: string;
+  episodes: string;
+  proposals: string;
+  applied: string;
+  proposalLog: string;
+}
+
+// ── Paths ────────────────────────────────────────────────────────────────────
+
+const SLIDING_WINDOW = 50; // last N episodes to analyze
+const MIN_EVIDENCE = 3;   // minimum episodes to form a proposal
+const CONFIDENCE_THRESHOLD = 0.6;
+export const PROPOSAL_LOG_WINDOW = 1000;
+
+/** Once a pattern has minimum independent evidence, it must be actionable. */
+function confidenceFromEvidence(count: number): number {
+  return Math.min(1, Number((CONFIDENCE_THRESHOLD + (count - MIN_EVIDENCE) * 0.08).toFixed(4)));
+}
+
+function metaPaths(home: string = runtimeHome()): MetaPaths {
+  const root = join(resolveNakataStateDir(home), "meta-improvement");
+  return {
+    root,
+    episodes: join(root, "episodes.jsonl"),
+    proposals: join(root, "proposals.json"),
+    applied: join(root, "applied.json"),
+    proposalLog: join(root, "proposal-log.jsonl"),
+  };
+}
+
+const META_LABEL = "meta-improvement store";
+
+function ensurePaths(paths: MetaPaths): void {
+  assertNoSymlinkAncestors(paths.root, META_LABEL);
+  mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+  assertNoSymlinkAncestors(paths.root, META_LABEL);
+}
+
+function readJsonArray<T>(path: string): T[] {
+  if (!existsSync(path)) return [];
+  assertNoSymlinkAncestors(path, META_LABEL);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new Error(`${META_LABEL} is corrupt: ${path}`);
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${META_LABEL} expected an array: ${path}`);
+  return parsed as T[];
+}
+
+function writeJsonArray<T>(path: string, data: T[]): void {
+  assertNoSymlinkAncestors(path, META_LABEL);
+  atomicWriteFile(path, JSON.stringify(data, null, 2) + "\n");
+}
+
+function appendMetaLog(path: string, value: unknown): void {
+  assertNoSymlinkAncestors(path, META_LABEL);
+  // Validate every existing JSONL line before replacing anything. The store
+  // lock serializes writers; atomic rename prevents partial log truncation.
+  const existing = readJsonLines<unknown>(path);
+  const recent = [...existing, value].slice(-PROPOSAL_LOG_WINDOW);
+  atomicWriteFile(path, recent.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
+
+function withMetaLock<T>(home: string, callback: (paths: MetaPaths) => T): T {
+  const paths = metaPaths(home);
+  ensurePaths(paths);
+  const lock = join(paths.root, ".store.lock");
+  assertNoSymlinkAncestors(lock, META_LABEL);
+  return withDirLock(lock, () => callback(paths));
+}
+
+// ── Episode Recording ────────────────────────────────────────────────────────
+
+/**
+ * Summarize an episode into a compact summary for the sliding window.
+ */
+export function summarizeEpisode(episode: EpisodeOutcome): EpisodeSummary {
+  return {
+    episodeId: episode.episodeId,
+    timestamp: episode.finishedAt,
+    outcome: episode.outcome,
+    toolCalls: episode.toolTrace.map((t) => redactSecrets(t.name).text),
+    failedTools: [...new Set(episode.toolTrace
+      .filter((t) => t.isError)
+      .map((t) => redactSecrets(t.name).text))],
+    failedChecks: [...new Set(episode.checks
+      .filter((c) => c.status === "failed")
+      .map((c) => redactSecrets(c.name).text))],
+    mutations: episode.mutations.length,
+    durationMs: episode.durationMs,
+    tokens: episode.tokens,
+    stopReason: redactSecrets(episode.stopReason).text,
+  };
+}
+
+/**
+ * Record an episode in the sliding window. Keeps only the last SLIDING_WINDOW.
+ */
+export function recordEpisode(
+  episode: EpisodeOutcome,
+  home: string = runtimeHome(),
+): void {
+  withMetaLock(home, (paths) => {
+    const all = readJsonLines<EpisodeSummary>(paths.episodes);
+    if (all.some((entry) => entry.episodeId === episode.episodeId)) return;
+
+    const summary = summarizeEpisode(episode);
+    const trimmed = [...all, summary].slice(-SLIDING_WINDOW);
+    atomicWriteFile(
+      paths.episodes,
+      trimmed.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    );
+  });
+}
+
+function readJsonLines<T>(path: string): T[] {
+  if (!existsSync(path)) return [];
+  assertNoSymlinkAncestors(path, META_LABEL);
+  const content = readFileSync(path, "utf8").trim();
+  if (!content) return [];
+  try {
+    return content.split("\n").map((line) => JSON.parse(line) as T);
+  } catch {
+    throw new Error(`${META_LABEL} JSONL is corrupt: ${path}`);
+  }
+}
+
+// ── Pattern Analysis ─────────────────────────────────────────────────────────
+
+export interface DetectedPattern {
+  domain: ImprovementDomain;
+  /**
+   * Counter-free, stable identity of the pattern (for example
+   * `tool_selection:tool-failures:Bash`). `pattern` and `evidence` carry live
+   * counts and episode ids and therefore change every run; the key never does,
+   * which is what makes proposal dedup meaningful.
+   */
+  key: string;
+  /** Human-readable description, counter-free, for logs and proposal text. */
+  pattern: string;
+  evidence: string[];
+  episodeIds: string[];
+  confidence: number;
+}
+
+/**
+ * Analyze the sliding window of episodes and detect improvement patterns.
+ * Deterministic, LLM-free.
+ */
+export function analyzePatterns(home: string = runtimeHome()): DetectedPattern[] {
+  const paths = metaPaths(home);
+  const episodes = readJsonLines<EpisodeSummary>(paths.episodes);
+  if (episodes.length < MIN_EVIDENCE) return [];
+
+  const patterns: DetectedPattern[] = [];
+
+  // Pattern 1: Tool misuse — same tool fails repeatedly
+  const toolFailures = new Map<string, string[]>();
+  for (const ep of episodes) {
+    // Legacy JSONL can contain duplicate failures and raw tool names.
+    for (const tool of new Set(ep.failedTools.map((name) => redactSecrets(name).text))) {
+      const existing = toolFailures.get(tool) ?? [];
+      existing.push(ep.episodeId);
+      toolFailures.set(tool, existing);
+    }
+  }
+  for (const [tool, episodeIds] of toolFailures) {
+    if (episodeIds.length >= MIN_EVIDENCE) {
+      const confidence = confidenceFromEvidence(episodeIds.length);
+      patterns.push({
+        domain: "tool_selection",
+        key: `tool_selection:tool-failures:${tool}`,
+        pattern: `Tool "${tool}" keeps failing in recent episodes`,
+        evidence: [`Tool "${tool}" failed ${episodeIds.length} times`],
+        episodeIds,
+        confidence,
+      });
+    }
+  }
+
+  // Pattern 2: Incomplete work — only failed/blocked attempts with evidence
+  // that the model or a tool actually ran. Provider setup failures and
+  // interrupted/inconclusive runs must not become workflow evidence.
+  const incompleteEpisodes = episodes.filter(
+    (ep) =>
+      (ep.outcome === "FAILED" || ep.outcome === "BLOCKED") &&
+      ep.mutations === 0 &&
+      (ep.tokens.input > 0 || ep.tokens.output > 0 || ep.toolCalls.length > 0),
+  );
+  if (incompleteEpisodes.length >= MIN_EVIDENCE) {
+    const confidence = confidenceFromEvidence(incompleteEpisodes.length);
+    patterns.push({
+      domain: "workflow",
+      key: "workflow:no-mutations",
+      pattern: `Recent episodes produced no mutations`,
+      evidence: [
+        `Episodes: ${incompleteEpisodes.map((e) => e.episodeId.slice(0, 8)).join(", ")}`,
+      ],
+      episodeIds: incompleteEpisodes.map((e) => e.episodeId),
+      confidence,
+    });
+  }
+
+  // Pattern 3: Cost spikes — use a lower-quantile baseline so the spikes
+  // themselves cannot inflate the threshold and hide repeated outliers.
+  const tokenCounts = episodes.map((ep) => ep.tokens.input + ep.tokens.output);
+  const sortedTokens = [...tokenCounts].sort((a, b) => a - b);
+  const medianTokens = sortedTokens[Math.floor((sortedTokens.length - 1) / 2)] ?? 0;
+  const avgTokens = tokenCounts.reduce((a, b) => a + b, 0) / tokenCounts.length;
+  const baselineTokens = sortedTokens[Math.floor((sortedTokens.length - 1) * 0.35)]
+    || medianTokens || avgTokens;
+  const highTokenEpisodes = baselineTokens > 0
+    ? episodes.filter((ep) => (ep.tokens.input + ep.tokens.output) > baselineTokens * 3)
+    : [];
+  if (highTokenEpisodes.length >= MIN_EVIDENCE) {
+    const confidence = confidenceFromEvidence(highTokenEpisodes.length);
+    patterns.push({
+      domain: "prompt",
+      key: "prompt:token-spike",
+      pattern: `Recent episodes used 3x baseline tokens`,
+      evidence: [
+        `Baseline: ${Math.round(baselineTokens)} tokens (average: ${Math.round(avgTokens)})`,
+        `High: ${highTokenEpisodes.map((e) => `${e.episodeId.slice(0, 8)}(${e.tokens.input + e.tokens.output})`).join(", ")}`,
+      ],
+      episodeIds: highTokenEpisodes.map((e) => e.episodeId),
+      confidence,
+    });
+  }
+
+  // Pattern 4: Provider errors — both rate limits and unavailable capacity.
+  const providerMarkers = [
+    "429", "503", "529", "rate limit", "quota", "overloaded",
+    "model şu anda dolu", "stream stalled", "hung connection",
+  ];
+  const providerErrors = episodes.filter((ep) =>
+    providerMarkers.some((marker) => ep.stopReason.toLowerCase().includes(marker)));
+  if (providerErrors.length >= MIN_EVIDENCE) {
+    const confidence = confidenceFromEvidence(providerErrors.length);
+    patterns.push({
+      domain: "error_handling",
+      key: "error_handling:provider-rate-limit",
+      pattern: `Recent episodes hit provider rate limits`,
+      evidence: [
+        `Errors: ${providerErrors.map((e) => redactSecrets(e.stopReason).text).slice(0, 3).join("; ")}`,
+      ],
+      episodeIds: providerErrors.map((e) => e.episodeId),
+      confidence,
+    });
+  }
+
+  // Pattern 5: Check failures — same check fails repeatedly
+  const checkFailures = new Map<string, string[]>();
+  for (const ep of episodes) {
+    // Historical episodes need per-episode dedup and secret redaction too.
+    for (const check of new Set(ep.failedChecks.map((name) => redactSecrets(name).text))) {
+      const existing = checkFailures.get(check) ?? [];
+      existing.push(ep.episodeId);
+      checkFailures.set(check, existing);
+    }
+  }
+  for (const [check, episodeIds] of checkFailures) {
+    if (episodeIds.length >= MIN_EVIDENCE) {
+      const confidence = confidenceFromEvidence(episodeIds.length);
+      patterns.push({
+        domain: "error_handling",
+        key: `error_handling:check-failures:${check}`,
+        pattern: `Check "${check}" keeps failing in recent episodes`,
+        evidence: [`Check "${check}" failed ${episodeIds.length} times`],
+        episodeIds,
+        confidence,
+      });
+    }
+  }
+
+  return patterns;
+}
+
+// ── Proposal Generation ──────────────────────────────────────────────────────
+
+/**
+ * Generate improvement proposals from detected patterns.
+ */
+export function generateProposals(home: string = runtimeHome()): ImprovementProposal[] {
+  return withMetaLock(home, (paths) => {
+    const patterns = analyzePatterns(home);
+    const existing = readJsonArray<ImprovementProposal>(paths.proposals);
+    // Identity is the improvement PAYLOAD (domain + rule text), never the
+    // live-count pattern text. Dedup on the text meant every episode produced a
+    // fresh copy of the same pattern (69 proposals over ~4 distinct rules, 0
+    // ever accepted). Using the payload also groups proposals written by the
+    // buggy version, whose triggerPattern text differs by counter.
+    const existingIdentities = new Set(existing.map(improvementIdentity));
+    const openByIdentity = new Map(existing
+      .filter((entry) => entry.status === "proposed" || entry.status === "validated")
+      .map((entry) => [improvementIdentity(entry), entry]));
+    const newProposals: ImprovementProposal[] = [];
+
+    for (const pattern of patterns) {
+      if (pattern.confidence < CONFIDENCE_THRESHOLD) continue;
+
+      const proposal = proposalFromPattern(pattern);
+      if (!proposal) continue;
+      const identity = improvementIdentity(proposal);
+      const open = openByIdentity.get(identity);
+      if (open) {
+        // Repeated evidence reinforces the same pending proposal; never
+        // create a duplicate or revive a terminal proposal.
+        open.evidenceEpisodeIds = [...new Set([...open.evidenceEpisodeIds, ...proposal.evidenceEpisodeIds])];
+        open.confidence = Math.max(open.confidence, proposal.confidence);
+        continue;
+      }
+      if (existingIdentities.has(identity)) continue;
+      newProposals.push(proposal);
+      existing.push(proposal);
+      existingIdentities.add(identity);
+      openByIdentity.set(identity, proposal);
+      appendMetaLog(paths.proposalLog, {
+        at: proposal.createdAt,
+        action: "create",
+        proposalId: proposal.id,
+        domain: proposal.domain,
+        confidence: proposal.confidence,
+      });
+    }
+
+    writeJsonArray(paths.proposals, existing);
+    return newProposals;
+  });
+}
+
+function proposalFromPattern(pattern: DetectedPattern): ImprovementProposal | null {
+  const id = `proposal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const now = new Date().toISOString();
+  // Old episode histories may contain unredacted names and stop reasons.
+  const safePattern = redactSecrets(pattern.pattern).text;
+  const safeKey = redactSecrets(pattern.key).text;
+  const safeEpisodeIds = pattern.episodeIds.map((episodeId) => redactSecrets(episodeId).text);
+
+  if (pattern.domain === "error_handling" && safeKey.startsWith("error_handling:check-failures:")) {
+    const check = redactSecrets(safeKey.slice("error_handling:check-failures:".length)).text;
+    return {
+      id, createdAt: now, domain: "error_handling", status: "proposed",
+      description: `Investigate repeated failures of check "${check}".`,
+      triggerPattern: safePattern,
+      patternKey: safeKey,
+      evidenceEpisodeIds: safeEpisodeIds,
+      confidence: pattern.confidence,
+      improvement: {
+        type: "add_guardrail",
+        target: "error handling section",
+        content: `When check "${check}" fails, inspect its output, fix the underlying cause, and rerun that check before proceeding.`,
+      },
+      validated: false,
+    };
+  }
+
+  switch (pattern.domain) {
+    case "tool_selection": {
+      const tool = redactSecrets(safeKey.startsWith("tool_selection:tool-failures:")
+        ? safeKey.slice("tool_selection:tool-failures:".length)
+        : safePattern).text;
+      return {
+        id,
+        createdAt: now,
+        domain: "tool_selection",
+        status: "proposed",
+        description: `Investigate failures of tool "${tool}" and consider alternatives.`,
+        triggerPattern: safePattern,
+        patternKey: safeKey,
+        evidenceEpisodeIds: safeEpisodeIds,
+        confidence: pattern.confidence,
+        improvement: {
+          type: "add_guardrail",
+          target: "~/.svelka/failure-memory/guardrails.json",
+          content: `Before using tool "${tool}", verify input format and file existence; if failures persist, choose a supported alternative.`,
+        },
+        validated: false,
+      };
+    }
+
+    case "workflow":
+      return {
+        id,
+        createdAt: now,
+        domain: "workflow",
+        status: "proposed",
+        description: `Break tasks into smaller steps to avoid incomplete work.`,
+        triggerPattern: safePattern,
+        patternKey: safeKey,
+        evidenceEpisodeIds: safeEpisodeIds,
+        confidence: pattern.confidence,
+        improvement: {
+          type: "modify_workflow",
+          target: "SVELKA.md",
+          content: `When a task produces no mutations in a turn, break it into smaller sub-tasks and complete them incrementally.`,
+        },
+        validated: false,
+      };
+
+    case "prompt":
+      return {
+        id,
+        createdAt: now,
+        domain: "prompt",
+        status: "proposed",
+        description: `Optimize token usage by being more concise in tool inputs.`,
+        triggerPattern: safePattern,
+        patternKey: safeKey,
+        evidenceEpisodeIds: safeEpisodeIds,
+        confidence: pattern.confidence,
+        improvement: {
+          type: "add_to_prompt",
+          target: "system prompt",
+          content: `Be concise in tool inputs. Read files selectively, not entirely. Use grep/glob to locate relevant sections before reading.`,
+        },
+        validated: false,
+      };
+
+    case "error_handling":
+      return {
+        id,
+        createdAt: now,
+        domain: "error_handling",
+        status: "proposed",
+        description: `Handle provider errors by switching models or backing off.`,
+        triggerPattern: safePattern,
+        patternKey: safeKey,
+        evidenceEpisodeIds: safeEpisodeIds,
+        confidence: pattern.confidence,
+        improvement: {
+          type: "add_to_prompt",
+          target: "error handling section",
+          content: `On provider error (429, timeout), switch to a different model/provider or back off. Do not blindly retry the same request.`,
+        },
+        validated: false,
+      };
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * Deterministic validation gate for a proposal.
+ *
+ * A proposal stands on its own evidence, with no model call: at least
+ * MIN_EVIDENCE DISTINCT episodes, confidence at or above
+ * CONFIDENCE_THRESHOLD, and a concrete non-empty improvement payload. This is
+ * the step that never existed, which is why `validated` was always false and
+ * `acceptProposal` (fail-closed on it) could never accept anything.
+ *
+ * Fail-closed: unknown id, already-terminal status, or weak evidence -> false.
+ */
+export function validateProposal(
+  proposalId: string,
+  home: string = runtimeHome(),
+): boolean {
+  return withMetaLock(home, (paths) => {
+    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+    const proposal = proposals.find((p) => p.id === proposalId);
+    if (!proposal) return false;
+    if (proposal.status === "accepted" || proposal.status === "rejected" || proposal.status === "expired") return false;
+    if (proposal.validated && proposal.status === "validated") return true;
+
+    const distinctEpisodes = new Set(proposal.evidenceEpisodeIds).size;
+    if (distinctEpisodes < MIN_EVIDENCE) return false;
+    if (proposal.confidence < CONFIDENCE_THRESHOLD) return false;
+    if (!proposal.improvement.content.trim()) return false;
+    if (!proposal.improvement.target.trim()) return false;
+
+    proposal.validated = true;
+    proposal.status = "validated";
+    writeJsonArray(paths.proposals, proposals);
+    appendMetaLog(paths.proposalLog, {
+      at: new Date().toISOString(),
+      action: "validate",
+      proposalId: proposal.id,
+      domain: proposal.domain,
+      evidenceEpisodes: distinctEpisodes,
+      confidence: proposal.confidence,
+    });
+    return true;
+  });
+}
+
+/**
+ * Accept a validated proposal into durable evidence. This does not mutate source/config.
+ */
+export function acceptProposal(
+  proposalId: string,
+  home: string = runtimeHome(),
+): boolean {
+  return withMetaLock(home, (paths) => {
+    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+    const proposal = proposals.find((p) => p.id === proposalId);
+    if (!proposal) return false;
+    if (proposal.status === "accepted") return true;
+    if (!proposal.validated || proposal.status !== "validated") return false;
+
+    proposal.status = "accepted";
+    proposal.appliedAt = new Date().toISOString();
+    writeJsonArray(paths.proposals, proposals);
+
+    const applied = readJsonArray<ImprovementProposal>(paths.applied);
+    if (!applied.some((entry) => entry.id === proposal.id)) {
+      applied.push(proposal);
+      writeJsonArray(paths.applied, applied);
+    }
+
+    appendMetaLog(paths.proposalLog, {
+      at: proposal.appliedAt,
+      action: "accept",
+      proposalId: proposal.id,
+      domain: proposal.domain,
+    });
+    return true;
+  });
+}
+
+/**
+ * Reject a proposal.
+ */
+export function rejectProposal(
+  proposalId: string,
+  reason: string,
+  home: string = runtimeHome(),
+): boolean {
+  return withMetaLock(home, (paths) => {
+    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+    const proposal = proposals.find((p) => p.id === proposalId);
+    if (!proposal) return false;
+    if (proposal.status === "rejected") return true;
+    if (proposal.status === "accepted" || proposal.status === "expired") return false;
+
+    proposal.status = "rejected";
+    writeJsonArray(paths.proposals, proposals);
+    appendMetaLog(paths.proposalLog, {
+      at: new Date().toISOString(),
+      action: "reject",
+      proposalId: proposal.id,
+      reason,
+    });
+    return true;
+  });
+}
+
+/**
+ * Identity used to group proposals that would apply the same change.
+ *
+ * Deliberately the improvement payload (domain + rule text), not the pattern
+ * text: `triggerPattern` embeds live counters ("...failed in 42 recent
+ * episodes") and therefore differs for every episode of the same pattern, which
+ * is what let one rule balloon into dozens of proposals. The payload is stable
+ * per domain, so this also groups the historical duplicates.
+ */
+function improvementIdentity(proposal: ImprovementProposal): string {
+  return `${proposal.domain}:${proposal.improvement.content.trim()}`;
+}
+
+/**
+ * Identity-level reconciliation over the WHOLE store, run before anything is
+ * validated or accepted.
+ *
+ * Three classes of duplicate have to be resolved, and all three were observed
+ * on a live profile:
+ *   1. many PENDING copies of one rule — the counter-embedded dedup bug left 70
+ *      of them, so accepting without this would accept every copy;
+ *   2. a late PENDING copy of a rule that is ALREADY ACCEPTED — a runtime that
+ *      still runs the old generation path (the deployed binary, a peer session)
+ *      keeps minting these even after the generation side is fixed. Accepting
+ *      one would apply the same rule twice and inflate `applied.json`;
+ *   3. two ACCEPTED entries for one rule (the same duplicate that was accepted
+ *      before this reconciliation existed) — keep the earliest, expire the rest
+ *      and drop them from `applied.json` so the durable record stays one-per-rule.
+ * Within a class the newest pending copy and the EARLIEST accepted copy win.
+ */
+function reconcileProposals(
+  paths: MetaPaths,
+  proposals: ImprovementProposal[],
+): number {
+  const expire = (proposal: ImprovementProposal, reason: string): void => {
+    proposal.status = "expired";
+    appendMetaLog(paths.proposalLog, {
+      at: new Date().toISOString(),
+      action: "expire",
+      proposalId: proposal.id,
+      domain: proposal.domain,
+      reason,
+    });
+  };
+
+  const earliestAccepted = new Map<string, ImprovementProposal>();
+  for (const proposal of proposals) {
+    if (proposal.status !== "accepted") continue;
+    const key = improvementIdentity(proposal);
+    const current = earliestAccepted.get(key);
+    if (!current || proposal.createdAt < current.createdAt ||
+      (proposal.createdAt === current.createdAt && proposal.id < current.id)) {
+      earliestAccepted.set(key, proposal);
+    }
+  }
+
+  // Both proposed and validated are open states. For equal timestamps prefer
+  // validated, then a stable lexical ID tie-break instead of input order.
+  const newestOpen = new Map<string, ImprovementProposal>();
+  for (const proposal of proposals) {
+    if (proposal.status !== "proposed" && proposal.status !== "validated") continue;
+    const key = improvementIdentity(proposal);
+    const current = newestOpen.get(key);
+    if (!current || proposal.createdAt > current.createdAt ||
+      (proposal.createdAt === current.createdAt && (
+        (proposal.status === "validated" && current.status !== "validated") ||
+        (proposal.status === current.status && proposal.id < current.id)
+      ))) {
+      newestOpen.set(key, proposal);
+    }
+  }
+
+  let expired = 0;
+  for (const proposal of proposals) {
+    const key = improvementIdentity(proposal);
+    if (proposal.status === "accepted") {
+      if (earliestAccepted.get(key)?.id === proposal.id) continue;
+      expire(proposal, "duplicate of the earliest accepted proposal for the same rule");
+      expired += 1;
+      continue;
+    }
+    if (proposal.status !== "proposed" && proposal.status !== "validated") continue;
+    if (earliestAccepted.has(key)) {
+      expire(proposal, "rule already accepted; must not be applied twice");
+      expired += 1;
+      continue;
+    }
+    if (newestOpen.get(key)?.id === proposal.id) continue;
+    expire(proposal, "superseded by a newer proposal for the same rule");
+    expired += 1;
+  }
+
+  if (expired > 0) writeJsonArray(paths.proposals, proposals);
+
+  // `applied.json` is read for prompt injection; it must mirror the surviving
+  // accepted set instead of keeping entries this pass just expired.
+  const expiredIds = new Set(
+    proposals.filter((proposal) => proposal.status === "expired").map((proposal) => proposal.id),
+  );
+  const applied = readJsonArray<ImprovementProposal>(paths.applied);
+  const kept = applied.filter((entry) => !expiredIds.has(entry.id));
+  if (kept.length !== applied.length) writeJsonArray(paths.applied, kept);
+
+  return expired;
+}
+
+/**
+ * Close the loop: drop stale duplicates, validate every pending proposal, and
+ * accept the ones whose evidence holds. This step is what was missing —
+ * proposals were generated and then sat in `proposed` forever (68 of them, 0
+ * accepted), so nothing the meta-improvement loop detected ever reached the
+ * prompt. Deterministic and idempotent: a second run finds nothing new.
+ *
+ * Reconciliation runs first (see reconcileProposals) so a stale or already
+ * applied duplicate can never be accepted ahead of the proposal that carries
+ * the real evidence, and so the store shrinks back to one proposal per rule
+ * instead of growing without bound.
+ */
+export function reviewProposals(home: string = runtimeHome()): {
+  validated: string[];
+  accepted: string[];
+  expired: number;
+} {
+  const pending = withMetaLock(home, (paths) => {
+    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+    const expired = reconcileProposals(paths, proposals);
+    return {
+      expired,
+      open: proposals.filter((p) => p.status === "proposed" || p.status === "validated")
+        .map((p) => ({ id: p.id, status: p.status })),
+    };
+  });
+
+  const validated: string[] = [];
+  const accepted: string[] = [];
+  for (const candidate of pending.open) {
+    // validateProposal/acceptProposal each take the store lock themselves.
+    // An already validated survivor can advance without another validation.
+    if (candidate.status === "proposed" && !validateProposal(candidate.id, home)) continue;
+    if (candidate.status === "proposed") validated.push(candidate.id);
+    if (acceptProposal(candidate.id, home)) accepted.push(candidate.id);
+  }
+  return { validated, accepted, expired: pending.expired };
+}
+
+/**
+ * Accepted improvements, in prompt-ready text form. `applied.json` is the
+ * durable record the proposal loop writes; this is the read side that makes an
+ * acceptance observable to the model instead of a write nobody consumes.
+ * Duplicate payloads (several patterns can share one rule) are collapsed.
+ */
+export function acceptedImprovementsForInjection(
+  home: string = runtimeHome(),
+  limit = 6,
+): string[] {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const applied = readJsonArray<ImprovementProposal>(metaPaths(home).applied)
+    .sort((a, b) => b.confidence - a.confidence
+      || new Set(b.evidenceEpisodeIds).size - new Set(a.evidenceEpisodeIds).size
+      || (b.appliedAt ?? b.createdAt).localeCompare(a.appliedAt ?? a.createdAt));
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const proposal of applied) {
+    const content = proposal.improvement.content.trim();
+    if (!content || seen.has(content)) continue;
+    seen.add(content);
+    lines.push(content);
+    if (lines.length >= limit) break;
+  }
+  return lines;
+}
+
+/**
+ * Format meta-improvement summary for telemetry.
+ */
+export function formatMetaImprovementSummary(home: string = runtimeHome()): string {
+  const paths = metaPaths(home);
+  const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+  const applied = readJsonArray<ImprovementProposal>(paths.applied);
+
+  const byStatus = new Map<string, number>();
+  for (const p of proposals) {
+    byStatus.set(p.status, (byStatus.get(p.status) ?? 0) + 1);
+  }
+
+  const lines = [
+    `## Meta-Improvement`,
+    ``,
+    `- total proposals: ${proposals.length}`,
+    `- applied: ${applied.length}`,
+  ];
+
+  for (const [status, count] of byStatus) {
+    lines.push(`  - ${status}: ${count}`);
+  }
+
+  return lines.join("\n");
+}
