@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a reproducible bug in Nakata CLI
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, flags (`--lean`, `--permission-mode`, etc.), and minimal prompt or repo setup.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Nakata version
+      description: Output of `nakata --version` or commit SHA
+      placeholder: "nakata 0.1.34 (...)"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      options:
+        - "npm i -g nakata-cli"
+        - "From source (bun run bin/nakata.ts)"
+        - "Desktop app"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS & Runtime
+      placeholder: "macOS 15 arm64 / Bun 1.4.4 / Node 22"
+    validations:
+      required: true
