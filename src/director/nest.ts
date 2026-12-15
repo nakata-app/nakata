@@ -261,6 +261,8 @@ export async function runNest(
 		retry: { maxRetries: 2 },
 		compact: { enabled: true },
 		maxTurns: profile.maxTurns,
+		turnBudgetPolicy: "finalize",
+		doomLoopPolicy: "recover",
 		signal: workerAc.signal,
 		// Mechanical worker turns skip episode learning (see runZeus: the
 		// synchronous per-run pipeline serializes parallel fan-out).

@@ -31,6 +31,7 @@ Rules:
 - EVIDENCE must be concrete: file path with line when possible, short tool/cmd output, or the literal "not_found". Never invent paths, APIs, versions, or command output.
 - If you did not verify something, do not state it as CLAIM; put it under FINDINGS as a guess and lower CONFIDENCE.
 - "not_found" is valid evidence of absence. "unknown" / "guess" / empty are NOT valid evidence.
+- Batch parallel tool calls and stop searching once you have enough evidence; reserve your final turn for the structured report.
 - ${modifyRule} Max ${profile.maxTurns} turns.`;
 }
 

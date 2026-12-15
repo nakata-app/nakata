@@ -177,6 +177,14 @@ export interface RunAgentOptions {
 	 *   so interactive CLI sessions answer cleanly instead of aborting with `failed`.
 	 */
 	doomLoopPolicy?: "stop" | "recover";
+	/**
+	 * How the engine reacts as a finite `maxTurns` budget approaches exhaustion.
+	 * - "stop" (default): stops at `maxTurns` with `max turns (N) exceeded`.
+	 * - "finalize": warns 2 turns before the cap and disables tools on the final
+	 *   turn so bounded workers synthesize a structured answer instead of aborting
+	 *   mid-tool-loop.
+	 */
+	turnBudgetPolicy?: "stop" | "finalize";
 	/** Stop hook. A blocked stop with corrective context re-drives
 	 * sampling in the same task; an ordinary/explicit stop allows termination. */
 	stopHook?: (input: {
@@ -207,6 +215,8 @@ export async function* runAgent(
 	let messages: ConversationMessage[] = [...opts.messages];
 	let currentMaxTurns = initialMaxTurns;
 	let inputBudgetFinalizing = false;
+	let turnBudgetWarnedAtCap = -1;
+	let turnBudgetFinalizing = false;
 	const wallClockBudget = createWallClockBudget(opts.maxMs, Date.now(), opts.wallClockBudgetOptions);
 	const deadline = wallClockBudget ? wallClockBudget.deadlineMs : null;
 	const totalUsage: TokenUsage = {
@@ -338,6 +348,35 @@ export async function* runAgent(
 					messages.push({ type: "system", content: budgetDecision.message });
 				}
 			}
+			const canExtendTurns = isAdaptiveTurnsEnabled && currentMaxTurns < adaptiveTurnsCap;
+			if (
+				opts.turnBudgetPolicy === "finalize" &&
+				!guard.asyncPending &&
+				Number.isFinite(currentMaxTurns) &&
+				currentMaxTurns >= 2
+			) {
+				const remainingTurns = currentMaxTurns - turn;
+				if (remainingTurns === 1 && !canExtendTurns) {
+					if (!turnBudgetFinalizing) {
+						turnBudgetFinalizing = true;
+						messages.push({
+							type: "system",
+							content: `[system] Final turn (${turn + 1}/${currentMaxTurns}). Tools are disabled for this turn: synthesize everything you have already gathered into your final response in the required format, and clearly mark anything unverified.`,
+						});
+					}
+				} else if (
+					remainingTurns === 2 &&
+					currentMaxTurns >= 4 &&
+					!canExtendTurns &&
+					turnBudgetWarnedAtCap !== currentMaxTurns
+				) {
+					turnBudgetWarnedAtCap = currentMaxTurns;
+					messages.push({
+						type: "system",
+						content: `[system] Turn budget warning: 2 turns left (${turn + 1}/${currentMaxTurns}). Finish your last targeted lookup now and prepare your final answer on the next turn.`,
+					});
+				}
+			}
 
 			let toolsForTurn: ToolDefinition[];
 			let suppressTools = false;
@@ -358,6 +397,7 @@ export async function* runAgent(
 					lastInput,
 					inputBudgetFinalizing,
 					wallClockFinalizing: Boolean(wallClockBudget?.finalizing),
+					turnBudgetFinalizing,
 					reconcileOnlyNextAttempt: recovery.reconcileOnlyNextAttempt,
 					contextOverflowScale: recovery.contextOverflowScale,
 					workingSetSummaryPending: recovery.workingSetSummaryPending,
