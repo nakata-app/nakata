@@ -73,6 +73,7 @@ export async function prepareProviderWorkingSet(deps: {
 	lastInput: number;
 	inputBudgetFinalizing: boolean;
 	wallClockFinalizing: boolean;
+	turnBudgetFinalizing?: boolean;
 	reconcileOnlyNextAttempt: boolean;
 	contextOverflowScale: number;
 	workingSetSummaryPending: boolean;
@@ -95,6 +96,7 @@ export async function prepareProviderWorkingSet(deps: {
 		lastInput,
 		inputBudgetFinalizing,
 		wallClockFinalizing,
+		turnBudgetFinalizing = false,
 		reconcileOnlyNextAttempt,
 		contextOverflowScale,
 	} = deps;
@@ -110,6 +112,7 @@ export async function prepareProviderWorkingSet(deps: {
 	const suppressTools = Boolean(
 		inputBudgetFinalizing ||
 			wallClockFinalizing ||
+			turnBudgetFinalizing ||
 			reconcileOnlyNextAttempt ||
 			guard.forceToolFreeNextAttempt,
 	);

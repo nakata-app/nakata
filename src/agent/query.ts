@@ -254,6 +254,7 @@ export interface QueryOptions {
 	// Optional: loop control
 	maxTurns?: number;
 	doomLoopPolicy?: "stop" | "recover";
+	turnBudgetPolicy?: "stop" | "finalize";
 	/** Total estimated context budget; checked before every engine request. */
 	maxContextTokens?: number;
 	/** Wall-clock budget (ms) for the loop (Auto Mode Timer); forwarded to runAgent. */
@@ -712,6 +713,7 @@ export async function* runQuery(
 			messages,
 			maxTurns: opts.maxTurns,
 			doomLoopPolicy: opts.doomLoopPolicy,
+			turnBudgetPolicy: opts.turnBudgetPolicy,
 			maxContextTokens: opts.maxContextTokens,
 			currentPlan: renderPlanForTurn,
 			summarizeWorkingSet: (opts.compact?.intraRun !== false && (opts.compact?.enabled || opts.compact?.intraRun === true))

@@ -393,6 +393,8 @@ export function createRuntime(
 					retry: { maxRetries: 1 },
 					compact: { enabled: true },
 					maxTurns: opts?.maxTurns ?? profile.maxTurns,
+					turnBudgetPolicy: "finalize",
+					doomLoopPolicy: "recover",
 					// Workflow workers are read-only evidence producers, not independent
 					// learning authorities. Keep recursive evolution at the parent turn.
 					evolution: { enabled: false },
