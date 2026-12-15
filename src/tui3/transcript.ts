@@ -3,6 +3,7 @@ import type { TranscriptRow } from "../interactive-core/turn-state.ts";
 import { formatMessageTimestamp } from "../tui2/shared/timestamp-format.ts";
 import { wrapLine } from "../tui2/shared/wrap-line.ts";
 import { describeAttachment } from "../tui2/view.ts";
+import { parseWireSystemMessage, wireMessageColors } from "../tui2/view-wire-dock.ts";
 import type { ActivityPhase } from "../types/core.ts";
 import {
 	clipAnsi,
@@ -175,22 +176,26 @@ function renderWireSystemCard(
 	width: number,
 	theme: Tui3Theme,
 ): string[] | null {
-	const headerMatch = /^\[wire ([^\]]+)\]\s*([\s\S]*)$/.exec(safe);
-	if (!headerMatch) return null;
-	const headerTag = headerMatch[1]!.trim();
-	const rawRest = headerMatch[2] ?? "";
-	const transportIdx = rawRest.search(/\nText you write in this session does not reach the sender\b/);
-	const bodyText = (transportIdx >= 0 ? rawRest.slice(0, transportIdx) : rawRest).trim();
-	const noteText = transportIdx >= 0 ? rawRest.slice(transportIdx + 1).trim() : "";
+	const parsed = parseWireSystemMessage(safe);
+	if (!parsed) return null;
+	const colors = wireMessageColors(theme.mode);
 
-	const rail = { char: "▎", fg: theme.accentSecondary, padLeft: 2 };
+	const rail = { char: "▎", fg: colors.accent, padLeft: 2 };
 	const cardBg = theme.panelBg;
 	const innerW = Math.max(12, width - 8);
-	const cardTheme: Tui3Theme = { ...theme, canvasBg: cardBg };
+	const cardTheme: Tui3Theme = {
+		...theme,
+		canvasBg: cardBg,
+		textPrimary: colors.body,
+		textSecondary: colors.body,
+		accentPrimary: colors.accent,
+		accentSecondary: colors.accent,
+		inlineCodeFg: colors.accent,
+	};
 	const out: string[] = [
 		paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
 		paintCardRow(
-			clipAnsi(`${paintFgBold("● wire", theme.accentSecondary)} ${paintFg(`· ${headerTag}`, theme.textMuted)}`, innerW),
+			clipAnsi(`${paintFgBold("⚠ wire", colors.accent)} ${paintFg(`· ${parsed.headerTag}`, colors.accent)}`, innerW),
 			width,
 			theme.canvasBg,
 			cardBg,
@@ -199,18 +204,18 @@ function renderWireSystemCard(
 		),
 	];
 
-	if (bodyText) {
+	if (parsed.bodyText) {
 		out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-		for (const line of renderTui3Markdown(bodyText, innerW, cardTheme)) {
+		for (const line of renderTui3Markdown(parsed.bodyText, innerW, cardTheme)) {
 			out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 		}
 	}
 
-	if (noteText) {
+	if (parsed.noteText) {
 		out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-		for (const noteLn of noteText.split("\n")) {
+		for (const noteLn of parsed.noteText.split("\n")) {
 			if (!noteLn.trim()) continue;
-			for (const w of wrapLine(paintFg(noteLn, theme.textDim), innerW)) {
+			for (const w of wrapLine(paintFg(noteLn, colors.note), innerW)) {
 				out.push(paintCardRow(w, width, theme.canvasBg, cardBg, 2, rail));
 			}
 		}

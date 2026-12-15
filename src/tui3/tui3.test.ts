@@ -1290,7 +1290,8 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		);
 		for (const ln of wireLines) expect(visibleWidth(ln)).toBe(72);
 		const wirePlain = stripVTControlCharacters(wireLines.join("\n"));
-		expect(wirePlain).toContain("● wire · agy-30605 (3f045f6e) · delegate");
+		expect(wirePlain).toContain("⚠ wire · agy-30605 (3f045f6e) · delegate");
+		expect(wireLines.join("\n")).toContain("38;2;255;140;42m");
 		expect(wirePlain).toContain("P4 gorevine geciyorum");
 		expect(wirePlain).not.toContain("**P4**");
 		// Every card line carries the left `▎` border at col 2 (no col-0 overflow).

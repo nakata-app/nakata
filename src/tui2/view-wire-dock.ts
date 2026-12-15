@@ -24,6 +24,35 @@ export function wirePeerTarget(a: { id: string; hostname: string }): string {
 	return a.hostname || a.id;
 }
 
+export interface ParsedWireSystemMessage {
+	headerTag: string;
+	bodyText: string;
+	noteText: string;
+}
+
+/** Shared parser for `[wire <peer> · <kind>]` system message blocks. */
+export function parseWireSystemMessage(text: string): ParsedWireSystemMessage | null {
+	const headerMatch = /^\[wire ([^\]]+)\]\s*([\s\S]*)$/.exec(text);
+	if (!headerMatch) return null;
+	const headerTag = headerMatch[1]!.trim();
+	const rawRest = headerMatch[2] ?? "";
+	const transportIdx = rawRest.search(/\nText you write in this session does not reach the sender\b/);
+	const bodyText = (transportIdx >= 0 ? rawRest.slice(0, transportIdx) : rawRest).trim();
+	const noteText = transportIdx >= 0 ? rawRest.slice(transportIdx + 1).trim() : "";
+	return { headerTag, bodyText, noteText };
+}
+
+/** Alert orange palette for inbound Wire message cards and overlays. */
+export function wireMessageColors(mode: "dark" | "light"): {
+	accent: string;
+	body: string;
+	note: string;
+} {
+	return mode === "light"
+		? { accent: "#c2410c", body: "#9a3412", note: "#9a3412" }
+		: { accent: "#ff8c2a", body: "#ffb066", note: "#b87333" };
+}
+
 /** Build or re-target a `/wire send <target> ...` composer draft when a session is clicked. */
 export function composeWireSendInput(
 	currentText: string,
