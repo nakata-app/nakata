@@ -21,8 +21,8 @@ const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
 };
 const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
 
-check("package pins the Bun toolchain", pkg.packageManager === "bun@1.4.2");
-check("CI installs the pinned Bun version", ci.includes("bun-version: 1.4.2"));
+check("package pins the Bun toolchain", pkg.packageManager === "bun@1.4.4");
+check("CI installs the pinned Bun version", ci.includes("bun-version: 1.4.4"));
 check("CI does not float on latest Bun", !ci.includes("bun-version: latest"));
 check("CI has a macOS validation job", /runs-on:\s+macos-latest/.test(ci));
 check("macOS validation compiles the release binary", ci.includes("run: bun run build"));
