@@ -31,6 +31,20 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Go for the execution guard
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: guard/go.mod
+          cache: false
+
+      - name: Build execution guard
+        shell: bash
+        run: |
+          GUARD_BIN="$RUNNER_TEMP/nakata-execution-guard${{ runner.os == 'Windows' && '.exe' || '' }}"
+          (cd guard && go build -o "$GUARD_BIN" ./cmd/nakata-execution-guard)
+          "$GUARD_BIN" version
+          echo "NAKATA_EXECUTION_GUARD_BIN=$GUARD_BIN" >> "$GITHUB_ENV"
+
       - name: Install current native Wire smoke dependency
         run: |
           test "$(uname -s)" = "Darwin"
@@ -86,6 +100,20 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Install Go for the execution guard
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: guard/go.mod
+          cache: false
+
+      - name: Build execution guard
+        shell: bash
+        run: |
+          GUARD_BIN="$RUNNER_TEMP/nakata-execution-guard${{ runner.os == 'Windows' && '.exe' || '' }}"
+          (cd guard && go build -o "$GUARD_BIN" ./cmd/nakata-execution-guard)
+          "$GUARD_BIN" version
+          echo "NAKATA_EXECUTION_GUARD_BIN=$GUARD_BIN" >> "$GITHUB_ENV"
 
       - name: Install Tauri Linux system dependencies
         if: runner.os == 'Linux'
