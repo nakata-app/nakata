@@ -32,11 +32,34 @@ describe("provider routing", () => {
 		"DEEPSEEK_BASE_URL",
 		"OPENAI_BASE_URL",
 		"NAKATA_PROVIDER",
+		"SVELKA_MODEL",
+		"SVELKA_PROVIDER_KEY",
+		"SVELKA_PROVIDER_KEYS",
 		"OPENAI_API_KEY",
+		"OPENAI_API_KEYS",
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_API_KEYS",
 		"OPENROUTER_API_KEY",
+		"OPENROUTER_API_KEYS",
 		"DEEPSEEK_API_KEY",
+		"DEEPSEEK_API_KEYS",
 		"GEMINI_API_KEY",
+		"GEMINI_API_KEYS",
 		"GOOGLE_API_KEY",
+		"MOONSHOT_API_KEY",
+		"MOONSHOT_API_KEYS",
+		"ZAI_API_KEY",
+		"ZAI_API_KEYS",
+		"GLM_API_KEY",
+		"GLM_API_KEYS",
+		"XAI_API_KEY",
+		"XAI_API_KEYS",
+		"GROQ_API_KEY",
+		"GROQ_API_KEYS",
+		"MINIMAX_API_KEY",
+		"MINIMAX_API_KEYS",
+		"NVIDIA_API_KEY",
+		"NVIDIA_API_KEYS",
 		"OLLAMA_API_KEY",
 		"OLLAMA_API_KEYS",
 		"OLLAMA_API_KEY_FALLBACK",
@@ -494,5 +517,59 @@ describe("provider routing", () => {
 		const cfg = resolveProviderConfig("max", { explicit: true });
 		expect(cfg.type).toBe("custom");
 		expect(hasCredentials(cfg)).toBe(false);
+	});
+
+	test("no model chosen picks a matching default for single-provider BYOK keys and local Ollama", () => {
+		const clearAllProviderAuth = (): void => {
+			for (const k of tracked) {
+				if (k !== "SVELKA_RUNTIME_HOME" && k !== "NAKATA_RUNTIME_HOME") setEnv(k, undefined);
+			}
+		};
+
+		clearAllProviderAuth();
+		setEnv("OPENAI_API_KEY", "sk-openai-only");
+		expect(resolveProviderConfig()).toMatchObject({ type: "openai", model: "gpt-5.4" });
+
+		clearAllProviderAuth();
+		setEnv("ANTHROPIC_API_KEY", "sk-ant-only");
+		expect(resolveProviderConfig()).toMatchObject({ type: "anthropic", model: "claude-sonnet-5-5" });
+
+		clearAllProviderAuth();
+		setEnv("MOONSHOT_API_KEY", "sk-moonshot-only");
+		expect(resolveProviderConfig()).toMatchObject({ type: "moonshot", model: "kimi-k3" });
+
+		clearAllProviderAuth();
+		setEnv("OLLAMA_BASE_URL", "http://localhost:11434");
+		expect(resolveProviderConfig()).toMatchObject({
+			type: "ollama",
+			model: "ollama/glm-5.4",
+			baseUrl: "http://localhost:11434/v1",
+		});
+
+		clearAllProviderAuth();
+		setEnv("GEMINI_API_KEY", "AIza-test");
+		setEnv("OPENAI_API_KEY", "sk-openai-only");
+		setEnv("SVELKA_PROVIDER", "openai");
+		expect(resolveProviderConfig()).toMatchObject({ type: "openai", model: "gpt-5.4" });
+	});
+
+	test("custom model ids fall back to OPENAI_BASE_URL when CUSTOM_LLM_BASE_URL is unset", () => {
+		setEnv("CUSTOM_LLM_BASE_URL", undefined);
+		setEnv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1");
+		setEnv("OPENAI_API_KEY", "sk-local");
+
+		const bare = resolveProviderConfig("my-local-vllm", { explicit: true });
+		expect(bare.type).toBe("custom");
+		expect(bare.baseUrl).toBe("http://127.0.0.1:8000/v1");
+
+		const namespaced = resolveProviderConfig("custom-vendor/model-x", { explicit: true });
+		expect(namespaced.type).toBe("custom");
+		expect(namespaced.baseUrl).toBe("http://127.0.0.1:8000/v1");
+		expect(() => createProvider(namespaced)).not.toThrow();
+
+		setEnv("CUSTOM_LLM_BASE_URL", "https://custom.example/v1");
+		expect(resolveProviderConfig("my-local-vllm", { explicit: true }).baseUrl).toBe(
+			"https://custom.example/v1",
+		);
 	});
 });

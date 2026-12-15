@@ -292,15 +292,50 @@ function buildConfig(
 
 const DEFAULT_MODEL = "gemini-4-hydrogen";
 const DEEPSEEK_DEFAULT_MODEL = "deepseek-v4.1-flash";
-const OPENROUTER_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash";
 
-// No model chosen: serve the default through whichever provider the user has a
-// key for. Gemini 4 Hydrogen leads when GEMINI_API_KEY/GOOGLE_API_KEY is present;
-// otherwise fall back to DeepSeek/OpenRouter keys, or gemini-4-hydrogen.
+const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderType, string>> = {
+	gemini: DEFAULT_MODEL,
+	deepseek: DEEPSEEK_DEFAULT_MODEL,
+	anthropic: "claude-sonnet-5-5",
+	openai: "gpt-5.4",
+	openrouter: "deepseek/deepseek-v4.1-flash",
+	moonshot: "kimi-k3",
+	glm: "glm-5.3-flash",
+	xai: "grok-4.6",
+	groq: "groq/llama-3.3-70b-versatile",
+	minimax: "MiniMax-M3.1-Flash",
+	nvidia: "qwen/qwen3.5-122b-a10b",
+	ollama: "ollama/glm-5.4",
+};
+
+const DEFAULT_MODEL_PRIORITY: ReadonlyArray<ProviderType> = [
+	"gemini",
+	"deepseek",
+	"anthropic",
+	"openai",
+	"openrouter",
+	"moonshot",
+	"glm",
+	"xai",
+	"groq",
+	"minimax",
+	"nvidia",
+	"ollama",
+];
+
+// No model chosen: serve the default through whichever provider the user has
+// configured (explicit provider override first, then configured credentials/URLs),
+// falling back to gemini-4-hydrogen if nothing is configured yet.
 function defaultModel(): string {
-	if (resolveApiKey("gemini")) return DEFAULT_MODEL;
-	if (resolveApiKey("deepseek")) return DEEPSEEK_DEFAULT_MODEL;
-	if (resolveApiKey("openrouter")) return OPENROUTER_DEFAULT_MODEL;
+	const forced = providerOverride();
+	if (forced && DEFAULT_MODEL_BY_PROVIDER[forced]) {
+		return DEFAULT_MODEL_BY_PROVIDER[forced]!;
+	}
+	for (const type of DEFAULT_MODEL_PRIORITY) {
+		if (resolveApiKey(type) || (type === "ollama" && process.env.OLLAMA_BASE_URL?.trim())) {
+			return DEFAULT_MODEL_BY_PROVIDER[type]!;
+		}
+	}
 	return DEFAULT_MODEL;
 }
 
@@ -516,7 +551,7 @@ function resolveBaseUrl(type: ProviderType): string | undefined {
 		case "openai":
 			return process.env.OPENAI_BASE_URL;
 		default:
-			return process.env.CUSTOM_LLM_BASE_URL;
+			return process.env.CUSTOM_LLM_BASE_URL ?? process.env.OPENAI_BASE_URL;
 	}
 }
 
@@ -727,7 +762,7 @@ export function createProvider(
 	const wireModel = ollamaWireModel(config.model);
 	if (config.type === "custom" && config.model.includes("/") && !config.baseUrl) {
 		throw new Error(
-			`No provider route for "${config.model}": "${config.model.split("/")[0]}/" is not a known provider namespace. Set CUSTOM_LLM_BASE_URL to an OpenAI-compatible endpoint or use a supported model id.`,
+			`No provider route for "${config.model}": "${config.model.split("/")[0]}/" is not a known provider namespace. Set CUSTOM_LLM_BASE_URL or OPENAI_BASE_URL to an OpenAI-compatible endpoint or use a supported model id.`,
 		);
 	}
 	let provider: LLMProvider;

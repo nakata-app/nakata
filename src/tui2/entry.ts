@@ -278,6 +278,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		);
 		process.exit(1);
 	}
+	process.env.NAKATA_TUI_ACTIVE = "1";
 
 	const onUnhandledRejection = (reason: unknown): void => {
 		try {

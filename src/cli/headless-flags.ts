@@ -45,6 +45,8 @@ const BOOLEAN_FLAGS = new Set([
 	"--ask-stdin",
 	"--super-agent",
 	"--lean",
+	"--full",
+	"--tui2",
 	"--best-of-n-apply",
 	"--best-of-n-keep",
 ]);

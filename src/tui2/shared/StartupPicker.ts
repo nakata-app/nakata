@@ -27,13 +27,13 @@ const SURFACES: {
 		value: "full",
 		label: "Full TUI (recommended)",
 		description:
-			"Full capability: 54 tools, MCP, agents, workflows, and memory.",
+			"Full capability: 120 tools, MCP, agents, workflows, and memory.",
 	},
 	{
 		value: "lean",
 		label: "Lean TUI",
 		description:
-			"Focused coding: 16 core tools, lower token use; MCP on demand.",
+			"Focused coding: 20 core tools, lower token use; MCP on demand.",
 	},
 ];
 
