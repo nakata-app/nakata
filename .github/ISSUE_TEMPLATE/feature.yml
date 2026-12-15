@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new capability or improvement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: How should the CLI, TUI, or config behave?
+    validations:
+      required: true

@@ -1,0 +1,29 @@
+title = "Nakata CLI gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic test fixtures, loopback labs, and secret-redaction unit tests"
+paths = [
+  '''^labs/expert-lab\.mjs$''',
+  '''^scripts/smoke-auth\.ts$''',
+  '''^scripts/smoke-input-guard\.ts$''',
+  '''^scripts/smoke-secret-guard\.ts$''',
+  '''^scripts/smoke-proof-hook-runner\.ts$''',
+  '''^src/corrections/adaptive-sanitization\.test\.ts$''',
+  '''^src/corrections/project-sanitization\.test\.ts$''',
+  '''^src/harness/auto-lesson-derivation\.test\.ts$''',
+  '''^src/redteam/engine\.test\.ts$''',
+  '''^src/redteam/fortress-probe\.test\.ts$''',
+  '''^src/redteam/llm-swarm\.test\.ts$''',
+  '''^src/safety/subagent-delegation-guard\.test\.ts$''',
+  '''^src/skills/store-hardening\.test\.ts$''',
+  '''^src/tui2/shared/api-key-wizard\.test\.ts$''',
+  '''^src/tui2/shared/native-prompt\.test\.ts$''',
+]
+
+[[allowlists]]
+description = "Static unsigned alg=none JWT probe payload used for timing probe test"
+paths = ['''^src/redteam/probes\.ts$''']
+regexes = ['''eyJhbGciOiJub25lIn0''']
