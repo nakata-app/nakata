@@ -155,8 +155,21 @@ jobs:
 
       - name: Build desktop bundle
         working-directory: apps/desktop
-        run: bun run build ${{ matrix.os == 'ubuntu-latest' && '--bundles deb' || '' }}
+        shell: bash
+        run: |
+          ARGS=()
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            ARGS+=(--bundles deb)
+          fi
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+            NO_UPDATER_CFG="$RUNNER_TEMP/tauri-no-updater.json"
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$NO_UPDATER_CFG"
+            ARGS+=(--config "$NO_UPDATER_CFG")
+          fi
+          bun run build ${ARGS[@]+"${ARGS[@]}"}
         env:
+          # Optional updater signing (gracefully skips updater artifacts when unset).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Optional Apple Developer ID signing + notarization (gracefully
