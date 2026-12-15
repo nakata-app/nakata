@@ -134,6 +134,16 @@ function main() {
   placeWireBinary(platformKey)
 }
 
+function wireSupportsDurable(binPath) {
+  try {
+    return (
+      spawnSync(binPath, ['post', '--help'], { stdio: 'ignore', timeout: 1500 }).status === 0
+    )
+  } catch {
+    return false
+  }
+}
+
 function placeWireBinary(platformKey) {
   const WIRE_PREFIX = 'wire'
   const WIRE_BIN = 'wire'
@@ -157,6 +167,10 @@ function placeWireBinary(platformKey) {
   }
 
   const dest = path.join(require('os').homedir(), '.nakata', 'wire', 'wire')
+  if (existsSync(dest) && (wireSupportsDurable(dest) || !wireSupportsDurable(src))) {
+    // Mevcut sağlıklı (veya npm paketinden yeni) wire ikilisini eski/eksik paketle ezme.
+    return
+  }
   try {
     require('fs').mkdirSync(path.dirname(dest), { recursive: true })
     placeBinary(src, dest)
