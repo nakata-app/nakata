@@ -22,7 +22,7 @@ body:
     attributes:
       label: Nakata version
       description: Output of `nakata --version` or commit SHA
-      placeholder: "nakata 0.1.34 (...)"
+      placeholder: "nakata 0.1.35 (...)"
     validations:
       required: true
   - type: dropdown
