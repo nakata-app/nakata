@@ -7,14 +7,18 @@ OpenAI, Anthropic, Gemini, Ollama, or your own gateway) — no subscription, no
 trial clock, and no hidden outbound phone-home telemetry.
 
 ```bash
-# install globally
+# install globally (signed prebuilt binary for your platform)
 npm i -g nakata-cli
 export OPENROUTER_API_KEY=sk-or-...
 nakata
 
-# or run from source (requires Bun)
+# or run this source tree directly (requires Bun)
 bun run bin/nakata.ts -p "find the flaky test in src/ and tell me why it fails"
 ```
+
+`npm i -g nakata-cli` installs a signed native binary for your platform; it does not
+compile this source tree. The Apache-2.0 runtime you can read, build and modify is
+this repository — `bun install && bun link` gives you a build from these sources.
 
 Coming from the old `svelka-cli` package? Run `npm uninstall -g svelka-cli` first: both packages provide the `nakata` command, so installing one over the other fails.
 
@@ -33,6 +37,9 @@ Without that binary the CLI runs unconfined and prints a one-line `[guard]` noti
 - **BYOK & Local-First:** All coding tools, Best-of-N worktrees, MCP client/server, hooks, skills, permissions, voice, and memory run locally against the provider key you configure. Your prompts and API keys go directly to the endpoint you choose.
 - **No phone-home telemetry:** No install beacons, no email gate, and no license checks.
 - **Zero paywalls:** No trial timers, subscription gates, or locked features.
+- **npm distribution:** the `nakata-cli` npm package is a launcher for a signed native
+  binary; it plays no part in account switching, licensing, or telemetry either. To
+  audit or change the runtime, use this source tree.
 
 ---
 
