@@ -316,6 +316,8 @@ ${evidencePrompt(task.task, true)}`
 			retry: { maxRetries: 2 },
 			compact: { enabled: true },
 			maxTurns: profile.maxTurns,
+			turnBudgetPolicy: "finalize",
+			doomLoopPolicy: "recover",
 			signal: workerAc.signal,
 			// Mechanical worker turns do not train the skill store: the
 			// episode-learning pipeline runs synchronously per runQuery and

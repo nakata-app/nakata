@@ -205,6 +205,8 @@ async function runWorker(
 		retry: { maxRetries: 1 },
 		compact: { enabled: true },
 		maxTurns: profile.maxTurns,
+		turnBudgetPolicy: "finalize",
+		doomLoopPolicy: "recover",
 		signal: opts.signal ?? opts.baseCtx.signal,
 		// Mechanical worker turns skip episode learning (see runZeus: the
 		// synchronous per-run pipeline serializes parallel fan-out).
