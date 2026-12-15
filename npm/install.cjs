@@ -14,6 +14,7 @@
 const { spawnSync } = require('child_process')
 const {
   copyFileSync,
+  existsSync,
   linkSync,
   unlinkSync,
   chmodSync,
@@ -160,6 +161,9 @@ function placeWireBinary(platformKey) {
     require('fs').mkdirSync(path.dirname(dest), { recursive: true })
     placeBinary(src, dest)
   } catch (err) {
+    if ((err.code === 'EPERM' || err.code === 'EACCES') && existsSync(dest)) {
+      return
+    }
     console.error(`[${WRAPPER_NAME} postinstall] Failed to place wire binary: ${err.message}`)
   }
 }

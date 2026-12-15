@@ -9,7 +9,7 @@
 //
 // Targets:
 //   package.json          .version
-//   npm/package.json      .version + every .optionalDependencies["svelka-*"]
+//   npm/package.json      .version + every .optionalDependencies["nakata-*"] / ["svelka-*"]
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -40,7 +40,7 @@ const drift: Drift[] = [];
 	}
 }
 
-// npm/package.json: .version + optionalDependencies svelka-* native binaries
+// npm/package.json: .version + optionalDependencies nakata-*/svelka-* native binaries
 {
 	const path = join(ROOT, "npm/package.json");
 	const pkg = JSON.parse(readFileSync(path, "utf8"));
@@ -52,7 +52,7 @@ const drift: Drift[] = [];
 	}
 	const deps = pkg.optionalDependencies ?? {};
 	for (const name of Object.keys(deps)) {
-		if (!name.startsWith("svelka-")) continue;
+		if (!name.startsWith("nakata-") && !name.startsWith("svelka-")) continue;
 		if (deps[name] !== truth) {
 			drift.push({ file: "npm/package.json", field: `optionalDependencies.${name}`, was: deps[name] });
 			deps[name] = truth;

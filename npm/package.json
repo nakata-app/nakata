@@ -19,7 +19,7 @@
     "nakata-linux-x64": "0.1.34",
     "nakata-linux-arm64": "0.1.34",
     "nakata-win32-x64": "0.1.34",
-    "wire-darwin-arm64": "0.1.0",
+    "wire-darwin-arm64": "0.1.1",
     "wire-darwin-x64": "0.1.0",
     "wire-linux-x64": "0.1.0",
     "wire-linux-arm64": "0.1.0",

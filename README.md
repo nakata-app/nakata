@@ -1,5 +1,10 @@
 # Nakata CLI
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/nakata-app/nakata/actions/workflows/ci.yml/badge.svg)](https://github.com/nakata-app/nakata/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/nakata-cli)](https://www.npmjs.com/package/nakata-cli)
+[![Bun](https://img.shields.io/badge/runtime-Bun%201.4.4-f472b6)](https://bun.sh)
+
 **An open-source, provider-agnostic agentic CLI with parallel orchestration (Apache-2.0).**
 One Director loop for the main task, Zeus/Nest workers for parallel fan-out, any
 OpenAI-compatible or Anthropic model. Bring your own API key (DeepSeek, OpenRouter,
@@ -40,6 +45,10 @@ Without that binary the CLI runs unconfined and prints a one-line `[guard]` noti
 - **npm distribution:** the `nakata-cli` npm package is a launcher for a signed native
   binary; it plays no part in account switching, licensing, or telemetry either. To
   audit or change the runtime, use this source tree.
+
+---
+
+![Nakata CLI interactive demo](docs/assets/demo.gif)
 
 ---
 
