@@ -33,6 +33,7 @@ import type {
 	HelpPanelView,
 	WireInboxView,
 } from "./view-state.ts";
+import { wireMessageColors } from "./view-wire-dock.ts";
 
 export function wrapPlainWords(text: string, width: number): string[] {
 	if (width <= 0) return [];
@@ -303,8 +304,9 @@ export function renderWireInbox(
 	height: number,
 	theme: Theme,
 ): string[] {
+	const orange = wireMessageColors(theme.name === "light" ? "light" : "dark").accent;
 	const out: string[] = [];
-	out.push(paintBold("Wire Inbox", theme.question));
+	out.push(paintBold("⚠ Wire Inbox", orange));
 	out.push(paint("Incoming messages (visible without draining the queue).", theme.system));
 	if (p.messages.length === 0) {
 		out.push(paint("(empty)", theme.system));
@@ -312,8 +314,8 @@ export function renderWireInbox(
 	}
 	const visible = Math.max(4, height - 4);
 	for (const m of p.messages.slice(-visible)) {
-		const tag = paint(`[${m.kind}]`, theme.header);
-		const from = paint(m.from.slice(0, 12), theme.system);
+		const tag = paint(`[${m.kind}]`, orange);
+		const from = paint(m.from.slice(0, 12), orange);
 		const text = paint(m.text.slice(0, Math.max(10, width - 28)), theme.assistant);
 		out.push(...wrapLine(`${tag} ${from} ${text}`, width));
 	}

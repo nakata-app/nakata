@@ -4241,7 +4241,8 @@ describe("picker overlays", () => {
 				theme,
 			);
 			const text = lines.map(stripAnsi).join("\n");
-			expect(text).toContain("Wire Inbox");
+			expect(text).toContain("⚠ Wire Inbox");
+			expect(lines.join("\n")).toContain("38;2;255;140;42m");
 			expect(text).toContain("ask");
 			expect(text).toContain("merhaba");
 			expect(text).toContain("share");
@@ -5214,5 +5215,32 @@ describe("live shell command rail (cd location cue)", () => {
 
 	test("no cd -> no rail", () => {
 		expect(renderShellCommandRail(overlay("ls -la"), 100, railTheme)).toEqual([]);
+	});
+
+	test("inbound [wire ...] system messages render in orange with a warning badge", () => {
+		const rendered = renderView(
+			{
+				modelName: "m",
+				cwd: "/x",
+				input: "",
+				cursor: 0,
+				hiddenRows: 0,
+				busy: false,
+				rows: [
+					{
+						id: "wire-msg-1",
+						revision: 1,
+						kind: "system",
+						content: "[wire peer-a · ask] kontrol eder misin?\nText you write in this session does not reach the sender.",
+						status: "complete",
+					},
+				],
+			},
+			{ width: 80, height: 24, theme: railTheme },
+		).join("\n");
+		const plain = stripAnsi(rendered);
+		expect(plain).toContain("⚠ wire · peer-a · ask");
+		expect(plain).toContain("kontrol eder misin?");
+		expect(rendered).toContain("38;2;255;140;42m");
 	});
 })

@@ -59,6 +59,7 @@ import {
 	toolResultLines,
 } from "./view-timeline-tools.ts";
 import { LOGO_LINES } from "./view-welcome.ts";
+import { parseWireSystemMessage, wireMessageColors } from "./view-wire-dock.ts";
 
 export {
 	type ActivityKind,
@@ -139,6 +140,41 @@ function renderTranscriptSectionCard(
 			line.length === 0 ? [""] : wrapLine(paint(line, color), Math.max(1, width)),
 		);
 	return ["", ...body, ""];
+}
+
+function renderWireSystemRow(
+	content: string,
+	width: number,
+	theme: Theme,
+): string[] | null {
+	const parsed = parseWireSystemMessage(content);
+	if (!parsed) return null;
+	const colors = wireMessageColors(theme.name === "light" ? "light" : "dark");
+	const rail = `${paint("▎", colors.accent)} `;
+	const innerW = Math.max(8, width - 2);
+	const out: string[] = [
+		`${rail}${wrapLine(`${paintBold("⚠ wire", colors.accent)} ${paint(`· ${parsed.headerTag}`, colors.accent)}`, innerW)[0] ?? ""}`,
+	];
+	if (parsed.bodyText) {
+		for (const rawLine of parsed.bodyText.split("\n")) {
+			if (!rawLine.trim()) {
+				out.push(rail.trimEnd());
+				continue;
+			}
+			for (const wrapped of wrapLine(paint(rawLine, colors.body), innerW)) {
+				out.push(`${rail}${wrapped}`);
+			}
+		}
+	}
+	if (parsed.noteText) {
+		for (const noteLine of parsed.noteText.split("\n")) {
+			if (!noteLine.trim()) continue;
+			for (const wrapped of wrapLine(paint(noteLine, colors.note), innerW)) {
+				out.push(`${rail}${wrapped}`);
+			}
+		}
+	}
+	return out;
 }
 
 /** Zero-allocation ASCII inline-prose height scanner (returns undefined when full reflow needed). */
@@ -519,6 +555,10 @@ export function renderTranscriptRow(
 				return renderFleetSeal(text.join("\n"), width, theme);
 			}
 			const joined = text.join("\n");
+			if (joined.startsWith("[wire ")) {
+				const wireRows = renderWireSystemRow(joined, width, theme);
+				if (wireRows) return wireRows;
+			}
 			if (joined.startsWith(BOOT_BANNER_PREFIX)) {
 				const rest = joined.slice(BOOT_BANNER_PREFIX.length);
 				return rest.split("\n").flatMap((line) => wrapLine(paint(line, color), width));

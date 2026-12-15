@@ -25,7 +25,7 @@ import type {
 	ViewState,
 	WireHitMap,
 } from "../tui2/view-state.ts";
-import { WIRE_DOCK_MIN_TERMINAL_WIDTH } from "../tui2/view-wire-dock.ts";
+import { WIRE_DOCK_MIN_TERMINAL_WIDTH, wireMessageColors } from "../tui2/view-wire-dock.ts";
 import {
 	bgSgr,
 	fitWidth,
@@ -325,7 +325,10 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		wirePickerLayout = buildWirePickerLayout(state.wirePicker, panelW, legacyTheme);
 		pushOverlay(wirePickerLayout.lines, theme.accentSuccess);
 	} else if (state.wireInbox) {
-		pushOverlay(renderWireInbox(state.wireInbox, panelW, panelH, legacyTheme), theme.accentSecondary);
+		pushOverlay(
+			renderWireInbox(state.wireInbox, panelW, panelH, legacyTheme),
+			wireMessageColors(theme.mode).accent,
+		);
 	} else if (state.btwOverlay) {
 		pushOverlay(renderBtwOverlay(state.btwOverlay, panelW, panelH, legacyTheme), theme.accentThinking);
 	} else if (state.answerOverlay) {
