@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "nakata-desktop"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.1",
