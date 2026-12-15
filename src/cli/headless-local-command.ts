@@ -106,19 +106,7 @@ export async function tryRunHeadlessLocalCommand(
 		...(process.env as Record<string, string>),
 		SVELKA_PROJECT_DIR: ctx.cwd,
 	};
-	const enterprisePluginEntries = Array.isArray(settings.plugins)
-		? settings.plugins.filter((entry: unknown) => {
-			if (entry === "nakata-enterprise-security") return true;
-			if (!entry || typeof entry !== "object") return false;
-			const item = entry as { id?: unknown; path?: unknown };
-			return (
-				item.id === "nakata-enterprise-security" ||
-				item.path === "nakata-enterprise-security"
-			);
-		})
-		: [];
 	if (!developmentChild) await loadConfiguredPlugins(settings.plugins, ctx.cwd);
-	else await loadConfiguredPlugins(enterprisePluginEntries, ctx.cwd);
 
 	const hooks = new HookManager({
 		settings: lean ? {} : normalizeHookSettings(settings.hooks),

@@ -85,8 +85,6 @@ import { rememberPreferenceTool } from "../tools/remember-preference.ts";
 import { scheduleTaskTool } from "../tools/schedule-task.ts";
 import { updateWorkStateTool } from "../tools/update-workstate.ts";
 import { shadowTool } from "../shadow/tool.ts";
-import { redTeamStartTool, redTeamStatusTool, redTeamCancelTool } from "../tools/redteam.ts";
-import { redTeamWebAuditTool, redTeamWebExploitProofTool } from "../tools/redteam-web.ts";
 import { wireSendTool } from "../tools/wire.ts";
 import { botSendTool } from "../tools/bot-send.ts";
 import { isEnvTruthy } from "../utils/env.ts";
@@ -267,11 +265,6 @@ export function buildRegistry(): ToolRegistry {
   // tree but is inert without a tool to create goals. Do not re-register this
   // without an explicit opt-in decision.
   registry.register(shadowTool);
-  registry.register(redTeamStartTool);
-  registry.register(redTeamStatusTool);
-  registry.register(redTeamCancelTool);
-  registry.register(redTeamWebAuditTool);
-  registry.register(redTeamWebExploitProofTool);
   registry.register(wireSendTool);
   // Bot-to-bot hand-offs exist only inside a bot run (the sender is the bot).
   if (process.env.NAKATA_BOT_NAME) registry.register(botSendTool);

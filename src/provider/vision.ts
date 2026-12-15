@@ -1,4 +1,3 @@
-import { assertEnterpriseImagePayloadAllowed, assertEnterpriseUninspectedEgressAllowed } from "../security/enterprise-policy.ts";
 // Vision fallback. The main model may be text-only (DeepSeek, most reasoners).
 // When a message carries an image and the main model cannot read it, we make a
 // SIDE call to an alternate vision-capable model, then hand the resulting TEXT
@@ -305,7 +304,6 @@ export async function describeImagesViaFallback(
 		maxTokens?: number;
 	} = {},
 ): Promise<VisionResult> {
-	assertEnterpriseImagePayloadAllowed();
 	opts.signal?.throwIfAborted();
 	const attempts: VisionResult["attempts"] = [];
 
@@ -375,7 +373,6 @@ async function callVisionProvider(
 	signal: AbortSignal | undefined,
 	maxTokens: number,
 ): Promise<string> {
-	assertEnterpriseUninspectedEgressAllowed("vision fallback image inspection", [provider.url], prompt);
 	const content: Array<Record<string, unknown>> = [
 		{ type: "text", text: prompt },
 		...images.map((img) => ({

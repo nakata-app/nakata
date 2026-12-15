@@ -53,19 +53,12 @@ test("verifier workers keep the unambiguous verdict contract with lessons", () =
 	expect(prompt).toContain("auth-guard");
 });
 
-test("authorized web RCE tasks teach workers the director-gated proof workflow", () => {
+test("authorized web security tasks teach workers bounded read-only guidance", () => {
 	const context = swarmSecurityTechniqueContext("Authorized web RCE command injection assessment for an HTTP endpoint");
-	expect(context).toContain("RedTeamWebExploitProof");
-	expect(context).toContain("allowCommandExecutionProof=true");
-	expect(context).toContain("allowRemoteExploit=true");
-	expect(context).toContain("two bounded timing differentials");
-	expect(context).toContain("parent/Director");
+	expect(context).toContain("explicit user authorization");
+	expect(context).toContain("read-only/bounded");
 	expect(context).not.toContain("whoami");
 	expect(swarmSecurityTechniqueContext("Refactor the CSS gallery")).toBe("");
-	const genericWeb = swarmSecurityTechniqueContext("Authorized web pentest for this HTTP endpoint");
-	expect(genericWeb).toContain("sqli-proof");
-	expect(genericWeb).toContain("command-exec-proof");
-	expect(genericWeb).not.toContain("allowCommandExecutionProof=true");
 
 	const prompt = formatSwarmWorkerPrompt(
 		"Assess authorized web command injection RCE risk on this endpoint",
@@ -73,8 +66,7 @@ test("authorized web RCE tasks teach workers the director-gated proof workflow",
 		false,
 		"",
 	);
-	expect(prompt).toContain("command-exec-proof");
-	expect(prompt).toContain("Stop at proof");
+	expect(prompt).toContain("Authorized security assessment rules");
 	expect(prompt).toContain("SVELKA_EVIDENCE:");
 });
 

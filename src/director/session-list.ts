@@ -54,9 +54,7 @@ export function kindLabel(kind: SessionKind): string {
 				? "Nest"
 				: kind === "workflow"
 					? "Workflow"
-					: kind === "redteam"
-						? "Red Team"
-						: "Swarm";
+					: "Swarm";
 }
 
 function memoryEntry(s: SwarmSession, now: number): InspectableSession {
@@ -173,12 +171,6 @@ export async function cancelSessionsForParent(parentSessionId: string): Promise<
 		n += await cancelZeusSessionsForParent(parentSessionId);
 	} catch { /* scoped cleanup never fails the teardown */ }
 	const parentSessions = sessionsForParent(parentSessionId);
-	if (parentSessions.some((s) => s.kind === "redteam")) {
-		try {
-			const { cancelRedTeamForParent } = await import("../redteam/campaign-runs.ts");
-			n += await cancelRedTeamForParent(parentSessionId);
-		} catch { /* scoped cleanup never fails the teardown */ }
-	}
 	for (const s of parentSessions) {
 		try {
 			if (s.kind === "fleet" && cancelFleetSession(s.id).cancelled) n++;
@@ -204,10 +196,6 @@ export async function cancelInspectableSession(
 	if (kind === "fleet") return cancelFleetSession(id);
 	if (kind === "nest") return cancelNestSession(id);
 	if (kind === "workflow") return cancelWorkflowSession(id);
-	if (kind === "redteam") {
-		const { cancelRedTeamRun } = await import("../redteam/campaign-runs.ts");
-		return cancelRedTeamRun(id);
-	}
 	try {
 		const before = listSwarmRuns(cwd, ownerSessionId).find((r) => r.runId === id);
 		if (!before) return { cancelled: false, reason: `unknown swarm run ${id}` };

@@ -12,7 +12,6 @@ import { NativeWireClient, usesNativeWire } from "./wire-native.ts";
 import { loadMcpServers } from "./config.ts";
 import { wrapUntrustedContent } from "../agent/input-guard.ts";
 import { resolveMcpSecurityMode, type McpSecurityMode, type McpIsolationHooks } from "./security-proxy.ts";
-import { assertEnterpriseMcpServerAllowed } from "../security/enterprise-policy.ts";
 import type {
 	McpContentBlock,
 	McpPromptDef,
@@ -119,12 +118,6 @@ export class McpManager {
 	/** Connect one server config, bridge tools/prompts, log. Shared by start+enable. */
 	private async connectOne(cfg: McpServerConfig): Promise<Tool[]> {
 		const log = this.log;
-		try {
-			assertEnterpriseMcpServerAllowed(cfg.name);
-		} catch (error) {
-			log(`[enterprise] blocked MCP server startup for "${cfg.name}": ${error instanceof Error ? error.message : String(error)}`);
-			return [];
-		}
 		const nativeWire = usesNativeWire(cfg);
 		// Native Wire runs in-process; external stdio MCP servers use Pipelock.
 		// Missing Pipelock/policy is fail-closed; there is no direct-spawn fallback.

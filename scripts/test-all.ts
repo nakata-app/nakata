@@ -453,21 +453,8 @@ const EXCLUSIVE_UNIT_FILES = new Set([
 ]);
 const isExclusiveUnitFile = (file: string): boolean =>
 	[...EXCLUSIVE_UNIT_FILES].some((relative) => file.endsWith(relative));
-// Redteam files: running them via `bun test src/redteam/` (directory glob)
-// reproducibly OOM-crashes Bun's heap (Commit pinned at 2.34 GB before the
-// panic), while the exact same 35 files passed as an explicit list are green
-// in ~8s (217 tests, verified 2026-10-15). Split them into their own
-// explicitly-listed lane so the unit battery never feeds the glob form to a
-// single shared process. Assertions unchanged.
-const isRedteamUnitFile = (file: string): boolean =>
-	file.endsWith(".test.ts") && file.includes(join(here, "..", "src", "redteam"));
-const redteamUnitFiles = unitTestFiles.filter(isRedteamUnitFile);
-const exclusiveUnitFiles = unitTestFiles.filter(
-	(file) => isExclusiveUnitFile(file) && !isRedteamUnitFile(file),
-);
-const parallelUnitFiles = unitTestFiles.filter(
-	(file) => !isExclusiveUnitFile(file) && !isRedteamUnitFile(file),
-);
+const exclusiveUnitFiles = unitTestFiles.filter((file) => isExclusiveUnitFile(file));
+const parallelUnitFiles = unitTestFiles.filter((file) => !isExclusiveUnitFile(file));
 process.stdout.write(`  bun unit concurrency: ${unitMaxConcurrency}\n`);
 
 async function runUnitLane(
@@ -490,14 +477,13 @@ async function runUnitLane(
 }
 
 const exclusiveLane = await runUnitLane("exclusive lane", exclusiveUnitFiles, 1);
-const redteamLane = await runUnitLane("redteam lane", redteamUnitFiles, unitMaxConcurrency);
 const parallelLane = await runUnitLane("parallel lane", parallelUnitFiles, unitMaxConcurrency);
-const bunTestOk = exclusiveLane.ok && redteamLane.ok && parallelLane.ok;
+const bunTestOk = exclusiveLane.ok && parallelLane.ok;
 // The tail alone names nothing when one case out of thousands fails; list
 // the failing cases so a red run is diagnosable from this log.
 const failedCases = [
 	...new Set(
-		`${exclusiveLane.output}\n${redteamLane.output}\n${parallelLane.output}`
+		`${exclusiveLane.output}\n${parallelLane.output}`
 			.split("\n")
 			.filter((line) => line.startsWith("(fail)") || line.startsWith("✗")),
 	),
@@ -509,7 +495,6 @@ if (!bunTestOk) {
 	// Keep the whole lane output so a red gate is diagnosable after the fact.
 	for (const [lane, result] of [
 		["exclusive", exclusiveLane],
-		["redteam", redteamLane],
 		["parallel", parallelLane],
 	] as const) {
 		if (result.ok) continue;

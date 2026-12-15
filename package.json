@@ -46,9 +46,6 @@
 		"test:live": "bun run scripts/smoke.ts",
 		"smoke": "bun run scripts/smoke.ts",
 		"smoke:hooks": "bun run scripts/smoke-hooks.ts && bun run scripts/smoke-hooks-integration.ts",
-		"redteam:hf": "bun run scripts/redteam-hf.ts",
-		"redteam:web-audit": "bun run scripts/redteam-web-audit.ts",
-		"redteam:web-exploit": "bun run scripts/redteam-web-exploit.ts",
 		"harness": "bun run scripts/cli-harness.ts",
 		"harness:compare": "bun run scripts/cli-harness.ts --clis opencode --cases scripts/cli-harness/cases/compare.jsonl",
 		"bench:reliability": "bun run scripts/bench-reliability.ts",
@@ -60,9 +57,7 @@
 		"lint:write": "biome check --write --unsafe",
 		"quality": "bun run typecheck && bun run lint",
 		"test:refactor": "node --test scripts/refactor-integrity.test.mjs && node scripts/refactor-integrity.mjs --repository-policy",
-		"verify": "bun run typecheck && bun run lint && bun run test:refactor && bun run test:build-isolation && bun run test && bun run build",
-		"scim:serve": "bun run bin/internal/nakata-enterprise-scim.ts",
-		"test:enterprise-lab": "bun run scripts/enterprise-test-lab.ts"
+		"verify": "bun run typecheck && bun run lint && bun run test:refactor && bun run test:build-isolation && bun run test && bun run build"
 	},
 	"dependencies": {
 		"@alcalzone/ansi-tokenize": "^0.3.1",

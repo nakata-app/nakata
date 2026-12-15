@@ -5,7 +5,7 @@
 // Parent view state (scroll offset, follow mode, selection) is preserved on
 // entry and restored on exit; only follow mode returns to the live bottom.
 
-export type SwarmViewKind = "zeus" | "fleet" | "nest" | "swarm" | "redteam" | "agent" | "workflow";
+export type SwarmViewKind = "zeus" | "fleet" | "nest" | "swarm" | "agent" | "workflow";
 
 export interface ViewFrame {
 	kind: "main" | "swarm" | "worker";

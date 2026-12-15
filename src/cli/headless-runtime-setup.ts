@@ -96,22 +96,6 @@ export function buildHeadlessToolSurface(
 	return { registry, tiered, unusableTools };
 }
 
-/**
- * Filter configured plugins down to the first-party Enterprise Security policy
- * for development-child runs (arbitrary user plugins never run in children).
- */
-export function filterEnterprisePlugins(plugins: unknown): unknown[] {
-	if (!Array.isArray(plugins)) return [];
-	return plugins.filter((entry: unknown) => {
-		if (entry === "nakata-enterprise-security") return true;
-		if (!entry || typeof entry !== "object") return false;
-		const item = entry as { id?: unknown; path?: unknown };
-		return (
-			item.id === "nakata-enterprise-security" || item.path === "nakata-enterprise-security"
-		);
-	});
-}
-
 export interface SetupHeadlessHooksAndPluginsOptions {
 	settings: { plugins?: unknown; hooks?: unknown };
 	cwd: string;
@@ -123,7 +107,7 @@ export interface SetupHeadlessHooksAndPluginsOptions {
 	env?: NodeJS.ProcessEnv;
 }
 
-/** Load configured plugins (filtered for dev children) and build HookManager. */
+/** Load configured plugins (skipped for development children) and build HookManager. */
 export async function setupHeadlessHooksAndPlugins(
 	opts: SetupHeadlessHooksAndPluginsOptions,
 ): Promise<HookManager> {
@@ -131,11 +115,8 @@ export async function setupHeadlessHooksAndPlugins(
 		...((opts.env ?? process.env) as Record<string, string>),
 		SVELKA_PROJECT_DIR: opts.cwd,
 	};
-	const enterprisePluginEntries = filterEnterprisePlugins(opts.settings.plugins);
 	if (!opts.developmentChild) {
 		await loadConfiguredPlugins(opts.settings.plugins as never, opts.cwd);
-	} else {
-		await loadConfiguredPlugins(enterprisePluginEntries as never, opts.cwd);
 	}
 	return new HookManager({
 		settings: opts.lean ? {} : normalizeHookSettings(opts.settings.hooks as never),

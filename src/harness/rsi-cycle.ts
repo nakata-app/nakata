@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statfsSync, symlinkSync, writeFile
 import { basename, dirname, join, resolve } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
 import { computeSprScore } from "../evolution/evidence-verifier.ts";
-import { AuditTrail, DangerousFlagCheck, PhishingPretextCheck, PluginRegistry, SmsOtpHardeningCheck, StaleDependencyCheck, TestEngine } from "../redteam/index.ts";
+import { scanStaticPatch, type StaticScanRuleId } from "./static-patch-scan.ts";
 import { writeTurnMemory, type WriteTurnMemoryOptions, type WriteTurnMemoryResult } from "../memory/mnemonics-writeback.ts";
 import {
  parseDevelopmentConfig,
@@ -23,12 +23,11 @@ import {
  */
 import { snapshotInvariants, verifyInvariantGate, type HardeningProbe } from "./rsi-invariants.ts";
 
-// Blue-team static checks hard-code one company's defensive policy (OTP
-// handling, phishing-surface wording). They stay out of the global gate: a
-// project opts in by listing them in SELF_IMPROVING.md's `blueChecks`.
-const BLUE_CHECKS = new Map<BlueCheckId, Parameters<PluginRegistry["register"]>[0]>([
- ["static-sms-otp-hardening", SmsOtpHardeningCheck],
- ["static-phishing-pretext", PhishingPretextCheck],
+// Blue-team static checks stay out of the global gate unless a project opts in
+// via SELF_IMPROVING.md's `blueChecks`.
+const BLUE_CHECKS = new Set<BlueCheckId>([
+ "static-sms-otp-hardening",
+ "static-phishing-pretext",
 ]);
 
 function projectBlueChecks(cwd: string): BlueCheckId[] {
@@ -308,16 +307,14 @@ export async function runRsiEvidenceCycle(options: RsiCycleOptions): Promise<Rsi
         return { accepted: false, reason: `Candidate invariant gate failed: ${invariantCheck.reason}` };
        }
       }
-      const registry = new PluginRegistry();
-      registry.register(DangerousFlagCheck);
-      registry.register(StaleDependencyCheck);
-      const blueChecks = projectBlueChecks(options.cwd);
-      for (const id of blueChecks) registry.register(BLUE_CHECKS.get(id)!);
+      const blueChecks = projectBlueChecks(options.cwd).filter((check) => BLUE_CHECKS.has(check));
       const audit = join(directory, `${task.id}-redteam.jsonl`);
-      const engine = new TestEngine(registry, new AuditTrail(audit));
-      const scan = await engine.run(`${id}:${task.id}`,
-       { kind: "snippet", ref: `added-lines:${patchHash.slice(0,12)}`, content: additionsOnly(gate.patch) },
-       ["static-dangerous-flag", "static-stale-dep", ...blueChecks]);
+      const scan = scanStaticPatch(
+       `${id}:${task.id}`,
+       additionsOnly(gate.patch),
+       ["static-dangerous-flag", "static-stale-dep", ...(blueChecks as StaticScanRuleId[])],
+       audit,
+      );
       step.redteam = { state: scan.state, findings: scan.findings.length, errors: scan.errors.length,
        timeouts: scan.timedOut.length, audit };
       writeFileSync(join(directory, `${task.id}-redteam.json`), JSON.stringify(scan, null, 2), { mode: 0o600 });

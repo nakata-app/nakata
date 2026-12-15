@@ -3,7 +3,6 @@ import { buildCommandRegistry } from "../commands/index.ts";
 import type { ToolContext } from "../tools/types.ts";
 import {
 	buildHeadlessToolSurface,
-	filterEnterprisePlugins,
 	wireHeadlessContextTools,
 	wireHeadlessSandboxAndPermissions,
 } from "./headless-runtime-setup.ts";
@@ -17,23 +16,6 @@ function makeCtx(): ToolContext {
 }
 
 describe("headless-runtime-setup", () => {
-	test("filterEnterprisePlugins keeps only nakata-enterprise-security entries", () => {
-		expect(filterEnterprisePlugins(undefined)).toEqual([]);
-		expect(
-			filterEnterprisePlugins([
-				"random-plugin",
-				"nakata-enterprise-security",
-				{ id: "other" },
-				{ id: "nakata-enterprise-security", enabled: true },
-				{ path: "nakata-enterprise-security" },
-				null,
-			]),
-		).toEqual([
-			"nakata-enterprise-security",
-			{ id: "nakata-enterprise-security", enabled: true },
-			{ path: "nakata-enterprise-security" },
-		]);
-	});
 
 	test("buildHeadlessToolSurface applies lean mode and strips denied tools from visible surface", () => {
 		const stderr: string[] = [];

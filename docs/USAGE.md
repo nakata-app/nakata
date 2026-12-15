@@ -84,21 +84,14 @@ every permission mode, including `bypassPermissions`.
 Built-in slash commands (type them as the prompt, e.g. `-p "/status"`, or in the
 TUI): `add-dir`, `agents`, `answer`, `artifacts`, `bashes`, `branch`, `btw`, `budget`, `bug`, `cd`, `clear`, `commit`,
 `compact`, `config`, `context`, `continue`, `conversation`, `copy`, `cost`, `cothink`, `decisions`, `design`, `diff`, `doctor`,
-`effort`, `enterprise`, `evolve`, `exit`, `export`, `fast`, `fork`, `git`, `goal`, `help`, `hooks`, `ide`, `improve`,
+`effort`, `evolve`, `exit`, `export`, `fast`, `fork`, `git`, `goal`, `help`, `hooks`, `ide`, `improve`,
 `import-claude`, `init`, `install-github`, `learn-status`, `listen`, `login`, `logout`, `log`, `loop`, `mcp`,
 `key`, `memory`, `model`, `models`, `mouse`, `output-style`, `permissions`, `pr-comments`, `proof`, `r`,
-`recap`, `redteam-strategy`, `refine`, `release-notes`, `rename`, `resume`, `review-pr`, `rewind`, `sandbox`,
-`audit`, `schedule`, `security`, `security-review`, `sessions`, `shadow`, `skills`, `stats`, `sso`, `status`, `subtitle`, `swarms`, `switch`, `taint`, `taste`, `terminal`, `terminal-setup`, `test`, `theme`, `tree`,
+`recap`, `refine`, `release-notes`, `rename`, `resume`, `review-pr`, `rewind`, `sandbox`,
+`audit`, `schedule`, `security`, `security-review`, `sessions`, `shadow`, `skills`, `stats`, `status`, `subtitle`, `swarms`, `switch`, `taint`, `taste`, `terminal`, `terminal-setup`, `test`, `theme`, `tree`,
 `thinking`, `ultracode`, `undo`, `upgrade`, `usage`, `vim`, `voice`, `wake`,
 `coach`, `ctx`, `mcp-check`, `mesh`, `rag`, `sharp-edges`, `sycophancy`,
 `wire`, `workflow`.
-
-`/enterprise status` reports the optional Enterprise Security add-on state.
-`/enterprise enable` and `/enterprise disable` deliberately persist the OS-user-wide
-choice in `~/.nakata/enterprise/activation.json`, independent of per-project or
-profile settings. An MDM-enforced requirement overrides the local choice. Enabling
-the add-on without a valid centrally managed policy keeps protected operations
-fail-closed until the policy and its SHA-256 pin are configured.
 
 `/key <provider> <api-key>` stores one or more BYOK credentials for that
 provider. With `NAKATA_PROVIDER=<provider>`, those keys form the direct-provider

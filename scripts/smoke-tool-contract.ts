@@ -80,8 +80,7 @@ async function loadTools(): Promise<{ name: string; file: string; exportName: st
 			if (!schema) continue;
 			// Slice this export's own body from the file source. Multi-tool
 			// files must not compare one tool's handler reads against another
-			// tool's schema: whole-file src would flag RedTeamCancel.target
-			// just because RedTeamStart (same file) reads input.target.
+			// tool's schema.
 			found.push({ name: exported.name, file, exportName, schema, src: sliceExport(src, exportName) });
 		}
 	}

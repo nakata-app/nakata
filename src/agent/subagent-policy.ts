@@ -9,6 +9,4 @@ export function resolveAgentMaxTurns(env: NodeJS.ProcessEnv = process.env): numb
 export const SUBAGENT_ORCHESTRATION_TOOLS = new Set([
 	"SwarmStart", "SwarmStatus", "SwarmCancel",
 	"Agent", "SendMessage", "Zeus", "Nest", "Shadow",
-	"RedTeamStart", "RedTeamStatus", "RedTeamCancel",
-	"RedTeamWebAudit", "RedTeamWebExploitProof",
 ]);

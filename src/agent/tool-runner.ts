@@ -9,7 +9,6 @@ import { clearModeOverride, getModeOverride } from "../permission/mode.ts";
 import { redactSecrets } from "./secret-guard.ts";
 import { isExternalToolName, wrapUntrustedContent } from "./input-guard.ts";
 import { classifyToolCallStake } from "../shadow/world-forge.ts";
-import { assertEnterpriseToolAllowed } from "../security/enterprise-policy.ts";
 import type { ExecutionGuardSession } from "./execution-guard.ts";
 
 export interface ToolRunnerPermission {
@@ -119,13 +118,6 @@ export function buildGatedToolRunner(
 		return result;
 	};
 	const gate = async (call: ToolCall): Promise<GateOutcome> => {
-		// The enterprise policy is an outer, non-bypassable boundary: it runs before
-		// hooks, user permission modes (including bypassPermissions), and tool dispatch.
-		try {
-			assertEnterpriseToolAllowed(call.name, call.input);
-		} catch (error) {
-			return { approved: false, result: { content: error instanceof Error ? error.message : "Blocked by enterprise security policy.", isError: true } };
-		}
 		if (executionGuard) {
 			const guardCheck = await executionGuard.checkToolAllowed(
 				call.name,

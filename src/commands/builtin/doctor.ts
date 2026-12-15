@@ -2,17 +2,12 @@ import { accessSync, constants } from "node:fs";
 import type { LocalCommand } from "../types.ts";
 
 async function checkProvider(model: string): Promise<string> {
-	const [{ resolveProviderConfig }, { assertEnterpriseProviderAllowed }] = await Promise.all([
-		import("../../provider/index.ts"),
-		import("../../security/enterprise-policy.ts"),
-	]);
+	const { resolveProviderConfig } = await import("../../provider/index.ts");
 	const config = resolveProviderConfig(model);
 	const base =
 		config.baseUrl ??
 		(config.type === "openai" ? "https://api.openai.com/v1" : undefined);
 	if (!base) return "FAIL, provider base URL is not configured";
-	try { assertEnterpriseProviderAllowed(config.type, base); }
-	catch (error) { return "FAIL, " + (error instanceof Error ? error.message : "enterprise policy blocked provider check"); }
 	if (!config.apiKey) return "FAIL, provider credential is missing";
 
 	const controller = new AbortController();
@@ -69,19 +64,6 @@ export const doctorCommand: LocalCommand = {
 			{ loadSettingsLayers, resolvePlatformPaths },
 			{ McpManager },
 			{ getMcpSecurityStatus },
-			{
-				enterprisePolicyStatus,
-				enterpriseIdentityGateStatus,
-				enterprisePostureGateStatus,
-				setEnterprisePostureGate,
-			},
-			{
-				checkEnterpriseIntegrations,
-				enterpriseIntegrationsRequired,
-				integrationConfigStatus,
-			},
-			{ enterpriseSsoStatus },
-			{ readEnterpriseSecurityPreference },
 		] = await Promise.all([
 			import("../../provider/index.ts"),
 			import("../../auth/oauth.ts"),
@@ -89,10 +71,6 @@ export const doctorCommand: LocalCommand = {
 			import("../../config/settings.ts"),
 			import("../../mcp/manager.ts"),
 			import("../../mcp/security-proxy.ts"),
-			import("../../security/enterprise-policy.ts"),
-			import("../../security/enterprise-integrations.ts"),
-			import("../../security/enterprise-oidc.ts"),
-			import("../../security/enterprise-activation.ts"),
 		]);
 		const type = detectProviderType(ctx.model);
 		const gateway = process.env.SVELKA_GATEWAY_BASE_URL;
@@ -141,27 +119,6 @@ export const doctorCommand: LocalCommand = {
 		lines.push("  policy:        " + (blueTeam.policyReady ? "ready" : "MISSING"));
 		lines.push("  evidence:      " + (blueTeam.evidenceDirState === "private" ? "private (0700)" : blueTeam.evidenceDirState === "missing" ? "created securely on first protected MCP start" : "UNSAFE permissions or symlink"));
 		lines.push("  network:       Nakata process proxy is app-level; OS-wide egress must be enforced outside Nakata");
-		const enterprise = enterprisePolicyStatus();
-		const activation = readEnterpriseSecurityPreference();
-		const activationLabel = process.env.NAKATA_ENTERPRISE_SECURITY_REQUIRED === "1"
-			? "MDM enforced"
-			: activation.error
-				? "UNSAFE STATE · add-on loaded fail-closed"
-				: activation.configured
-					? activation.enabled ? "enabled · saved across profiles/restarts" : "disabled · explicit saved choice"
-					: "default off · no saved choice";
-		lines.push("  Enterprise Security: " + (enterprise.enabled ? (enterprise.ready ? "enabled · policy verified (SHA-256 pinned)" : "enabled · NOT READY — " + (enterprise.reason ?? "policy invalid")) : "disabled · standard Nakata mode"));
-		lines.push("  Enterprise choice:  " + activationLabel);
-		const identityGate = enterpriseIdentityGateStatus();
-		const postureGate = enterprisePostureGateStatus();
-		const integrationsConfig = integrationConfigStatus();
-		lines.push("  Enterprise SSO: " + (!enterprise.enabled ? "not checked · plug-in disabled" : identityGate.required ? (identityGate.authenticated ? "authenticated" : "BLOCKED — " + identityGate.reason) : "optional / not enforced"));
-		lines.push("  Device posture: " + (!enterprise.enabled ? "not checked · plug-in disabled" : postureGate.required ? (postureGate.ready ? "verified · " + (postureGate.validUntil ?? "fresh") : "BLOCKED — " + postureGate.reason) : "not enforced"));
-		lines.push("  Integration config: " + (!enterprise.enabled ? "not checked · plug-in disabled" : integrationsConfig.configured ? "verified file configured" : integrationsConfig.required ? "NOT READY — " + (integrationsConfig.reason ?? "required") : "not configured"));
-		if (enterprise.enabled && !enterprise.ready) ready = false;
-		if (enterprise.enabled && identityGate.required && !identityGate.authenticated) ready = false;
-		if (enterprise.enabled && postureGate.required && !postureGate.ready) ready = false;
-		if (enterprise.enabled && integrationsConfig.required && !integrationsConfig.configured) ready = false;
 		try {
 			accessSync(ctx.cwd, constants.R_OK | constants.W_OK);
 			lines.push("  workspace:     readable + writable");
@@ -174,21 +131,6 @@ export const doctorCommand: LocalCommand = {
 
 		if (input.args.includes("--live")) {
 			lines.push("", "Live checks");
-			if (enterprise.enabled) {
-				const sso = await enterpriseSsoStatus();
-				lines.push("  Company SSO:   " + (sso.authenticated ? "verified" + (sso.email ? " · " + sso.email : "") : sso.required ? "BLOCKED — " + (sso.reason ?? "login required") : "optional / not enforced"));
-				const integrationStatus = await checkEnterpriseIntegrations({ userName: sso.email });
-				const postureRequired = enterpriseIntegrationsRequired() || !integrationStatus.ready || integrationStatus.checks.some(check => check.required);
-				setEnterprisePostureGate(postureRequired, integrationStatus.ready, integrationStatus.reason);
-				lines.push("  Integrations:  " + (integrationStatus.ready ? "ready" : "NOT READY — " + (integrationStatus.reason ?? "required check failed")));
-				for (const check of integrationStatus.checks) {
-					lines.push("    " + check.id + ": " + (check.ok ? "ok" : "FAIL") + (check.detail ? " · " + check.detail : ""));
-				}
-				if (sso.required && !sso.authenticated) ready = false;
-				if (postureRequired && !integrationStatus.ready) ready = false;
-			} else {
-				lines.push("  Enterprise integrations: skipped · optional plug-in disabled");
-			}
 			const providerResult = await checkProvider(ctx.model);
 			lines.push(`  provider:      ${providerResult}`);
 			if (providerResult.startsWith("FAIL")) ready = false;

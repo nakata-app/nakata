@@ -1,4 +1,3 @@
-import { assertEnterpriseAudioPayloadAllowed, assertEnterpriseUninspectedEgressAllowed } from "../security/enterprise-policy.ts";
 // Speech-to-text: POST the recorded audio (multipart) to an OpenAI-compatible
 // /audio/transcriptions endpoint and return the transcript. In local mode
 // (SVELKA_VOICE_LOCAL=1) it runs the offline sherpa-onnx script instead.
@@ -47,8 +46,6 @@ export async function transcribe(
 	if (config.local) {
 		return transcribeLocal(audioPath, signal);
 	}
-	assertEnterpriseAudioPayloadAllowed();
-	assertEnterpriseUninspectedEgressAllowed("remote speech-to-text", [config.sttUrl]);
 	const bytes = readFileSync(audioPath);
 	const name = basename(audioPath) || "audio.wav";
 	// Set the MIME type explicitly: under Bun a type-less Blob is forwarded as

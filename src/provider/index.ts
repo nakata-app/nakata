@@ -37,7 +37,6 @@ import { join } from "node:path";
 import { profileCredentialKeys } from "../profile/runtime.ts";
 import { defaultModelEffort, resolveRuntimeEffort, resolveZeusWorkerModel, type WireEffort } from "./model-policy.ts";
 import { credentialEnvKeys, PRIMARY_KEY_ENV, splitCredentialKeys } from "./credential-policy.ts";
-import { guardEnterpriseProvider } from "../security/enterprise-policy.ts";
 export { PRIMARY_KEY_ENV } from "./credential-policy.ts";
 
 
@@ -729,13 +728,6 @@ class UnconfiguredProvider implements LLMProvider {
 	}
 }
 
-function enterpriseEndpoint(config: ProviderConfig): string | undefined {
-  // OpenAI SDK uses this default when no OPENAI_BASE_URL override exists.
-  if (config.baseUrl) return config.baseUrl;
-  if (config.type === "openai") return "https://api.openai.com/v1";
-  return undefined;
-}
-
 export function createProvider(
 	config: ProviderConfig,
 	concurrencyKeyOverride?: string,
@@ -751,11 +743,11 @@ export function createProvider(
 	// The sandbox receives model events over framed stdio.
 	if (process.env.SVELKA_EVOLUTION_BROKER === "1") {
 		return withConcurrencyLimit(
-			guardEnterpriseProvider(new EvolutionBrokerProvider(config.type, config.model), enterpriseEndpoint(config), config.type),
+			new EvolutionBrokerProvider(config.type, config.model),
 			concurrencyKeyOverride ?? ("evolution-broker:" + config.type + ":" + config.model),
 		);
 	}
-	if (!hasCredentials(config)) return guardEnterpriseProvider(new UnconfiguredProvider(config), enterpriseEndpoint(config), config.type);
+	if (!hasCredentials(config)) return new UnconfiguredProvider(config);
 	// The wire model id (Ollama namespaced ids are stripped to the bare name at
 	// the request boundary; the key must match what actually hits the endpoint so
 	// every caller of the same endpoint+model shares one concurrency cap).
@@ -814,7 +806,7 @@ export function createProvider(
 	// slots (e.g. /cothink gets its own lane so a long benchmark never blocks
 	// the interactive turn).
 	return withConcurrencyLimit(
-		guardEnterpriseProvider(provider, enterpriseEndpoint(config), config.type),
+		provider,
 		concurrencyKeyOverride ??
 			concurrencyKey(config.type, config.baseUrl ?? "", wireModel),
 	);

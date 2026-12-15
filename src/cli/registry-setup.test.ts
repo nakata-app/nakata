@@ -70,12 +70,11 @@ describe("model tool registry", () => {
 		);
 	});
 
-	test("exposes authorized web red-team tools only on the full registry", () => {
+	test("RedTeam tools are excluded from the OSS registry", () => {
 		const full = registrySetup.buildRegistry();
 		const lean = registrySetup.buildCoreRegistry();
-		for (const name of ["RedTeamWebAudit", "RedTeamWebExploitProof"]) {
-			expect(full.get(name)?.name).toBe(name);
-			expect(full.toDefinitions().map((tool) => tool.name)).toContain(name);
+		for (const name of ["RedTeamStart", "RedTeamWebAudit", "RedTeamWebExploitProof"]) {
+			expect(full.get(name)).toBeUndefined();
 			expect(lean.get(name)).toBeUndefined();
 		}
 	});

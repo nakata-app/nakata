@@ -139,32 +139,17 @@ export function swarmLessonContext(taskText: string, topK = 3, lessons?: AgentLe
 	}
 }
 
-/**
- * Bounded security-testing method context for web RCE/command-injection work.
- * Workers may reason about the method, but privileged execution stays at the
- * parent/Director boundary through RedTeamWebExploitProof.
- */
+/** Bounded authorization context for authorized security assessments. */
 export function swarmSecurityTechniqueContext(taskText: string): string {
 	const webSignal = /\b(web|http|https|url|endpoint|route|query|parameter|api)\b/i.test(taskText);
 	const securitySignal = /\b(red[- ]?team|pentest|security test|web security|vulnerability|exploit|attack surface)\b/i.test(taskText);
 	const commandSignal = /\b(rce|remote code execution|os command|command injection|shell injection|command[- ]exec|command execution)\b/i.test(taskText);
 	if (!webSignal || (!securitySignal && !commandSignal)) return "";
-	const lines = [
-		"Authorized web exploit-proof catalog (context, not commands):",
-		"- Treat active proof as allowed only after explicit user authorization for the exact target origin.",
-		"- Swarm workers must not run privileged web exploit tools directly. Identify the exact endpoint/parameter, baseline behavior, and expected evidence, then hand the proof request to the parent/Director.",
-		"- Parent/Director bounded primitives: sqli-proof, xss-reflection, ssti-arithmetic, open-redirect, and command-exec-proof through RedTeamWebExploitProof.",
-		"- Require an independent verifier/retest before reporting a finding as confirmed.",
-	];
-	if (commandSignal) {
-		lines.push(
-			"- command-exec-proof additionally requires allowCommandExecutionProof=true and must remain fixed-input / proof-only.",
-			"- Any non-loopback exploit proof additionally requires allowRemoteExploit=true; exact-origin authorization remains mandatory.",
-			"- RCE evidence standard: baseline plus two distinct fixed server-generated canaries; when output is blind, require two bounded timing differentials against inert controls. Plain reflection is not proof.",
-			"- Stop at proof. Never request arbitrary commands, filesystem/environment/secret reads, outbound callbacks, persistence, privilege escalation, lateral movement, or data exfiltration.",
-		);
-	}
-	return lines.join("\n");
+	return [
+		"Authorized security assessment rules:",
+		"- Require explicit user authorization for the exact target origin before any active check.",
+		"- Swarm workers stay read-only/bounded: report exact endpoints, observations, and remediation without executing privilege escalation or arbitrary commands.",
+	].join("\n");
 }
 
 /** Worker prompt composer: base task, optional lesson/security context, evidence contract. */

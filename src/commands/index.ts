@@ -52,8 +52,6 @@ export function buildCommandRegistry(): CommandRegistry {
 	registry.register(lazyLocal({ name: "recap", description: "Where you left off. /recap = this session (TUI). /recap closed = last 5 closed (offline)." }, () => import("./builtin/recap.ts").then((m) => m.recapCommand)));
 	registry.register(lazyLocal({ name: "exit", description: "Exit the session." }, () => import("./builtin/exit.ts").then((m) => m.exitCommand)));
 	registry.register(lazyLocal({ name: "login", description: "Authenticate with a configured inference gateway (OAuth 2.0 + PKCE)." }, () => import("./builtin/login.ts").then((m) => m.loginCommand)));
-	registry.register(lazyLocal({ name: "sso", description: "Manage optional company single sign-on (OIDC)." }, () => import("./builtin/sso.ts").then((m) => m.ssoCommand)));
-	registry.register(lazyLocal({ name: "enterprise", description: "Remember and manage the optional Nakata Enterprise Security add-on." }, () => import("./builtin/enterprise.ts").then((m) => m.enterpriseCommand)));
 	registry.register(lazyLocal({ name: "logout", description: "Clear stored authentication tokens." }, () => import("./builtin/logout.ts").then((m) => m.logoutCommand)));
 	registry.register(lazyLocal({ name: "doctor", description: "Diagnose the Nakata setup (provider, auth, tools, runtime)." }, () => import("./builtin/doctor.ts").then((m) => m.doctorCommand)));
 	registry.register(lazyLocal({ name: "config", description: "Show the resolved configuration (model, provider, permissions)." }, () => import("./builtin/config.ts").then((m) => m.configCommand)));
@@ -141,7 +139,6 @@ export function buildCommandRegistry(): CommandRegistry {
 	registry.register(lazyPrompt({ name: "refine", description: "Evidence-driven self-improvement: review recent episode trajectories and update your skills via SkillManage. Usage: /refine [N] [--dry]" }, () => import("./builtin/refine.ts").then((m) => m.refineCommand)));
 	registry.register(lazyLocal({ name: "wire", description: "Wire: /wire [send|listen|ledger|status|discover|whoami|help]" }, () => import("./builtin/wire.ts").then((m) => m.wireCommand)));
 	registry.register(lazyLocal({ name: "learn-status", description: "Show learned evidence exposures and assessed outcomes without claiming causation." }, () => import("./builtin/learn-status.ts").then((m) => m.learnStatusCommand)));
-	registry.register(lazyLocal({ name: "redteam-strategy", description: "Inspect or explicitly approve/reject a hidden-evaluated Red Team strategy candidate. User-only; not exposed through the model SlashCommand tool." }, () => import("./builtin/redteam-strategy.ts").then((m) => m.redteamStrategyCommand)));
 	registry.register(lazyLocal({ name: "undo", description: "Roll back the agent's most recent file change (Write/Edit/MultiEdit). Use /undo list to see recorded changes." }, () => import("./builtin/undo.ts").then((m) => m.undoCommand)));
 	return registry;
 }

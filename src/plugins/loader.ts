@@ -12,7 +12,6 @@
 // Plugins are loaded in order and registered with the plugin manager.
 
 import { pluginManager, type Plugin, type PluginFactory } from "./plugin.ts";
-import { readEnterpriseSecurityPreference } from "../security/enterprise-activation.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,8 +33,6 @@ export type PluginConfigEntry = string | PluginConfig;
 export interface PluginLoadOptions {
   /** Maximum wall-clock time for the complete configured plugin batch. */
   timeoutMs?: number;
-  /** Test seam for an isolated persistent Enterprise Security preference file. */
-  enterpriseActivationFile?: string;
 }
 
 async function awaitUntilDeadline<T>(
@@ -121,11 +118,7 @@ export class PluginLoader {
 
   /** Load a single plugin from a path */
   async loadPlugin(path: string): Promise<Plugin | null> {
-    // Built-in first-party plugins are resolved from the Nakata package itself.
-    // They are opt-in through the persistent Enterprise preference (or the legacy settings entry) and never loaded by default.
-    const mod = path === "nakata-enterprise-security"
-      ? await import("./enterprise-security.ts")
-      : await import(path);
+    const mod = await import(path);
     const factory: PluginFactory = mod.default ?? mod;
 
     if (typeof factory !== "function") {
@@ -169,13 +162,10 @@ export const pluginLoader = new PluginLoader();
  */
 export async function loadConfiguredPlugins(
   config: unknown,
-  cwd: string,
+  _cwd: string,
   options: PluginLoadOptions = {},
 ): Promise<number> {
-  const enterpriseRequired = process.env.NAKATA_ENTERPRISE_SECURITY_REQUIRED === "1";
-  const preference = readEnterpriseSecurityPreference(options.enterpriseActivationFile);
-  const enterprisePreferenceOverridesSettings = preference.configured || preference.error !== undefined;
-  const baseEntries: PluginConfigEntry[] = (Array.isArray(config) ? config : []).map((entry) => {
+  const entries: PluginConfigEntry[] = (Array.isArray(config) ? config : []).map((entry) => {
     if (typeof entry === "string") return entry;
     if (typeof entry !== "object" || entry === null) return "";
     return {
@@ -184,22 +174,7 @@ export async function loadConfiguredPlugins(
       enabled: entry.enabled,
     } satisfies PluginConfig;
   });
-  let entries = baseEntries;
-  if (enterpriseRequired || enterprisePreferenceOverridesSettings) {
-    // A deliberate persisted choice supersedes stale settings.plugins entries.
-    // MDM enforcement always wins over both the user's preference and settings.
-    entries = entries.filter((entry) => {
-      if (typeof entry === "string") return entry !== "nakata-enterprise-security";
-      return entry.id !== "nakata-enterprise-security" && entry.path !== "nakata-enterprise-security";
-    });
-    if (enterpriseRequired || preference.enabled || preference.error !== undefined) {
-      entries.push({ id: "nakata-enterprise-security", path: "nakata-enterprise-security", enabled: true });
-    }
-  }
-  if (preference.error) {
-    console.error("Enterprise Security activation preference is unsafe; loading the add-on fail-closed:", preference.error);
-  }
-  if (entries.length === 0 && !enterpriseRequired) return 0;
+  if (entries.length === 0) return 0;
 
   const before = pluginManager.getPlugins().length;
   await pluginLoader.loadFromConfig(entries, options);

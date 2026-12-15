@@ -4,7 +4,6 @@
 
 import type { CommandContext } from "./types.ts";
 import type { CommandRegistry } from "./registry.ts";
-import { assertEnterpriseCommandAllowed } from "../security/enterprise-policy.ts";
 
 export type DispatchResult =
 	| { kind: "unknown"; suggestion?: string }
@@ -66,7 +65,6 @@ export async function dispatchCommand(
 
 	const input = { args, raw };
 	try {
-		assertEnterpriseCommandAllowed(name, registry.getSource(name));
 		if (cmd.type === "prompt") {
 			const r = await cmd.execute(input, ctx);
 			return {

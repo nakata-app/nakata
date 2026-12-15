@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-export type SessionKind = "zeus" | "fleet" | "nest" | "swarm" | "redteam" | "workflow";
+export type SessionKind = "zeus" | "fleet" | "nest" | "swarm" | "workflow";
 export type SessionStatus = "running" | "completed" | "failed" | "cancelled";
 export type SessionWorkerState = "running" | "done" | "error";
 

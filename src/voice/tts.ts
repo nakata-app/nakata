@@ -1,4 +1,3 @@
-import { assertEnterpriseUninspectedEgressAllowed, enterprisePolicyStatus } from "../security/enterprise-policy.ts";
 // Text-to-speech: POST text to an OpenAI-compatible /audio/speech endpoint and
 // write the returned audio bytes to a file (to be played by the platform player).
 // In local mode (SVELKA_VOICE_LOCAL=1) it prefers edge-tts (natural neural
@@ -73,12 +72,8 @@ export async function synthesize(
 	signal?: AbortSignal,
 ): Promise<string> {
 	if (config.local) {
-		// edge-tts sends text to a remote service. Enterprise mode keeps this path
-		// genuinely local and uses the built-in OS synthesizer only.
-		if (enterprisePolicyStatus().enabled) return runSay(text, outPath, config, signal);
 		return synthesizeLocal(text, outPath, config, signal);
 	}
-	assertEnterpriseUninspectedEgressAllowed("remote text-to-speech", [config.ttsUrl], text);
 	const res = await fetch(config.ttsUrl, {
 		method: "POST",
 		headers: {
