@@ -12,7 +12,7 @@ import {
 	sanitizeUntrustedModelOutput,
 } from "./execution-guard.ts";
 import { GuardClient, GuardClientError } from "./guard-client.ts";
-import { runQuery } from "./query.ts";
+import { runQuery, shouldEmitGuardUnavailableNotice } from "./query.ts";
 
 function fixtureGitRepo(): { cwd: string; guardHome: string } {
 	const cwd = mkdtempSync(join(tmpdir(), "exec-guard-ts-"));
@@ -408,5 +408,11 @@ describe("Execution Guard & Evidence Engine (TS <-> Go JSON-RPC 2.0)", () => {
 			rmSync(cwd, { recursive: true, force: true });
 			rmSync(guardHome, { recursive: true, force: true });
 		}
+	});
+
+	test("shouldEmitGuardUnavailableNotice suppresses stderr inside interactive TUI and quiet mode", () => {
+		expect(shouldEmitGuardUnavailableNotice({})).toBe(true);
+		expect(shouldEmitGuardUnavailableNotice({ NAKATA_QUIET: "1" })).toBe(false);
+		expect(shouldEmitGuardUnavailableNotice({ NAKATA_TUI_ACTIVE: "1" })).toBe(false);
 	});
 });

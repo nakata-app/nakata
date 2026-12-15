@@ -15,7 +15,7 @@ test("a value is not mistaken for an unknown flag", () => {
 
 test("known boolean and value flags all pass, and each value flag swallows its value", () => {
 	expect(unknownFlags([
-		"-p", "do it", "--lean", "--auto", "--max-turns", "3",
+		"-p", "do it", "--lean", "--full", "--tui2", "--auto", "--max-turns", "3",
 		"--permission-mode", "bypassPermissions", "--dangerously-skip-permissions",
 		"--best-of-n", "4", "--best-of-n-keep", "--super-agent",
 	])).toEqual([]);

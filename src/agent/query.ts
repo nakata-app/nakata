@@ -375,9 +375,15 @@ export function isEvolutionEnabled(
 
 let guardNoticeEmitted = false;
 
+export function shouldEmitGuardUnavailableNotice(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return env.NAKATA_QUIET !== "1" && env.NAKATA_TUI_ACTIVE !== "1";
+}
+
 /** One line on stderr the first time a turn runs without an installed guard binary. */
 function guardUnavailableNotice(): void {
-	if (guardNoticeEmitted || process.env.NAKATA_QUIET === "1") return;
+	if (guardNoticeEmitted || !shouldEmitGuardUnavailableNotice()) return;
 	guardNoticeEmitted = true;
 	process.stderr.write(
 		"[guard] execution guard binary not installed; running without it (set NAKATA_EXECUTION_GUARD_BIN, build guard/, or NAKATA_REQUIRE_EXECUTION_GUARD=1 to fail closed)\n",

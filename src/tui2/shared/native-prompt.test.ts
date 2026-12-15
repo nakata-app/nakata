@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import { buildCoreRegistry, buildRegistry } from "../../cli/registry-setup.ts";
 import { INITIAL_STATE, type ParsedKey, parseMultipleKeypresses } from "../../termio/parse-keypress.ts";
 import { stringWidth } from "../../termio/stringWidth.ts";
 import {
@@ -210,5 +211,13 @@ describe("StartupPicker (native ANSI)", () => {
 				learnFromHistory: false,
 			},
 		});
+	});
+
+	test("StartupPicker surface tool counts match the built registries", () => {
+		const rendered = renderStartupPicker(createStartupPickerState(false), 120).join("\n");
+		const fullCount = buildRegistry().toDefinitions().length;
+		const coreCount = buildCoreRegistry().toDefinitions().length;
+		expect(rendered).toContain(`${fullCount} tools`);
+		expect(rendered).toContain(`${coreCount} core tools`);
 	});
 });
