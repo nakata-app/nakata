@@ -249,7 +249,9 @@ export async function buildTuiRuntime(
 	// so a stealth/preview route or an unloaded model is already hot when the
 	// first real message arrives. Never blocks startup; opt out with
 	// SVELKA_NO_WARMUP=1. Skipped in lean mode (fast one-shot intent).
-	if (!lean) void warmUpModel(provider, providerConfig.model);
+	if (!lean && providerConfig.type !== "oauth") {
+		void warmUpModel(provider, providerConfig.model);
+	}
 
 	// Load settings early so plugin loading and shadow engine import can overlap
 	// with MCP startup and memory daemon checks instead of waiting sequentially.

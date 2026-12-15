@@ -43,6 +43,16 @@ describe("warmUpModel", () => {
 		expect(called).toBe(false);
 	});
 
+	test("is a no-op for oauth providers so startup never probes external CLIs", async () => {
+		let called = false;
+		await warmUpModel(
+			{ type: "oauth", completeSync: async () => ((called = true), "x") },
+			"gpt-5.6-sol",
+			{},
+		);
+		expect(called).toBe(false);
+	});
+
 	test("isWarmupDisabled honours 1/true/off, ignores empty/other", () => {
 		expect(isWarmupDisabled({ SVELKA_NO_WARMUP: "1" })).toBe(true);
 		expect(isWarmupDisabled({ SVELKA_NO_WARMUP: "true" })).toBe(true);

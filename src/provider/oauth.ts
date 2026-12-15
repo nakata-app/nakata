@@ -192,6 +192,20 @@ async function drainTail(
 	return tail.slice(-maxChars);
 }
 
+export class OAuthCliMissingError extends Error {
+	readonly retryable = false;
+	constructor(model: string, cli: "codex" | "claude") {
+		const apiHint =
+			cli === "claude"
+				? "claude-sonnet-5-5 with ANTHROPIC_API_KEY"
+				: "gpt-5.4 or gpt-5.6-luna with OPENAI_API_KEY";
+		super(
+			`OAuth model "${model}" requires the "${cli}" CLI to be installed and logged in on this machine, or switch to an API-key model (e.g. ${apiHint}) via /model or --model.`,
+		);
+		this.name = "OAuthCliMissingError";
+	}
+}
+
 export class OAuthProvider implements LLMProvider {
 	readonly type: ProviderType = "oauth";
 	readonly model: string;
@@ -200,10 +214,16 @@ export class OAuthProvider implements LLMProvider {
 	 * through the explicit vision fallback before invoking this transport. */
 	readonly capabilities: ProviderTransportCapabilities;
 	private readonly configEffort?: SvelkaEffort;
+	private readonly which: (cmd: string) => string | null;
 
-	constructor(model = "gpt-5.5", configEffort?: SvelkaEffort) {
+	constructor(
+		model = "gpt-5.5",
+		configEffort?: SvelkaEffort,
+		which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
+	) {
 		this.model = model;
 		this.configEffort = configEffort;
+		this.which = which;
 		this.capabilities = {
 			text: true,
 			images: false,
@@ -240,10 +260,12 @@ export class OAuthProvider implements LLMProvider {
 				usage: { input: 0, output: 0 },
 			};
 		} catch (error) {
+			const missingCli = error instanceof OAuthCliMissingError;
 			yield {
 				type: "error",
 				error: error instanceof Error ? error.message : String(error),
 				retryable: false,
+				...(missingCli ? { retryExhausted: true } : {}),
 			};
 		}
 	}
@@ -255,13 +277,17 @@ export class OAuthProvider implements LLMProvider {
 				return await this.runOnce(request);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				process.stderr.write(`${JSON.stringify({ type: "OAUTH_PROVIDER_ERROR", model: this.model, attempt, willRetry: attempt < retries && !request.signal?.aborted, message: message.slice(0, 600) })}\n`);
-				if (attempt >= retries || request.signal?.aborted || message.startsWith("OAuth provider aborted")) throw error;
+				const missingCli = error instanceof OAuthCliMissingError;
+				if (process.env.NAKATA_TUI_ACTIVE !== "1" && !missingCli) {
+					process.stderr.write(`${JSON.stringify({ type: "OAUTH_PROVIDER_ERROR", model: this.model, attempt, willRetry: attempt < retries && !request.signal?.aborted, message: message.slice(0, 600) })}\n`);
+				}
+				if (attempt >= retries || missingCli || request.signal?.aborted || message.startsWith("OAuth provider aborted")) throw error;
 			}
 		}
 	}
 
 	private async runClaudeCode(request: CompletionRequest, system: string, prompt: string): Promise<string> {
+		if (!this.which("claude")) throw new OAuthCliMissingError(this.model, "claude");
 		const dir = await mkdtemp(join(tmpdir(), "svelka-oauth-"));
 		const idleMs = Number(process.env.SVELKA_OAUTH_IDLE_MS) > 0 ? Number(process.env.SVELKA_OAUTH_IDLE_MS) : 60_000;
 		const totalMs = Number(process.env.SVELKA_OAUTH_TIMEOUT_MS) > 0
@@ -364,6 +390,7 @@ export class OAuthProvider implements LLMProvider {
 			? request.messages.map(useTools ? serializeMessageForTools : serializeMessage).join("\n\n")
 			: [request.systemPrompt, ...request.messages.map(serializeMessage)].join("\n\n");
 		if (viaClaudeCode) return this.runClaudeCode(request, claudeSystem, prompt);
+		if (!this.which("codex")) throw new OAuthCliMissingError(this.model, "codex");
 		const dir = await mkdtemp(join(tmpdir(), "svelka-oauth-"));
 		const output = join(dir, "reply.txt");
 		const signal = request.signal;
@@ -443,7 +470,8 @@ export class OAuthProvider implements LLMProvider {
 	}
 
 	async healthCheck(): Promise<boolean> {
-		return Bun.which("codex") !== null;
+		const cli = this.model.startsWith(CLAUDE_CODE_PREFIX) ? "claude" : "codex";
+		return this.which(cli) !== null;
 	}
 
 	async listModels(): Promise<string[]> {
