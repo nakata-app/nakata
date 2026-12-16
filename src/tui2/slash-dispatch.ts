@@ -20,7 +20,7 @@ import { modelCatalog } from "../provider/index.ts";
 import { localOllamaBase } from "../provider/vision.ts";
 import { sourceFromArg } from "../session/external-import.ts";
 import { loadSessionMeta } from "../session/meta.ts";
-import { appendMessage, listSessions } from "../session/store.ts";
+import { appendMessage, listSessions, readSession } from "../session/store.ts";
 import { loadSkills } from "../skills/index.ts";
 import { type LoraResult, startLoraBridge } from "../voice/lora.ts";
 import { copyToClipboard } from "./clipboard.ts";
@@ -299,7 +299,50 @@ export function dispatchTuiSlashCommand(text: string, deps: SlashDispatchDeps): 
 	}
 
 	if (name === "recap") {
-		deps.runRecap(args);
+		if (args.length > 0) {
+			deps.runRecap(args);
+			return true;
+		}
+		let hasCurrentMsgs = false;
+		try {
+			hasCurrentMsgs = readSession(deps.sessionId(), runtime.ctx.cwd, undefined, 1).length > 0;
+		} catch {
+			hasCurrentMsgs = false;
+		}
+		const currentOption = {
+			label: "Current session (detailed)",
+			description: hasCurrentMsgs
+				? "Full AI recap of this session (goal, completed work, issues, next steps)"
+				: "No messages in current session yet",
+		};
+		const closedOption = {
+			label: "Closed sessions (last 5)",
+			description: "Offline digest of the last 5 closed sessions (no model call)",
+		};
+		const q: QuestionPrompt = {
+			question: "What would you like to recap (or type a topic to focus on)?",
+			header: "Recap",
+			options: hasCurrentMsgs ? [currentOption, closedOption] : [closedOption, currentOption],
+			multiSelect: false,
+			allowFreeText: true,
+			skipReview: true,
+			resolve: (labels) => {
+				deps.setQuestion(null);
+				deps.setQuestionState(null);
+				const choice = labels[0]?.trim();
+				if (!choice) return;
+				if (choice === closedOption.label) {
+					deps.runRecap(["closed"]);
+				} else if (choice === currentOption.label) {
+					deps.runRecap(["now"]);
+				} else {
+					deps.runRecap([choice]);
+				}
+			},
+		};
+		deps.setQuestion(q);
+		deps.setQuestionState(createQuestionState(q));
+		requestRender();
 		return true;
 	}
 

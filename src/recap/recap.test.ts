@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildAwaySummary, formatRecapCard, isRecapCurrent, shouldRecap, RECAP_IDLE_MS } from "./recap.ts";
+import { buildAwaySummary, formatRecapCard, isRecapCurrent, shouldRecap, RECAP_IDLE_MS, RECAP_MAX_LINES } from "./recap.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 
 describe("recap", () => {
@@ -27,13 +27,36 @@ describe("recap", () => {
 		expect(out).toBe("※ recap:\nİlk satır\nİkinci satır\nüçüncü");
 	});
 
-	test("formatRecapCard caps a chatty summary at RECAP_MAX_LINES (6) non-blank lines", () => {
-		const lines = Array.from({ length: 20 }, (_, i) => `satır ${i + 1}`);
+	test("formatRecapCard caps a chatty summary at RECAP_MAX_LINES non-blank lines", () => {
+		const lines = Array.from({ length: 65 }, (_, i) => `satır ${i + 1}`);
 		const out = formatRecapCard({ summary: lines.join("\n"), lastUser: null, messageCount: 10 });
 		const body = out.slice("※ recap:\n".length).split("\n");
-		expect(body.length).toBe(6);
+		expect(body.length).toBe(RECAP_MAX_LINES);
 		expect(body[0]).toBe("satır 1");
-		expect(body[5]).toBe("satır 6");
+		expect(body[RECAP_MAX_LINES - 1]).toBe(`satır ${RECAP_MAX_LINES}`);
+	});
+
+	test("buildAwaySummary passes previousSummary and focus without stripping technical detail", async () => {
+		let capturedMessages: Array<{ type: string; content: unknown }> = [];
+		const provider: Partial<LLMProvider> = {
+			completeSync: async (request) => {
+				capturedMessages = request.messages as Array<{ type: string; content: unknown }>;
+				return "**Goal & Scope**\n- Fix `src/recap/recap.ts`.\n\n**Completed & Verified**\n- Tested.\n\n**In Progress / Open Issues**\n- None\n\n**Next Steps**\n- None";
+			},
+		};
+		const out = await buildAwaySummary(
+			[{ type: "user", content: "recap status" }],
+			provider as LLMProvider,
+			"test-model",
+			{ previousSummary: "Prior compacted work in src/tools/bash.ts", focus: "oauth flow" },
+		);
+		expect(out?.summary).toContain("src/recap/recap.ts");
+		expect(capturedMessages[0]?.type).toBe("system");
+		expect(String(capturedMessages[0]?.content)).toContain("src/tools/bash.ts");
+		const promptMsg = String(capturedMessages[capturedMessages.length - 1]?.content);
+		expect(promptMsg).toContain("**Goal & Scope**");
+		expect(promptMsg).toContain("**Completed & Verified**");
+		expect(promptMsg).toContain("Focus especially on: oauth flow");
 	});
 
 	test("formatRecapCard preserves the blank line between the two sections", () => {

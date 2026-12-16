@@ -18,7 +18,8 @@ import {
 	formatClosedSessionsCard,
 	listClosedSessionDigests,
 } from "../session/closed-digest.ts";
-import { readSession, readSessionWindow } from "../session/store.ts";
+import { readSession, readSessionWindow, resolveSessionPath } from "../session/store.ts";
+import { loadPreviousSummary, saveSavedRecap } from "../session/summary.ts";
 import { SVELKA_VERSION } from "../version.ts";
 import { buildInsightsSnapshot, refreshInsightsActivity } from "./insights-snapshot.ts";
 import {
@@ -55,6 +56,7 @@ export interface SessionOpsTurnState {
 		content: string;
 		isError: boolean;
 	}): void;
+	removeSystemRows?(prefix: string): number;
 }
 
 export interface SessionOpsControllerDeps {
@@ -307,20 +309,28 @@ export function createSessionOpsController(deps: SessionOpsControllerDeps) {
 			deps.requestRender();
 			return;
 		}
+		const rawArg = args.join(" ").trim();
+		const focus =
+			rawArg && sub !== "now" && sub !== "current" && sub !== "detailed"
+				? rawArg
+				: undefined;
 		const id = `recap-${Date.now()}`;
 		deps.setBusy(true);
 		deps.setTurnStartMs(Date.now());
-		deps.turnState.apply({ type: "tool_start", id, name: "Recap", preview: "Summarising…" });
+		deps.turnState.apply({
+			type: "tool_start",
+			id,
+			name: "Recap",
+			preview: focus ? `Summarising (${focus})…` : "Summarising session…",
+		});
 		deps.requestRender();
 		void (async () => {
 			try {
-				const messages = readSession(
-					deps.getSessionId(),
-					cwd,
-					undefined,
-					30,
-				);
-				if (messages.length === 0) {
+				const sessionId = deps.getSessionId();
+				const sessionPath = resolveSessionPath(cwd, sessionId);
+				const previousSummary = loadPreviousSummary(sessionPath);
+				const messages = readSession(sessionId, cwd, undefined, 200);
+				if (messages.length === 0 && !previousSummary.trim()) {
 					deps.turnState.apply({
 						type: "tool_finish",
 						id,
@@ -333,12 +343,29 @@ export function createSessionOpsController(deps: SessionOpsControllerDeps) {
 					messages,
 					deps.getProvider(),
 					process.env.SVELKA_RECAP_MODEL || deps.getModel(),
+					{ focus, previousSummary },
 				);
+				if (!recap) {
+					deps.turnState.apply({
+						type: "tool_finish",
+						id,
+						content: "Recap unavailable.",
+						isError: true,
+					});
+					return;
+				}
+				saveSavedRecap(sessionPath, recap.summary);
 				deps.turnState.apply({
 					type: "tool_finish",
 					id,
-					content: recap ? formatRecapCard(recap) : "Recap unavailable.",
-					isError: recap === null,
+					content: `Summarised ${recap.messageCount} message${recap.messageCount === 1 ? "" : "s"}.`,
+					isError: false,
+				});
+				deps.turnState.removeSystemRows?.("※ recap:");
+				deps.turnState.apply({
+					type: "system",
+					content: formatRecapCard(recap),
+					isError: false,
 				});
 			} catch (error) {
 				deps.turnState.apply({

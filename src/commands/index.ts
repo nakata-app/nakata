@@ -49,7 +49,7 @@ export function buildCommandRegistry(): CommandRegistry {
 	registry.register(lazyLocal({ name: "clear", description: "Clear the conversation context (interactive mode).", interactiveOnly: true }, () => import("./builtin/clear.ts").then((m) => m.clearCommand)));
 	registry.register(lazyLocal({ name: "copy", description: "Copy the last assistant response to the clipboard (interactive mode).", interactiveOnly: true }, () => import("./builtin/copy.ts").then((m) => m.copyCommand)));
 	registry.register(lazyLocal({ name: "compact", description: "Summarise & trim the conversation context (interactive mode).", interactiveOnly: true }, () => import("./builtin/compact.ts").then((m) => m.compactCommand)));
-	registry.register(lazyLocal({ name: "recap", description: "Where you left off. /recap = this session (TUI). /recap closed = last 5 closed (offline)." }, () => import("./builtin/recap.ts").then((m) => m.recapCommand)));
+	registry.register(lazyLocal({ name: "recap", description: "Where you left off. /recap opens options; /recap now | closed | <focus>." }, () => import("./builtin/recap.ts").then((m) => m.recapCommand)));
 	registry.register(lazyLocal({ name: "exit", description: "Exit the session." }, () => import("./builtin/exit.ts").then((m) => m.exitCommand)));
 	registry.register(lazyLocal({ name: "login", description: "Authenticate with a configured inference gateway (OAuth 2.0 + PKCE)." }, () => import("./builtin/login.ts").then((m) => m.loginCommand)));
 	registry.register(lazyLocal({ name: "logout", description: "Clear stored authentication tokens." }, () => import("./builtin/logout.ts").then((m) => m.logoutCommand)));

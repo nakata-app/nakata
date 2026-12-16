@@ -421,13 +421,20 @@ function renderPickerPreviewLines(
 	if (sel.recap && out.length + 2 < maxRows) {
 		push("");
 		push(previewSectionHeader("Summary", theme));
+		const summaryBudget = Math.max(4, Math.min(12, maxRows - out.length - 4));
 		const recapLines: string[] = [];
 		for (const part of sel.recap.split("\n")) {
-			recapLines.push(...wrapWords(part, Math.max(8, detailW - 2), 3));
-			if (recapLines.length >= 3) break;
+			if (!part.trim()) {
+				if (recapLines.length > 0 && recapLines[recapLines.length - 1] !== "") {
+					recapLines.push("");
+				}
+				continue;
+			}
+			recapLines.push(...wrapWords(part, Math.max(8, detailW - 2), summaryBudget));
+			if (recapLines.length >= summaryBudget) break;
 		}
-		for (const line of recapLines.slice(0, 3)) {
-			push(`  ${paintFg(line, theme.textPrimary)}`);
+		for (const line of recapLines.slice(0, summaryBudget)) {
+			push(line ? `  ${paintFg(line, theme.textPrimary)}` : "");
 		}
 	} else if (workState && workState.length > 0 && out.length + 2 < maxRows) {
 		push("");
@@ -921,8 +928,20 @@ export function renderTui3SessionPanel(
 			if (d.recap && detailLines.length + 2 < bodyH) {
 				pushD("");
 				pushD(previewSectionHeader("Summary", theme));
-				for (const line of wrapWords(d.recap, Math.max(8, detailW - 2), 3)) {
-					pushD(`  ${paintFg(line, theme.textPrimary)}`);
+				const summaryBudget = Math.max(4, Math.min(12, bodyH - detailLines.length - 4));
+				const recapLines: string[] = [];
+				for (const part of d.recap.split("\n")) {
+					if (!part.trim()) {
+						if (recapLines.length > 0 && recapLines[recapLines.length - 1] !== "") {
+							recapLines.push("");
+						}
+						continue;
+					}
+					recapLines.push(...wrapWords(part, Math.max(8, detailW - 2), summaryBudget));
+					if (recapLines.length >= summaryBudget) break;
+				}
+				for (const line of recapLines.slice(0, summaryBudget)) {
+					pushD(line ? `  ${paintFg(line, theme.textPrimary)}` : "");
 				}
 			}
 			if (d.firstContent && detailLines.length + 2 < bodyH) {

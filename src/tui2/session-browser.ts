@@ -14,7 +14,7 @@ import {
 	readSessionWindowAsync,
 	resolveSessionPath,
 } from "../session/store.ts";
-import { loadPreviousSummary } from "../session/summary.ts";
+import { loadPreviousSummary, loadSavedRecap } from "../session/summary.ts";
 import { sessionAge, sessionStamp } from "./session-format.ts";
 import {
 	activeSessionPickerList,
@@ -371,7 +371,10 @@ export function loadSessionPickerDetail(sp: SessionPickerView, deps: SessionBrow
 			typeof m.content === "string" &&
 			m.content.trim(),
 		);
-		const savedSummary = loadPreviousSummary(resolveSessionPath(rowCwd, sel.id)).trim();
+		const sessionFile = resolveSessionPath(rowCwd, sel.id);
+		const savedSummary = (
+			loadSavedRecap(sessionFile) || loadPreviousSummary(sessionFile)
+		).trim();
 		sel.messages = msgs.length;
 		sel.messagesTruncated = window.truncated;
 		sel.lastContent =
@@ -386,7 +389,7 @@ export function loadSessionPickerDetail(sp: SessionPickerView, deps: SessionBrow
 			]
 				.filter(Boolean)
 				.join("\n")
-		).slice(0, 1200);
+		).slice(0, 2400);
 		sel.detailLoaded = true;
 		sel.detailLoading = false;
 		deps.requestRender();
@@ -426,7 +429,10 @@ export function loadSessionPanelDetail(sp: SessionPanelView, deps: SessionBrowse
 		const lastContent = lastMessage && typeof lastMessage.content === "string"
 			? lastMessage.content.trim()
 			: "";
-		const savedSummary = loadPreviousSummary(resolveSessionPath(cwd, sel.id)).trim();
+		const sessionFile = resolveSessionPath(cwd, sel.id);
+		const savedSummary = (
+			loadSavedRecap(sessionFile) || loadPreviousSummary(sessionFile)
+		).trim();
 		const recap = savedSummary || [
 			digest.lastUser ? `Last request: ${clipText(digest.lastUser, 220)}` : "",
 			digest.lastAssistant ? `Last reply: ${clipText(digest.lastAssistant, 220)}` : "",
@@ -447,7 +453,7 @@ export function loadSessionPanelDetail(sp: SessionPanelView, deps: SessionBrowse
 			title: meta.title,
 			firstContent: firstContent.slice(0, 500),
 			lastContent: lastContent.slice(0, 500),
-			recap: recap.slice(0, 1200),
+			recap: recap.slice(0, 2400),
 			openedAt: sel.createdAt,
 			closedAt: sel.closedAt,
 			lastSeenAt: sel.mtimeMs,

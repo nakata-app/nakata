@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LLMProvider } from "../provider/provider.ts";
-import { appendMessage, createSession } from "../session/store.ts";
+import { appendMessage, createSession, resolveSessionPath } from "../session/store.ts";
+import { loadSavedRecap } from "../session/summary.ts";
 import {
 	createSessionOpsController,
 	isCompactCommand,
@@ -247,7 +248,8 @@ describe("createSessionOpsController", () => {
 		expect(state.busy).toBe(false);
 	});
 
-	test("runRecap formats provider summary on success", async () => {
+	test("runRecap formats provider summary as a system card, removes stale recap rows, and persists recap", async () => {
+		const removedPrefixes: string[] = [];
 		const okProvider: LLMProvider = {
 			type: "anthropic",
 			model: "claude-sonnet-4-5",
@@ -255,7 +257,7 @@ describe("createSessionOpsController", () => {
 				/* unused by recap */
 			},
 			async completeSync() {
-				return "1) Devam edilen iş\n- Test akışı tamamlandı.\n\n2) Sıradaki adım\n- Yok";
+				return "**Goal & Scope**\n- Test akışı tamamlandı.";
 			},
 			async healthCheck() {
 				return true;
@@ -264,17 +266,36 @@ describe("createSessionOpsController", () => {
 				return ["claude-sonnet-4-5"];
 			},
 		};
-		const { session, ctl, state } = makeHarness({ getProvider: () => okProvider });
+		const { cwd, session, ctl, state } = makeHarness({
+			getProvider: () => okProvider,
+			turnState: {
+				apply: (event) => {
+					state.events.push(event);
+				},
+				removeSystemRows: (prefix) => {
+					removedPrefixes.push(prefix);
+					return 0;
+				},
+			},
+		});
 		appendMessage(session, { type: "user", content: "durum nedir" });
 
 		ctl.runRecap([]);
-		await waitUntil(() => !state.busy && state.events.length >= 2);
+		await waitUntil(() => !state.busy && state.events.length >= 3);
 		expect(state.events[1]).toMatchObject({
 			type: "tool_finish",
+			content: "Summarised 1 message.",
 			isError: false,
 		});
-		const finish = state.events[1] as { content: string };
-		expect(finish.content).toContain("Test akışı tamamlandı.");
+		expect(removedPrefixes).toEqual(["※ recap:"]);
+		expect(state.events[2]).toMatchObject({
+			type: "system",
+			isError: false,
+		});
+		const sys = state.events[2] as { content: string };
+		expect(sys.content).toStartWith("※ recap:\n");
+		expect(sys.content).toContain("Test akışı tamamlandı.");
+		expect(loadSavedRecap(resolveSessionPath(cwd, session.id))).toContain("Test akışı tamamlandı.");
 	});
 
 	test("openInsights immediately builds and mounts an InsightsPanelView for the requested tab", () => {

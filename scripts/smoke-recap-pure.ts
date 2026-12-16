@@ -6,6 +6,7 @@ import type { AwaySummary } from "../src/recap/recap.ts";
 import {
 	formatRecapCard,
 	RECAP_IDLE_MS,
+	RECAP_MAX_LINES,
 	RECAP_RECENT,
 	shouldRecap,
 } from "../src/recap/recap.ts";
@@ -75,16 +76,16 @@ ok("formatRecapCard: no quoted last message", !card.includes("> "));
 ok("formatRecapCard: no raw count", !/\(\d+\)/.test(card));
 
 // ── 4. formatRecapCard line cap ───────────────────────────────────────────────
+const totalChatty = RECAP_MAX_LINES + 12;
 const chatty: AwaySummary = {
-	summary: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n"),
+	summary: Array.from({ length: totalChatty }, (_, i) => `line ${i + 1}`).join("\n"),
 	lastUser: null,
-	messageCount: 20,
+	messageCount: totalChatty,
 };
 const capped = formatRecapCard(chatty);
-// RECAP_MAX_LINES is 6 non-blank lines (two numbered section titles + up to
-// 2 bullets each), so header + 6 body lines = 7 lines.
-ok("formatRecapCard: caps body at 6 lines", capped.split("\n").length === 7);
-ok("formatRecapCard: keeps the first 6 body lines", capped.endsWith("line 6"));
+// Header + RECAP_MAX_LINES non-blank body lines.
+ok(`formatRecapCard: caps body at ${RECAP_MAX_LINES} lines`, capped.split("\n").length === RECAP_MAX_LINES + 1);
+ok(`formatRecapCard: keeps the first ${RECAP_MAX_LINES} body lines`, capped.endsWith(`line ${RECAP_MAX_LINES}`));
 
 // ── summary ───────────────────────────────────────────────────────────────────
 console.log(`\n${passed} passed, ${failed} failed`);

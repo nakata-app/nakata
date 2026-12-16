@@ -17,7 +17,7 @@ export { isReadOnlyBashCommand } from "./shell-classifier.ts";
 
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { posix } from "node:path";
+import { posix, resolve } from "node:path";
 
 import { classifyAutoModeDecision, toSlash, isAbsSlash } from "./auto-mode.ts";
 import { askPatternMatches } from "./ask-patterns.ts";
@@ -26,8 +26,8 @@ import {
 	commandAllowedByRuleUnion,
 	commandMatchesRuleForBehavior,
 	globMatch,
-
-
+	isNormalizedGitCommand,
+	splitCommand,
 } from "./shell-rules.ts";
 import type {
 	PermissionBehavior,
@@ -47,6 +47,23 @@ import type {
 function bashCommand(input: unknown): string {
 	const cmd = (input as { command?: unknown } | null)?.command;
 	return typeof cmd === "string" ? cmd : "";
+}
+
+/** Resolve an explicit Bash `cwd` when it targets a different directory than `ctxCwd`. */
+function bashCustomCwd(input: unknown, ctxCwd: string): string | undefined {
+	const raw = (input as { cwd?: unknown } | null)?.cwd;
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	const resolved = resolve(ctxCwd, trimmed);
+	return resolved !== resolve(ctxCwd) ? resolved : undefined;
+}
+
+function bashTouchesGit(command: string): boolean {
+	return (
+		isNormalizedGitCommand(command) ||
+		splitCommand(command).some((sub) => isNormalizedGitCommand(sub))
+	);
 }
 
 /** Extract the file path from a file-tool's input. */
@@ -693,6 +710,9 @@ export function checkPermission(
 			}
 		}
 
+		const customCwd = bashCustomCwd(input, ctx.cwd);
+		const customCwdGit = customCwd !== undefined && bashTouchesGit(command);
+
 		if (allowContentRules.length > 0) {
 			// Whole-tool Bash ("Bash" / "Bash(*)" → content "*"): after deny/ask
 			// above, allow every command except heredoc / command-substitution
@@ -703,20 +723,24 @@ export function checkPermission(
 				if (!guard) return { behavior: "allow", reason: "shellRule allow: *" };
 				shellGuardNote = ` Bash is on your allow list, but this command uses ${guard}, which always asks.`;
 			}
-			// Single-command allow
-			for (const content of allowContentRules) {
-				if (commandMatchesRuleForBehavior(content, command, "allow")) {
-					return { behavior: "allow", reason: `shellRule allow: ${content}` };
+			// Mirrors `cd + git` protection: changing working directory via `cwd` + `git` requires
+			// explicit approval unless covered by whole-tool Bash(*).
+			if (!customCwdGit) {
+				// Single-command allow
+				for (const content of allowContentRules) {
+					if (commandMatchesRuleForBehavior(content, command, "allow")) {
+						return { behavior: "allow", reason: `shellRule allow: ${content}` };
+					}
 				}
-			}
-			// Compound allow union: EVERY subcommand must be covered
-			if (commandAllowedByRuleUnion(allowContentRules, command, isReadOnlyBashCommand, ctx.cwd)) {
-				return { behavior: "allow", reason: "shellRule union allow" };
+				// Compound allow union: EVERY subcommand must be covered
+				if (commandAllowedByRuleUnion(allowContentRules, command, isReadOnlyBashCommand, ctx.cwd)) {
+					return { behavior: "allow", reason: "shellRule union allow" };
+				}
 			}
 		}
 
 		// Read-only bash commands auto-approve (single non-meta commands).
-		if (isReadOnlyBashCommand(command)) {
+		if (!customCwdGit && isReadOnlyBashCommand(command)) {
 			return { behavior: "allow", reason: "read-only bash command" };
 		}
 		// Compound of only read-only subcommands (e.g. `cd $cwd && ls | head`).
@@ -725,6 +749,7 @@ export function checkPermission(
 		// allow-content list + isReadOnly preapprove covers each split sub;
 		// heredoc/$()/multi-cd/cd+git guards still force ask.
 		if (
+			!customCwdGit &&
 			commandAllowedByRuleUnion(
 				[],
 				command,

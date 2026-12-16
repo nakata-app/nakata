@@ -2790,4 +2790,21 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(statsModels).toContain("Favorite model");
 		expect(statsModels).toContain("claude-opus-4-6");
 	});
+
+	test("renders ※ recap: system cards with Markdown body and left rail header", () => {
+		const svelka = getTui3Theme("svelka");
+		const lines = renderTui3Row(
+			makeRow({
+				id: "recap-1",
+				kind: "system",
+				content: "※ recap:\n**Goal & Scope**\n- Fix `src/recap/recap.ts` flow.",
+			}),
+			88,
+			svelka,
+		);
+		const plain = stripVTControlCharacters(lines.join("\n"));
+		expect(plain).toContain("▎  ※ Recap");
+		expect(plain).toContain("Goal & Scope");
+		expect(plain).toContain("src/recap/recap.ts");
+	});
 });

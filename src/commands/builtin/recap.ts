@@ -4,14 +4,15 @@ import {
 	listClosedSessionDigests,
 } from "../../session/closed-digest.ts";
 
-// /recap (no args): small model call for current session — TUI intercept.
+// /recap (no args): opens an interactive chooser in the TUI (current vs closed vs focus).
+// /recap now | /recap <focus>: detailed model recap of the current session (TUI).
 // /recap closed: offline digests of the last 5 closed sessions — works here
 // too (headless + TUI), because it only reads JSONL and never hits the model.
 export const recapCommand: LocalCommand = {
 	type: "local",
 	name: "recap",
 	description:
-		"Where you left off. /recap = this session (TUI). /recap closed = last 5 closed (offline).",
+		"Where you left off. /recap opens options; /recap now | closed | <focus>.",
 	// Not interactiveOnly: /recap closed is useful in headless after a crash.
 	async execute(input, ctx) {
 		const sub = (input.args[0] ?? "").toLowerCase();
@@ -29,9 +30,9 @@ export const recapCommand: LocalCommand = {
 		}
 		return {
 			content:
-				"/recap (current session) needs the interactive TUI (small model call). " +
-				"In headless use /recap closed for offline digests of the last 5 closed sessions. " +
-				"On connection drop the TUI also prints that card automatically.",
+				"/recap (current session) needs the interactive TUI (model call). " +
+				"In the TUI use /recap to choose, /recap now, or /recap <focus>. " +
+				"In headless use /recap closed for offline digests of the last 5 closed sessions.",
 		};
 	},
 };

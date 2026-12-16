@@ -204,7 +204,6 @@ describe("dispatchTuiSlashCommand", () => {
 			loadSessionPickerDetail: () => {},
 			loadSessionDetail: () => {},
 			openInsights: () => {},
-			wizardMouseEnter: () => {},
 			refreshWirePresence: () => {},
 			getWireAgents: () => [],
 			getWireDockOpen: () => false,
@@ -262,5 +261,143 @@ describe("dispatchTuiSlashCommand", () => {
 		expect(dispatchTuiSlashCommand("/answer", baseDeps)).toBe(true);
 		expect(turnState.snapshot().rows.at(-1)?.status).toBe("error");
 		expect(renders).toBe(4);
+	});
+
+	test("/recap opens an interactive chooser when invoked without arguments and dispatches direct args immediately", () => {
+		const { turnState, runtime, runTurnDeps } = stubTurnEnv();
+		const recapCalls: string[][] = [];
+		type PromptArg = NonNullable<Parameters<Parameters<typeof dispatchTuiSlashCommand>[1]["setQuestion"]>[0]>;
+		const askedList: PromptArg[] = [];
+		let questionStates = 0;
+		const editState: ComposerEditState = {
+			vimMode: "insert",
+			vimOperator: null,
+			undoStack: [],
+			redoStack: [],
+			killRing: null,
+		};
+		const modelCtl = createModelController({
+			runtime,
+			turnState,
+			runTurnDeps,
+			getEffort: () => "medium",
+			setEffort: () => {},
+			getModelPicker: () => null,
+			getModelPanel: () => null,
+			requestRender: () => {},
+		});
+		const sessionCtl = createSessionLifecycleController({
+			runtime,
+			turnState,
+			runTurnDeps,
+			closeOverlaysForConflict: () => {},
+			setSessionConflict: () => {},
+			getSessionConflict: () => null,
+			setContextTokens: () => {},
+			getSessionTabsOpen: () => false,
+			getSessionTabsCache: () => [],
+			setSessionTabsCache: () => {},
+			setSessionTabsSessionId: () => {},
+			resetViewStateForSessionSwap: () => {},
+			requestRender: () => {},
+		});
+
+		const deps: Parameters<typeof dispatchTuiSlashCommand>[1] = {
+			runtime,
+			turnState,
+			loopCtl: { configureLoop: () => {}, activeGoal: () => null, goalPaused: () => false, clearGoal: () => null, setGoalPaused: () => {} } as unknown as Parameters<typeof dispatchTuiSlashCommand>[1]["loopCtl"],
+			modelCtl,
+			sessionCtl,
+			sessionBrowser: {
+				getCwd: () => runtime.ctx.cwd,
+				requestRender: () => {},
+				isCurrentPicker: () => false,
+				isCurrentPanel: () => false,
+			},
+			editState,
+			themeNames: () => ["graphite"],
+			loadedThemeName: () => "graphite",
+			getEffort: () => "medium",
+			getMouseMode: () => "select" as const,
+			applyMouseMode: () => {},
+			applyTheme: () => {},
+			sessionId: () => "sess-recap-test",
+			isBusy: () => false,
+			setBusy: () => {},
+			isPttBusy: () => false,
+			pttCancelRecording: () => {},
+			submit: () => {},
+			delegateTerminal: async () => {},
+			startBtw: () => {},
+			runManualCompact: () => {},
+			runRecap: (args) => recapCalls.push(args),
+			openSwarmInspector: () => {},
+			openSessionPicker: () => {},
+			loadSessionPickerDetail: () => {},
+			loadSessionDetail: () => {},
+			openInsights: () => {},
+			refreshWirePresence: () => {},
+			getWireAgents: () => [],
+			getWireDockOpen: () => false,
+			setWireDockOpen: () => {},
+			setHoveredWirePeerId: () => {},
+			setWirePicker: () => {},
+			getSessionTabsOpen: () => false,
+			setSessionTabsOpen: () => {},
+			setHoveredSessionTabId: () => {},
+			setLastSessionTabsHitMap: () => {},
+			getVimEnabled: () => false,
+			setVimEnabled: () => {},
+			setAnswerOverlay: () => {},
+			getQuestion: () => askedList.at(-1) ?? null,
+			setQuestion: (q) => {
+				if (q) askedList.push(q);
+			},
+			setQuestionState: (qs) => {
+				if (qs) questionStates += 1;
+			},
+			getPendingScheduleWhen: () => null,
+			setPendingScheduleWhen: () => {},
+			setPendingCothinkModel: () => {},
+			setModelPicker: () => {},
+			setModelPanel: () => {},
+			setThemePicker: () => {},
+			setEffortPicker: () => {},
+			setSkillPicker: () => {},
+			setHelpPanel: () => {},
+			setDiffViewer: () => {},
+			getSessionPicker: () => null,
+			getSessionPanel: () => null,
+			setSessionPanel: () => {},
+			getVoiceInputEnabled: () => false,
+			setVoiceInputEnabled: () => {},
+			getLoraBridge: () => null,
+			setLoraBridge: () => {},
+			setLoraPending: () => {},
+			voiceOutRef: { current: false },
+			requestRender: () => {},
+		};
+
+		expect(dispatchTuiSlashCommand("/recap", deps)).toBe(true);
+		expect(recapCalls).toEqual([]);
+		expect(askedList).toHaveLength(1);
+		const qPrompt = askedList[0]!;
+		expect(qPrompt.header).toBe("Recap");
+		expect(questionStates).toBe(1);
+
+		qPrompt.resolve(["Closed sessions (last 5)"]);
+		qPrompt.resolve(["Current session (detailed)"]);
+		qPrompt.resolve(["oauth startup bug"]);
+		expect(recapCalls).toEqual([["closed"], ["now"], ["oauth startup bug"]]);
+
+		expect(dispatchTuiSlashCommand("/recap closed", deps)).toBe(true);
+		expect(dispatchTuiSlashCommand("/recap now", deps)).toBe(true);
+		expect(recapCalls).toEqual([
+			["closed"],
+			["now"],
+			["oauth startup bug"],
+			["closed"],
+			["now"],
+		]);
 	});
 });

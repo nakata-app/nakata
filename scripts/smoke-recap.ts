@@ -63,10 +63,11 @@ async function main(): Promise<void> {
 		check("buildAwaySummary throws on model failure (e.g. no balance)", thrown !== null && thrown.includes("402 no balance") && thrown.includes("(m)"));
 	}
 
-	// last-RECAP_RECENT selection (40 messages -> only 30 summarised)
+	// last-RECAP_RECENT selection (more than RECAP_RECENT -> only RECAP_RECENT summarised)
 	{
+		const total = RECAP_RECENT + 10;
 		const many: ConversationMessage[] = [];
-		for (let i = 0; i < 40; i++) many.push(i === 38 ? user("LATE_USER") : asst(`m${i}`));
+		for (let i = 0; i < total; i++) many.push(i === total - 2 ? user("LATE_USER") : asst(`m${i}`));
 		const r = await buildAwaySummary(many, mock("ok"), "m");
 		check("buildAwaySummary summarises only the last RECAP_RECENT", r?.messageCount === RECAP_RECENT);
 		check("buildAwaySummary lastUser comes from the recent window", r?.lastUser === "LATE_USER");

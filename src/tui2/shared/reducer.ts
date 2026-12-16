@@ -296,8 +296,11 @@ export function toolPreview(name: string, input: unknown): string {
 			return str("file_path") ?? "";
 		case "NotebookEdit":
 			return str("notebook_path") ?? "";
-		case "Bash":
-			return str("command") ?? "";
+		case "Bash": {
+			const cmd = str("command") ?? "";
+			const cwd = str("cwd")?.trim();
+			return cwd && cmd ? `${cmd} (in ${cwd})` : cmd;
+		}
 		case "Grep":
 		case "Glob":
 			return str("pattern") ?? "";

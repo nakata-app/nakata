@@ -14,8 +14,8 @@ import type { ConversationMessage } from "../types/core.ts";
 /** Idle threshold before an away-summary fires (10 minutes). */
 export const RECAP_IDLE_MS = 10 * 60 * 1000;
 /** How many of the most recent messages get summarised. */
-export const RECAP_RECENT = 30;
-const RECAP_MAX_TOKENS = 2048;
+export const RECAP_RECENT = 120;
+const RECAP_MAX_TOKENS = 4096;
 
 export interface AwaySummary {
 	/** The model's "where you left off" recap text. */
@@ -56,42 +56,53 @@ export function isRecapCurrent(
 }
 
 const RECAP_SYSTEM =
-	"You write a very short 'where you left off' recap for a user returning to a coding session.";
+	"You write thorough, concrete 'where you left off' technical recaps for a developer returning to a coding session.";
 
-const RECAP_PROMPT = `The user stepped away from a coding session and is coming back. Write a SHORT recap so they can resume instantly.
+function buildRecapPrompt(focus?: string): string {
+	const focusLine = focus?.trim()
+		? `\n- Focus especially on: ${focus.trim()}`
+		: "";
+	return `The user wants a complete, resume-ready recap of this coding session based STRICTLY on the conversation and any earlier summary above.
 
-Based STRICTLY on the conversation above, produce a concise recap:
-- Format the recap as two numbered sections titled exactly "1) Devam edilen iş" and "2) Sıradaki adım".
-- Put ONE blank line before each section title. Never use "#" headings.
-- Under each section title, write 1 or 2 bullet lines beginning with "- ". Each bullet is one short plain sentence, at most 15 words.
-- No file paths, commit hashes, test counts or code identifiers unless the user cannot act without them.
-- "2) Sıradaki adım" lists only work that is still NOT done at the end of the conversation. Drop anything the conversation shows as finished. If nothing is left, write "- Yok".
-- Respond in the SAME language the user was writing in.
+Produce a detailed, factual recap structured with these four bold section headers separated by one blank line:
+**Goal & Scope**
+**Completed & Verified**
+**In Progress / Open Issues**
+**Next Steps**
 
-Do not invent progress. If uncertain, say so. Do not use code fences or a separate recap title.`;
+Rules:
+- Under each section header, write concise "- " bullet points with specific technical facts (exact file paths, symbols, commands, versions, errors, and observed test/verification counts) whenever present in the conversation.
+- Distinguish clearly between work that was implemented/verified and work still pending or blocked; write "- None" under Next Steps if nothing remains.
+- Include only facts directly supported by the session; never invent progress, test results, or file paths.
+- Respond in the language the user has been writing in (default to English if mixed or unclear).${focusLine}
+- Do not add a separate outer title or wrap the whole recap in a fenced code block.`;
+}
 
 /**
- * Summarise the last RECAP_RECENT messages into an away-summary via the injected
- * provider (a small/cheap model is appropriate, the caller chooses `model`, e.g.
- * deepseek-flash). Returns null on empty history; model failures throw
- * (with the model id in the message) so the caller can surface the cause —
- * the idle path catches and drops them, the explicit /recap path shows them.
+ * Summarise recent session messages (and an optional compacted prior summary)
+ * into a detailed away-summary via the injected provider. Returns null on empty
+ * history; model failures throw (with the model id in the message) so callers
+ * can surface the cause.
  */
 export async function buildAwaySummary(
 	messages: ConversationMessage[],
 	provider: LLMProvider,
 	model: string,
-	options: { signal?: AbortSignal } = {},
+	options: { signal?: AbortSignal; focus?: string; previousSummary?: string } = {},
 ): Promise<AwaySummary | null> {
 	options.signal?.throwIfAborted();
-	if (messages.length === 0) return null;
+	const priorSummary = options.previousSummary?.trim();
+	if (messages.length === 0 && !priorSummary) return null;
 	const recent = messages.slice(-RECAP_RECENT);
 	const lastUser =
 		[...recent].reverse().find((m) => m.type === "user")?.content ?? null;
 
 	const summaryInput: ConversationMessage[] = [
+		...(priorSummary
+			? [{ type: "system" as const, content: `Earlier session context summary:\n${priorSummary}` }]
+			: []),
 		...recent,
-		{ type: "user", content: RECAP_PROMPT },
+		{ type: "user", content: buildRecapPrompt(options.focus) },
 	];
 
 	let raw: string;
@@ -120,15 +131,12 @@ export async function buildAwaySummary(
 	return { summary, lastUser, messageCount: recent.length };
 }
 
-/** Pure: render the away-summary as a recap card. The summary is already in
- *  the user's language: two numbered sections separated by a blank line.
+/** Pure: render the away-summary as a recap card.
  *  The "※ recap:" prefix is what the transcript section-card renderer keys on
- *  to draw the divider and the multiline body. Blank lines are PRESERVED
- *  (they are the paragraph break between the sections); only runs of blanks
- *  collapse to one. Capped at RECAP_MAX_LINES non-blank lines as a safety
- *  band so a chatty model can never flood the card: 2 section titles + up to
- *  2 bullets each, as the prompt asks. */
-const RECAP_MAX_LINES = 6;
+ *  to draw the card container and multiline Markdown body. Blank lines are
+ *  PRESERVED as section breaks; runs of blanks collapse to one. Capped at
+ *  RECAP_MAX_LINES non-blank lines as a safety bound against runaway output. */
+export const RECAP_MAX_LINES = 48;
 export function formatRecapCard(s: AwaySummary): string {
 	const lines: string[] = [];
 	let content = 0;

@@ -6,7 +6,8 @@
 // transcripts of the last N closed sessions (excluding the live one).
 
 import type { ConversationMessage } from "../types/core.ts";
-import { listSessions, readSession } from "./store.ts";
+import { listSessions, readSession, resolveSessionPath } from "./store.ts";
+import { loadPreviousSummary, loadSavedRecap } from "./summary.ts";
 import { loadSessionMeta } from "./meta.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 
@@ -18,6 +19,7 @@ export interface SessionDigest {
 	id: string;
 	mtimeMs: number;
 	title?: string;
+	recap?: string;
 	messageCount: number;
 	userCount: number;
 	firstUser: string | null;
@@ -160,10 +162,13 @@ export function listClosedSessionDigests(
 		const msgs = readSession(s.id, cwd, home) as ConversationMessage[];
 		const body = digestMessages(msgs);
 		const title = loadSessionMeta(cwd, s.id, home).title;
+		const spath = resolveSessionPath(cwd, s.id, home);
+		const recap = (loadSavedRecap(spath) || loadPreviousSummary(spath)).trim() || undefined;
 		const entry: SessionDigest = {
 			id: s.id,
 			mtimeMs: s.mtimeMs,
 			title,
+			recap,
 			...body,
 		};
 		if (body.userCount >= minUser) digests.push(entry);
@@ -189,10 +194,13 @@ export function listClosedSessionDigests(
 			const msgs = readSession(s.id, cwd, home) as ConversationMessage[];
 			const body = digestMessages(msgs);
 			const title = loadSessionMeta(cwd, s.id, home).title;
+			const spath = resolveSessionPath(cwd, s.id, home);
+			const recap = (loadSavedRecap(spath) || loadPreviousSummary(spath)).trim() || undefined;
 			digests.push({
 				id: s.id,
 				mtimeMs: s.mtimeMs,
 				title,
+				recap,
 				...body,
 			});
 		}
@@ -216,17 +224,21 @@ export function formatClosedSessionsCard(
 			.toISOString()
 			.replace("T", " ")
 			.slice(0, 16);
-		const label = d.title ? clipText(d.title, 40) : d.id.slice(0, 8);
+		const label = d.title ? clipText(d.title, 48) : d.id.slice(0, 8);
 		lines.push(
 			`[${i + 1}] ${label}  ${when}  (${d.messageCount} msgs, ${d.userCount} user)`,
 		);
-		if (d.firstUser) lines.push(`  first: ${clipText(d.firstUser)}`);
-		if (d.lastUser && d.lastUser !== d.firstUser) {
-			lines.push(`  last:  ${clipText(d.lastUser)}`);
-		} else if (d.lastUser && d.firstUser === d.lastUser) {
-			// single-turn session: still show last for clarity when first already shown
+		if (d.recap) {
+			for (const rLine of d.recap.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 6)) {
+				lines.push(`  ${clipText(rLine, 220)}`);
+			}
+		} else {
+			if (d.firstUser) lines.push(`  first: ${clipText(d.firstUser, 220)}`);
+			if (d.lastUser && d.lastUser !== d.firstUser) {
+				lines.push(`  last:  ${clipText(d.lastUser, 220)}`);
+			}
+			if (d.lastAssistant) lines.push(`  reply: ${clipText(d.lastAssistant, 220)}`);
 		}
-		if (d.lastAssistant) lines.push(`  reply: ${clipText(d.lastAssistant)}`);
 		lines.push(`  resume: /resume ${d.id.slice(0, 8)}`);
 		lines.push("");
 	});

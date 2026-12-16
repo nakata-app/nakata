@@ -1,6 +1,6 @@
 {
   "name": "nakata-cli",
-  "version": "0.1.37",
+  "version": "0.1.38",
   "bin": {
     "nakata": "cli-wrapper.cjs",
     "svelka": "cli-wrapper.cjs"
@@ -14,11 +14,11 @@
     "postinstall": "node install.cjs"
   },
   "optionalDependencies": {
-    "nakata-darwin-arm64": "0.1.37",
-    "nakata-darwin-x64": "0.1.37",
-    "nakata-linux-x64": "0.1.37",
-    "nakata-linux-arm64": "0.1.37",
-    "nakata-win32-x64": "0.1.37",
+    "nakata-darwin-arm64": "0.1.38",
+    "nakata-darwin-x64": "0.1.38",
+    "nakata-linux-x64": "0.1.38",
+    "nakata-linux-arm64": "0.1.38",
+    "nakata-win32-x64": "0.1.38",
     "wire-darwin-arm64": "0.1.1",
     "wire-darwin-x64": "0.1.0",
     "wire-linux-x64": "0.1.0",

@@ -5,4 +5,4 @@
 // are kept in sync by scripts/sync-version.ts: bump this constant, then run
 // `bun run scripts/sync-version.ts --write`. test-all runs it in --check mode,
 // so any future drift fails the suite instead of shipping silently.
-export const SVELKA_VERSION = "0.1.37";
+export const SVELKA_VERSION = "0.1.38";

@@ -6,6 +6,8 @@
 //   • live partial output streaming & mid-flight detach to bg-process.ts
 //   • cooperative AbortSignal & backgroundSignal listener cleanup on settle
 import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { SandboxSpec } from "../sandbox/index.ts";
 import { adoptBackground, spawnBackground } from "./bg-process.ts";
@@ -298,6 +300,12 @@ const INPUT_SCHEMA: Record<string, unknown> = {
 			type: "string",
 			description: "The shell command to execute.",
 		},
+		cwd: {
+			type: "string",
+			description:
+				"Optional working directory for the command (relative to the session working directory or absolute). " +
+				"Defaults to the session working directory. Use this parameter instead of chaining 'cd <dir> && ...'.",
+		},
 		description: {
 			type: "string",
 			description:
@@ -326,12 +334,14 @@ export const bashTool: Tool = {
 	name: "Bash",
 	description:
 		"Executes a shell command in the session working directory (PowerShell on " +
-		"Windows, Bash on macOS/Linux). Returns combined " +
+		"Windows, Bash on macOS/Linux) unless `cwd` is passed. Returns combined " +
 		"stdout+stderr. Output is capped at 30 000 chars (head+tail kept). On failure " +
 		"the exit code is prepended to the output and isError is set. Use for file " +
 		"operations, running scripts, building, testing, git, etc. Always include a " +
-		"description of what the command does. Each call starts in the session " +
-		"working directory; cd does not persist between calls. Keep build/test " +
+		"description of what the command does. Calls already start in the session " +
+		"working directory: never prepend `cd <working_directory> &&` or `cd . &&`, " +
+		"and prefer `cwd`, relative paths, or tool flags (e.g. `git -C <dir>`) over " +
+		"chaining `cd ... && ...`. Keep build/test " +
 		"output streaming instead of piping it to tail, which hides progress until " +
 		"the process exits. Run independent checks separately so a timeout identifies " +
 		"which command stalled.",
@@ -347,6 +357,29 @@ export const bashTool: Tool = {
 			typeof input.command === "string" ? input.command.trim() : "";
 		if (!command) {
 			return { content: "No command provided.", isError: true };
+		}
+		if (input.cwd !== undefined && typeof input.cwd !== "string") {
+			return {
+				content: "Invalid cwd: expected a directory path string.",
+				isError: true,
+			};
+		}
+		const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
+		const targetCwd = rawCwd ? resolve(ctx.cwd, rawCwd) : ctx.cwd;
+		if (rawCwd) {
+			try {
+				if (!statSync(targetCwd).isDirectory()) {
+					return {
+						content: `Working directory is not a directory: ${targetCwd}`,
+						isError: true,
+					};
+				}
+			} catch {
+				return {
+					content: `Working directory does not exist: ${targetCwd}`,
+					isError: true,
+				};
+			}
 		}
 
 		// Fail-closed: refuse rather than silently executing unsandboxed.
@@ -391,7 +424,7 @@ export const bashTool: Tool = {
 			(shouldAutoBackgroundWait(command) || shouldAutoBackgroundLongOperation(command));
 		if (input.run_in_background === true || autoBackground) {
 			const { id } = spawnBackground(command, {
-				cwd: ctx.cwd,
+				cwd: targetCwd,
 				env: ctx.env,
 				sandbox: ctx.sandbox,
 			});
@@ -407,7 +440,7 @@ export const bashTool: Tool = {
 		const env: NodeJS.ProcessEnv = { ...process.env, ...ctx.env };
 		const res = await runCommand(
 			command,
-			ctx.cwd,
+			targetCwd,
 			env,
 			timeoutMs,
 			ctx.signal,
