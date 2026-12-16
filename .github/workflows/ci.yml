@@ -7,7 +7,7 @@ on:
 
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -25,25 +25,49 @@ jobs:
           go-version-file: guard/go.mod
           cache: false
 
-      - name: Install current native Wire smoke dependency
-        run: |
-          test "$(uname -s)" = "Darwin"
-          test "$(uname -m)" = "arm64"
-          mkdir -p "$RUNNER_TEMP/wire"
-          npm install --prefix "$RUNNER_TEMP/wire" --no-save --package-lock=false --ignore-scripts wire-darwin-arm64@0.1.1
-          WIRE_BIN="$RUNNER_TEMP/wire/node_modules/wire-darwin-arm64/wire"
-          test -x "$WIRE_BIN"
-          "$WIRE_BIN" listen --help | grep -q -- '--json'
-          echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
-
-      - name: Install voice smoke dependency
-        run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
-
       - name: Build execution guard
         run: |
           (cd guard && go build -o "$RUNNER_TEMP/nakata-execution-guard" ./cmd/nakata-execution-guard)
           "$RUNNER_TEMP/nakata-execution-guard" version
           echo "NAKATA_EXECUTION_GUARD_BIN=$RUNNER_TEMP/nakata-execution-guard" >> "$GITHUB_ENV"
+
+      - name: Resolve Wire commit SHA
+        id: wire-ref
+        run: |
+          SHA="$(git ls-remote https://github.com/nakata-app/wire.git HEAD | awk '{print $1}')"
+          test -n "$SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Cache native Wire binary
+        id: wire-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wire-bin
+          key: wire-${{ runner.os }}-${{ runner.arch }}-${{ steps.wire-ref.outputs.sha }}
+
+      - name: Build native Wire smoke dependency
+        if: steps.wire-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/nakata-app/wire.git "$RUNNER_TEMP/wire-src"
+          (cd "$RUNNER_TEMP/wire-src" && cargo build --release)
+          mkdir -p "$RUNNER_TEMP/wire-bin"
+          cp "$RUNNER_TEMP/wire-src/target/release/wire" "$RUNNER_TEMP/wire-bin/wire"
+
+      - name: Verify native Wire smoke dependency
+        run: |
+          WIRE_BIN="$RUNNER_TEMP/wire-bin/wire"
+          test -x "$WIRE_BIN"
+          "$WIRE_BIN" listen --help | grep -q -- '--json'
+          "$WIRE_BIN" post --help >/dev/null
+          echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
+
+      - name: Set up Python for voice smoke dependency
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install voice smoke dependency
+        run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
 
       - name: Type-check
         run: bun run typecheck
@@ -51,71 +75,20 @@ jobs:
       - name: Smoke battery (hermetic, no network/model)
         run: bun run test
         env:
-          # Test suites use isolated HOME directories, so keep Python packages
-          # in a stable path instead of the runner's user site-packages.
           PYTHONPATH: ${{ runner.temp }}/svelka-python
 
       - name: Lint
         run: bun run lint
 
-  build-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Install Go for the execution guard
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: guard/go.mod
-          cache: false
-
-      - name: Install current native Wire smoke dependency
+      - name: Build Linux CLI binary
         run: |
-          test "$(uname -s)" = "Darwin"
-          test "$(uname -m)" = "arm64"
-          mkdir -p "$RUNNER_TEMP/wire"
-          npm install --prefix "$RUNNER_TEMP/wire" --no-save --package-lock=false --ignore-scripts wire-darwin-arm64@0.1.1
-          WIRE_BIN="$RUNNER_TEMP/wire/node_modules/wire-darwin-arm64/wire"
-          test -x "$WIRE_BIN"
-          "$WIRE_BIN" listen --help | grep -q -- '--json'
-          echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
+          bun run scripts/build-dist.ts linux-x64
+          ./dist/nakata-linux-x64/nakata --version
 
-      - name: Install voice smoke dependency
-        run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
-
-      - name: Build execution guard
-        run: |
-          (cd guard && go build -o "$RUNNER_TEMP/nakata-execution-guard" ./cmd/nakata-execution-guard)
-          "$RUNNER_TEMP/nakata-execution-guard" version
-          echo "NAKATA_EXECUTION_GUARD_BIN=$RUNNER_TEMP/nakata-execution-guard" >> "$GITHUB_ENV"
-
-      - name: Type-check
-        run: bun run typecheck
-
-      - name: Lint
-        run: bun run lint
-
-      - name: Compile and sign macOS binary
-        run: bun run build
-        env:
-          # Build runs the same hermetic smoke battery as the test job.
-          PYTHONPATH: ${{ runner.temp }}/svelka-python
-          # Normal builds are peer-local. Pin CI output to a deterministic
-          # runner-temp path so artifact upload never depends on live install paths.
-          NAKATA_BIN_OUT: ${{ runner.temp }}/nakata.bin
-
-      - name: Upload macOS binary artifact
+      - name: Upload Linux CLI artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nakata-macos
-          path: ${{ runner.temp }}/nakata.bin
+          name: nakata-linux-x64
+          path: dist/nakata-linux-x64/nakata
           if-no-files-found: error
           retention-days: 7
