@@ -251,7 +251,7 @@ test("deploy:live refuses a concurrent live deploy lock", () => {
 });
 
 test("CI macOS build pins and uploads the same peer-safe artifact path", () => {
-	const ci = readFileSync(join(repo, ".github", "workflows", "ci.yml"), "utf8");
+	const ci = readFileSync(join(repo, ".github", "workflows", "ci-macos.yml"), "utf8");
 	const artifactPath = "$"+"{{ runner.temp }}/nakata.bin";
 	assert.equal(ci.includes("NAKATA_BIN_OUT: " + artifactPath), true);
 	assert.equal(ci.includes("path: " + artifactPath), true);

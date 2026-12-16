@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { bashTool, killLingeringShellGroups } from "./bash.ts";
 import type { ToolContext } from "./types.ts";
 
 const ctx = (): ToolContext => ({ cwd: "/tmp", env: process.env } as unknown as ToolContext);
 const alive = (marker: string): boolean => {
 	try {
-		return execSync(`pgrep -f ${marker}`, { encoding: "utf8" }).trim().length > 0;
+		return execFileSync("pgrep", ["-f", marker], { encoding: "utf8" }).trim().length > 0;
 	} catch {
 		return false;
 	}

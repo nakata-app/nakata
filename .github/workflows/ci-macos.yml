@@ -1,0 +1,66 @@
+name: CI (macOS)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Go for the execution guard
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: guard/go.mod
+          cache: false
+
+      - name: Install current native Wire smoke dependency
+        run: |
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+          mkdir -p "$RUNNER_TEMP/wire"
+          npm install --prefix "$RUNNER_TEMP/wire" --no-save --package-lock=false --ignore-scripts wire-darwin-arm64@0.1.1
+          WIRE_BIN="$RUNNER_TEMP/wire/node_modules/wire-darwin-arm64/wire"
+          test -x "$WIRE_BIN"
+          "$WIRE_BIN" listen --help | grep -q -- '--json'
+          echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
+
+      - name: Install voice smoke dependency
+        run: python3 -m pip install --disable-pip-version-check --target "${{ runner.temp }}/svelka-python" numpy
+
+      - name: Build execution guard
+        run: |
+          (cd guard && go build -o "$RUNNER_TEMP/nakata-execution-guard" ./cmd/nakata-execution-guard)
+          "$RUNNER_TEMP/nakata-execution-guard" version
+          echo "NAKATA_EXECUTION_GUARD_BIN=$RUNNER_TEMP/nakata-execution-guard" >> "$GITHUB_ENV"
+
+      - name: Type-check
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Compile and sign macOS binary
+        run: bun run build
+        env:
+          PYTHONPATH: ${{ runner.temp }}/svelka-python
+          NAKATA_BIN_OUT: ${{ runner.temp }}/nakata.bin
+
+      - name: Upload macOS binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nakata-macos
+          path: ${{ runner.temp }}/nakata.bin
+          if-no-files-found: error
+          retention-days: 7

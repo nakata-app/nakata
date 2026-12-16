@@ -383,6 +383,7 @@ export class OAuthProvider implements LLMProvider {
 	}
 
 	private async runOnce(request: CompletionRequest): Promise<string> {
+		if (request.signal?.aborted) throw new Error("OAuth provider aborted before start");
 		const viaClaudeCode = this.model.startsWith(CLAUDE_CODE_PREFIX);
 		const useTools = viaClaudeCode && request.tools.length > 0;
 		const claudeSystem = [request.systemPrompt, ...(useTools ? [toolProtocolPrompt(request.tools)] : [])].join("\n\n");

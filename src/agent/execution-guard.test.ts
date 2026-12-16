@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LLMProvider } from "../provider/provider.ts";
@@ -370,12 +370,13 @@ describe("Execution Guard & Evidence Engine (TS <-> Go JSON-RPC 2.0)", () => {
 	});
 
 	test("seatbeltProfile protects guardDir and binary from child shell writes", () => {
+		const expectedGuardDir = join(realpathSync("/tmp"), "guard-state");
 		const profile = seatbeltProfile("/tmp/project-ws", false, [
 			"/tmp/guard-state",
 			"/Users/dev/bin/nakata-execution-guard",
 		]);
 		expect(profile).toContain(
-			'(deny file-write*\n  (subpath "/private/tmp/guard-state")\n  (subpath "/Users/dev/bin/nakata-execution-guard")\n)',
+			`(deny file-write*\n  (subpath "${expectedGuardDir}")\n  (subpath "/Users/dev/bin/nakata-execution-guard")\n)`,
 		);
 	});
 

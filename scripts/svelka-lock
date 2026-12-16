@@ -20,7 +20,17 @@ import fcntl, json, os, sys, time
 
 REGISTRY = os.environ.get("SVELKA_LOCK_REGISTRY", os.path.expanduser("~/.svelka/peer-locks.json"))
 FLOCK_FILE = os.environ.get("SVELKA_LOCK_FLOCK", os.path.expanduser("~/.svelka/peer-locks.flock"))
-HOLDER = os.environ.get("SVELKA_PEER", f"{os.getlogin()}-{os.uname().nodename}-{os.getpid()}")
+def _default_user():
+    for env_name in ("USER", "LOGNAME"):
+        val = os.environ.get(env_name)
+        if val:
+            return val
+    try:
+        return os.getlogin()
+    except OSError:
+        return f"uid{os.geteuid()}"
+
+HOLDER = os.environ.get("SVELKA_PEER") or f"{_default_user()}-{os.uname().nodename}-{os.getpid()}"
 # Liveness pid'i. Agent/long-lived session kendi pid'ini verir ki lock session
 # boyunca 'yasiyor' kalsin; verilmezse helper'in kendi pid'i kullanilir (dogar
 # olur), yani tek atimlik lock. Stale kontrol bu pid uzerinden yapilir.

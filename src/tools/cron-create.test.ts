@@ -43,6 +43,7 @@ describe("cron-create buildPlist", () => {
 	});
 
 	test("output is a valid plist (plutil lint)", () => {
+		if (process.platform !== "darwin") return;
 		const xml = buildPlist("com.svelka.cron.t", ["/bin/svelka", "-p", "hi"], base, {
 			SVELKA_CRON: "1",
 		});
