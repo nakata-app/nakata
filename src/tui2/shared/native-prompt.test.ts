@@ -150,8 +150,8 @@ describe("ApiKeyWizard (native ANSI)", () => {
 		const ollamaStep = stepApiKeyWizard(createApiKeyWizardState(), parseKey("5"), save);
 		expect(ollamaStep).toEqual({ kind: "done", result: { provider: "ollama" } });
 
-		// Skip path (option 6)
-		const skipStep = stepApiKeyWizard(createApiKeyWizardState(), parseKey("6"), save);
+		// Skip path (option 7 after adding Gemini at option 6)
+		const skipStep = stepApiKeyWizard(createApiKeyWizardState(), parseKey("7"), save);
 		expect(skipStep).toEqual({ kind: "done", result: null });
 
 		// Key entry + validation + Esc back + submit

@@ -664,9 +664,9 @@ export function credentialsMessage(config: ProviderConfig): string {
 	// The default DeepSeek model also runs on OpenRouter (see defaultModel), and that is
 	// the key the landing page tells a new user to set.
 	if (config.type === "deepseek" && config.model === DEEPSEEK_DEFAULT_MODEL)
-		return "no API key: set OPENROUTER_API_KEY (or DEEPSEEK_API_KEY), or switch models with /model (--model in headless)";
+		return "no API key: set OPENROUTER_API_KEY (or DEEPSEEK_API_KEY), run /key <provider> <key>, or switch models with /model (--model in headless)";
 	const envVar = PRIMARY_KEY_ENV[config.type] ?? "OPENAI_API_KEY";
-	return `no API key for ${config.type}: set ${envVar}, or switch models with /model (--model in headless)`;
+	return `no API key for ${config.type}: set ${envVar}, run /key ${config.type} <key>, or switch models with /model (--model in headless)`;
 }
 
 /** Whether a usable credential resolves for this provider. */

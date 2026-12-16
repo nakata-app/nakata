@@ -160,7 +160,7 @@ import { resolveTranscriptWindow } from "./shared/App.tsx";
 import { buildBtwPrompt, pickBtwFallbackAnswer } from "./shared/btw.ts";
 import { appendHistory, loadHistory } from "./shared/history.ts";
 import { buildTuiRuntime } from "./shared/index.tsx";
-import { loadModelName } from "./shared/modelPersist.ts";
+import { loadModelName, saveModelName } from "./shared/modelPersist.ts";
 import { createOverlayKeyHandler } from "./shared/overlay-keys.ts";
 import { runTurn } from "./shared/run-turn.ts";
 import { showStartupPicker } from "./shared/StartupPicker.ts";
@@ -370,6 +370,11 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		if (wizardResult?.provider) {
 			if (wizardResult.provider === "ollama") {
 				process.env.SVELKA_PROVIDER = "ollama";
+				process.env.OLLAMA_BASE_URL ??= wizardResult.ollamaBase ?? "http://localhost:11434";
+				if (wizardResult.model) {
+					process.env.SVELKA_MODEL = wizardResult.model;
+					if (!loadModelName()) saveModelName(wizardResult.model);
+				}
 			} else if (wizardResult.key) {
 				process.env.SVELKA_PROVIDER = wizardResult.provider;
 			}
