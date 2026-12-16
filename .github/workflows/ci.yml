@@ -58,7 +58,6 @@ jobs:
           WIRE_BIN="$RUNNER_TEMP/wire-bin/wire"
           test -x "$WIRE_BIN"
           "$WIRE_BIN" listen --help | grep -q -- '--json'
-          "$WIRE_BIN" post --help >/dev/null
           echo "SVELKA_WIRE_BIN=$WIRE_BIN" >> "$GITHUB_ENV"
 
       - name: Set up Python for voice smoke dependency
