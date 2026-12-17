@@ -10,6 +10,13 @@ import { fileURLToPath } from "node:url";
 const SOURCE = /\.(?:ts|tsx|mts|cts)$/;
 const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 const REPOSITORY_BASE = "3b8ad67673c8ec6925c392d82bd3dd79fa3c66a2";
+// The public Apache-2.0 repository starts from a squashed import, so the
+// pre-OSS commits above do not exist in its history. There the policy anchors
+// on the OSS root commit instead ("chore: open-source release under
+// Apache-2.0"), which already contains every retirement reviewed against
+// REPOSITORY_BASE. The historical base still wins wherever it is present.
+const OSS_RELEASE_BASE = "468a95de0c93a565b32705f2b3ae260861df5d72";
+const REPOSITORY_BASELINES = [REPOSITORY_BASE, OSS_RELEASE_BASE];
 // Reviewed retirement, NOT a new baseline: GPT Live replaced Qwen realtime.
 // Keep every other export/deletion comparison against the original refactor base.
 const VOICE_RETIREMENT = "099def02b8aded9d03493ab9d7776d99fe7f2469";
@@ -578,6 +585,11 @@ const REVIEWED_EXPORT_REMOVALS = new Set([
  "src/act/index.ts::AuthorityFact",
  "src/act/index.ts::EvidenceFact",
  "src/act/index.ts::HarnessView",
+ // ef2ed3c (2026-12-16) "remove redteam and enterprise security modules from
+ // OSS tree": the enterprise-only plugin filter went with them; zero remaining
+ // references repo-wide. Removed after OSS_RELEASE_BASE, so it only shows up
+ // when the policy is anchored on the OSS history.
+ "src/cli/headless-runtime-setup.ts::filterEnterprisePlugins",
 ]);
 
 export function isReviewedApiRetirement(error) {
@@ -596,6 +608,18 @@ function git(cwd, args) {
   cwd, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   stdio: ["ignore", "pipe", "pipe"],
  });
+}
+
+function hasCommit(root, sha) {
+ try { git(root, ["cat-file", "-e", `${sha}^{commit}`]); return true; }
+ catch { return false; }
+}
+
+/** First pinned repository-policy baseline present in this clone. */
+export function selectRepositoryBaseline(root, baselines = REPOSITORY_BASELINES) {
+ const found = baselines.find(sha => hasCommit(root, sha));
+ if (found) return found;
+ throw new Error(`repository policy baseline not found: none of ${baselines.join(", ")} is in this clone (shallow clone? run \`git fetch --unshallow\`)`);
 }
 
 function list(raw) { return [...new Set(raw.split("\0").filter(Boolean))].sort(); }
@@ -658,15 +682,16 @@ function readSource(root, path) {
 
 export function inspectRefactor({ cwd = process.cwd(), base, repositoryPolicy = false }) {
  if (repositoryPolicy) {
-  if (base !== undefined && base !== REPOSITORY_BASE) throw new Error("repository policy baseline cannot be overridden");
-  base = REPOSITORY_BASE;
- }
- if (typeof base !== "string" || !/^[0-9a-f]{7,40}$/i.test(base)) throw new Error("--base must be an existing commit SHA (7-40 hexadecimal characters)");
+  if (base !== undefined && !REPOSITORY_BASELINES.includes(base)) throw new Error("repository policy baseline cannot be overridden");
+ } else if (typeof base !== "string" || !/^[0-9a-f]{7,40}$/i.test(base)) throw new Error("--base must be an existing commit SHA (7-40 hexadecimal characters)");
  const root = realpathSync(git(cwd, ["rev-parse", "--show-toplevel"]).trim());
+ if (repositoryPolicy) base = selectRepositoryBaseline(root);
  const resolvedBase = git(root, ["rev-parse", "--verify", `${base}^{commit}`]).trim();
  const head = git(root, ["rev-parse", "HEAD"]).trim();
  git(root, ["merge-base", "--is-ancestor", resolvedBase, head]);
- if (repositoryPolicy) git(root, ["merge-base", "--is-ancestor", VOICE_RETIREMENT, head]);
+ // The OSS squash already contains the voice retirement; only the historical
+ // monorepo base can (and must) still prove it is an ancestor of HEAD.
+ if (repositoryPolicy && resolvedBase === REPOSITORY_BASE) git(root, ["merge-base", "--is-ancestor", VOICE_RETIREMENT, head]);
  const sourcePaths = list(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).filter(p => SOURCE.test(p));
  const baselinePaths = new Set(list(git(root, ["ls-tree", "-r", "-z", "--name-only", resolvedBase, "--"])));
  const changedPaths = list(git(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", resolvedBase, "--"])).filter(p => SOURCE.test(p));
