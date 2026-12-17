@@ -22,15 +22,40 @@ export function emitOsc52(text: string): void {
 }
 
 /**
- * Copies `text` to BOTH the client terminal clipboard (via OSC 52 over SSH)
- * AND the host platform clipboard (via `pbcopy` on macOS).
+ * Copies `text` to BOTH the client terminal clipboard (via OSC 52 when attached
+ * to a TTY) AND the host platform clipboard (`pbcopy` on macOS, `wl-copy` /
+ * `xclip` / `xsel` on Linux, `clip` on Windows).
  */
 export function copyToClipboard(text: string): boolean {
-	emitOsc52(text);
-	try {
-		const res = spawnSync("pbcopy", [], { input: text, encoding: "utf8" });
-		return res.status === 0;
-	} catch {
-		return false;
+	if (process.stdout.isTTY) emitOsc52(text);
+	const candidates: ReadonlyArray<[string, string[]]> =
+		process.platform === "darwin"
+			? [["pbcopy", []]]
+			: process.platform === "win32"
+				? [["clip", []]]
+				: process.env.WAYLAND_DISPLAY
+					? [
+							["wl-copy", []],
+							["xclip", ["-selection", "clipboard"]],
+							["xsel", ["--clipboard", "--input"]],
+						]
+					: [
+							["xclip", ["-selection", "clipboard"]],
+							["xsel", ["--clipboard", "--input"]],
+							["wl-copy", []],
+						];
+
+	for (const [cmd, args] of candidates) {
+		try {
+			const res = spawnSync(cmd, args, {
+				input: text,
+				encoding: "utf8",
+				timeout: 2000,
+			});
+			if (!res.error && res.status === 0) return true;
+		} catch {
+			// Try next clipboard utility.
+		}
 	}
+	return false;
 }

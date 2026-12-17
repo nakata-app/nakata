@@ -88,7 +88,7 @@ TUI): `add-dir`, `agents`, `answer`, `artifacts`, `bashes`, `branch`, `btw`, `bu
 `import-claude`, `init`, `install-github`, `learn-status`, `listen`, `login`, `logout`, `log`, `loop`, `mcp`,
 `key`, `memory`, `model`, `models`, `mouse`, `output-style`, `permissions`, `pr-comments`, `proof`, `r`,
 `recap`, `refine`, `release-notes`, `rename`, `resume`, `review-pr`, `rewind`, `sandbox`,
-`audit`, `schedule`, `security`, `security-review`, `sessions`, `shadow`, `skills`, `stats`, `status`, `subtitle`, `swarms`, `switch`, `taint`, `taste`, `terminal`, `terminal-setup`, `test`, `theme`, `tree`,
+`audit`, `schedule`, `security`, `security-review`, `sessions`, `shadow`, `share`, `skills`, `stats`, `status`, `subtitle`, `swarms`, `switch`, `taint`, `taste`, `terminal`, `terminal-setup`, `test`, `theme`, `tree`,
 `thinking`, `ultracode`, `undo`, `upgrade`, `usage`, `vim`, `voice`, `wake`,
 `coach`, `ctx`, `mcp-check`, `mesh`, `rag`, `sharp-edges`, `sycophancy`,
 `wire`, `workflow`.
@@ -166,7 +166,10 @@ arguments opens a source, language, output-mode and translation-method picker.
 Visibility / export commands: `/permissions` (active mode + allow/deny/rules),
 `/hooks` (configured lifecycle hooks), `/bashes` (background processes), `/memory`
 (loaded instruction files), `/context` (model-summarized working context), `/export`
-(write the session transcript to Markdown), `/decisions` (view or record conscious
+(write the session transcript to Markdown), `/share` (export a secret-redacted
+standalone `.html` + `.md` bundle and publish an unlisted GitHub Gist when `gh`
+is logged in; supports `--local`, `--public`, `--open`, `--md`, `--no-thinking`,
+`--no-tools`, and `/share list`), `/decisions` (view or record conscious
 decisions NOT to do something, so later sessions don't re-litigate them), `/proof`
 (commit proof chain, provenance/receipts/verify), `/security` (scan the current
 project for vulnerabilities, auto-starting the dev server if needed), `/shadow`
