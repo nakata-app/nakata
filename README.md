@@ -69,6 +69,13 @@ export OPENROUTER_API_KEY=sk-or-...   # or DEEPSEEK_API_KEY / OPENAI_API_KEY / A
 nakata
 ```
 
+Local models via [Ollama](https://ollama.com) need no key. Point Nakata at the daemon (the root URL is normalized to `/v1`) and pick a model you have pulled:
+
+```bash
+export OLLAMA_BASE_URL=http://localhost:11434
+nakata --model ollama/qwen2.5-coder:7b   # any `ollama list` model, prefixed with ollama/
+```
+
 Headless (scriptable, one-shot):
 
 ```bash
@@ -149,7 +156,7 @@ Full 60+ command reference: [`docs/USAGE.md`](docs/USAGE.md).
 
 All settings work via `.nakata/settings.json` or environment variables:
 
-- **Provider:** `NAKATA_MODEL`, `NAKATA_MAX_TOKENS`, `NAKATA_TEMPERATURE`, `NAKATA_PROVIDER_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_BASE_URL`, `OPENAI_BASE_URL`, `CUSTOM_LLM_BASE_URL`.
+- **Provider:** `NAKATA_MODEL`, `NAKATA_MAX_TOKENS`, `NAKATA_TEMPERATURE`, `NAKATA_PROVIDER_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_BASE_URL`, `OPENAI_BASE_URL`, `CUSTOM_LLM_BASE_URL`, `OLLAMA_BASE_URL`.
 - **Permissions:** `NAKATA_PERMISSION_MODE` (e.g. `bypassPermissions` / `--dangerously-skip-permissions`).
 - **Autonomy:** `NAKATA_AWAY_SUMMARY=1` (`NAKATA_RECAP_MODEL`), `NAKATA_VERIFICATION_AGENT=1` (`NAKATA_VERIFICATION_MODEL`).
 - **Gateway & Auth:** `NAKATA_GATEWAY_BASE_URL`, `NAKATA_OAUTH_AUTHORIZE_URL`, `NAKATA_OAUTH_TOKEN_URL`, `NAKATA_OAUTH_CLIENT_ID`, `NAKATA_OAUTH_REDIRECT_URI`, `NAKATA_OAUTH_SCOPES`.
