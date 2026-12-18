@@ -132,3 +132,32 @@ test("parallel-reviewed retirements (2026-11-18) are permitted", () => {
  assert.equal(integrity.isReviewedApiRetirement({path:"src/agent/ultrathink.ts",name:"notReviewedByAnyone",kind:"removed-export"}),false);
  assert.equal(integrity.isReviewedApiRetirement({path:"src/tui2/shared/App.tsx",kind:"deleted-module"}),false);
 });
+
+test("repository policy accepts either pinned baseline but nothing else", () => {
+ assert.throws(() => inspectRefactor({base:"468a95de",repositoryPolicy:true}), /baseline cannot be overridden/);
+});
+
+test("repository baseline falls back to the first pinned commit present in the clone", () => fixture(({cwd,base,git,write}) => {
+ const missing="0".repeat(40);
+ assert.equal(integrity.selectRepositoryBaseline(cwd,[missing,base]),base);
+ write("module.ts","export const retained = 1;\nexport const later = 2;\n"); git("commit","-am","later");
+ const later=git("rev-parse","HEAD");
+ // Order is precedence: the historical base wins whenever it exists.
+ assert.equal(integrity.selectRepositoryBaseline(cwd,[base,later]),base);
+ assert.equal(integrity.selectRepositoryBaseline(cwd,[later,base]),later);
+}));
+
+test("missing repository baselines report cleanly instead of a raw git failure", () => fixture(({cwd}) => {
+ const missing=["0".repeat(40),"1".repeat(40)];
+ assert.throws(() => integrity.selectRepositoryBaseline(cwd,missing), err => {
+  assert.match(err.message,/repository policy baseline not found/);
+  assert.match(err.message,/git fetch --unshallow/);
+  for (const sha of missing) assert.ok(err.message.includes(sha));
+  return true;
+ });
+}));
+
+test("the OSS-tree enterprise plugin filter removal is reviewed", () => {
+ assert.equal(integrity.isReviewedApiRetirement({path:"src/cli/headless-runtime-setup.ts",name:"filterEnterprisePlugins",kind:"removed-export"}),true);
+ assert.equal(integrity.isReviewedApiRetirement({path:"src/cli/headless-runtime-setup.ts",name:"setupHeadlessHooksAndPlugins",kind:"removed-export"}),false);
+});
