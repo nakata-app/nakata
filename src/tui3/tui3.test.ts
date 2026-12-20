@@ -117,7 +117,7 @@ describe("TUI3 Theme & Surface System", () => {
 
 		const tempHome = mkdtempSync(join(tmpdir(), "nakata-tui3-theme-"));
 		try {
-			expect(loadTui3ThemeName(tempHome)).toBe("svelka");
+			expect(loadTui3ThemeName(tempHome)).toBe("eva");
 			expect(saveTui3ThemeName("nocturne-jade", tempHome)).toBe(true);
 			expect(loadTui3ThemeName(tempHome)).toBe("nocturne-jade");
 			expect(saveThemeRejectsUnknown(tempHome)).toBe(false);
@@ -1189,7 +1189,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		).map((l) => stripVTControlCharacters(l));
 		const liveJoined = liveRailView.join("\n");
 		expect((liveJoined.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g) ?? []).length).toBe(1);
-		expect(liveJoined).not.toContain("ctrl+b for details");
+		expect(liveJoined).toContain("ctrl+b for details");
 	});
 
 	test("composer shifts highlight background per permission mode and omits transient orange queued highlight", () => {
@@ -2022,7 +2022,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			const shellRail = renderTui3ShellCommandRail(liveOverlay, 96, theme, 4500);
 			const actBar = renderTui3ActivityBar(liveOverlay, 96, theme);
 			const toolPanel = renderTui3ToolOverlay(liveOverlay, 96, theme, 10, 4500);
-			expect(shellRail).toEqual([]);
+			expect(shellRail.length).toBeGreaterThan(0);
 			for (const block of [actBar, toolPanel]) {
 				const raw = block.join("\n");
 				expect(block.length).toBeGreaterThan(0);

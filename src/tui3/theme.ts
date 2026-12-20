@@ -542,9 +542,8 @@ const TUI3_THEMES: Record<string, Tui3Theme> = {
 	zen: ZEN,
 };
 
-// Nakata's own signature look is the classic "svelka" lime-on-black theme:
-// startup must land there unless the operator saved an explicit choice.
-export const TUI3_DEFAULT_THEME = "svelka";
+// Nakata's startup default theme is "eva" unless the operator saved an explicit choice.
+export const TUI3_DEFAULT_THEME = "eva";
 
 export function tui3ThemeNames(): string[] {
 	const core = [
