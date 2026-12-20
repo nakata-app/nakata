@@ -2,9 +2,27 @@ import {
 	canonicalModelId,
 	catalogForType,
 	detectProviderType,
+	modelCatalog as baseModelCatalog,
 	namesProviderNamespace,
 } from "./model-catalog.ts";
-export { canonicalModelId, cheapestModelForProvider, detectProviderType, mergeModelCatalog, modelCatalog, modelCatalogDisplayName, providerDisplayLabel } from "./model-catalog.ts";
+import {
+	customProviderModels,
+	matchCustomProvider,
+	resolveCustomProviderKeys,
+} from "./custom-providers.ts";
+export { canonicalModelId, cheapestModelForProvider, detectProviderType, modelCatalogDisplayName, providerDisplayLabel } from "./model-catalog.ts";
+
+/** The cross-provider model list shown by the interactive picker, plus any
+ * user-defined OpenAI-compatible models from custom-providers.json. */
+export function modelCatalog(): string[] {
+	const extra = customProviderModels();
+	if (extra.length === 0) return baseModelCatalog();
+	return [...new Set([...baseModelCatalog(), ...extra])];
+}
+
+export function mergeModelCatalog(_discovered: string[]): string[] {
+	return modelCatalog();
+}
 // The provider factory + config resolution. Multi-provider dispatch, plus the
 // fallback chain builder (createProviderChain) that fronts a primary with
 // SVELKA_FALLBACK_MODELS for cross-provider failover.
@@ -346,6 +364,17 @@ export function resolveProviderConfig(
 	// resolution, so a persisted old id routes to the correct current deployment.
 	const rawModel = model ?? process.env.SVELKA_MODEL ?? defaultModel();
 	const resolvedModel = canonicalModelId(rawModel);
+	const matchedCustom = matchCustomProvider(resolvedModel);
+	if (matchedCustom) {
+		const apiKey = resolveCustomProviderKeys(matchedCustom.name, matchedCustom.config)[0];
+		return {
+			type: "custom",
+			model: resolvedModel,
+			apiKey,
+			baseUrl: matchedCustom.config.baseUrl,
+			explicit: true,
+		};
+	}
 	// An id that names its provider ("groq/…", "ollama/…", "nvidia/…") is a
 	// self-identifying explicit choice, exactly like a /model pick. Treating it
 	// that way keeps providerOverride()/SVELKA_PROVIDER from re-routing it AND
@@ -644,6 +673,13 @@ export function buildFallbackChainForTest(
 /** Build one model backed by every configured credential. Calls rotate the
  * starting credential; failover remains streaming-safe through withFallback. */
 export function createProviderPool(config: ProviderConfig): LLMProvider {
+	const matchedCustom = matchCustomProvider(config.model);
+	if (matchedCustom) {
+		const keys = resolveCustomProviderKeys(matchedCustom.name, matchedCustom.config);
+		const configs =
+			keys.length > 0 ? keys.map((apiKey) => ({ ...config, apiKey })) : [config];
+		return withCredentialPool(configs.map((cfg) => createProvider(cfg)));
+	}
 	const keys = resolveApiKeys(config.type);
 	const configs =
 		keys.length > 0 ? keys.map((apiKey) => ({ ...config, apiKey })) : [config];
@@ -661,6 +697,11 @@ export class CredentialsError extends Error {
 }
 
 export function credentialsMessage(config: ProviderConfig): string {
+	const matchedCustom = matchCustomProvider(config.model);
+	if (matchedCustom) {
+		const envHint = matchedCustom.config.apiKeyEnv ?? "OPENAI_API_KEY";
+		return `no API key for ${matchedCustom.name}: set ${envHint}, add it under providers.${matchedCustom.name} in keys.json, or switch models with /model (--model in headless)`;
+	}
 	// The default DeepSeek model also runs on OpenRouter (see defaultModel), and that is
 	// the key the landing page tells a new user to set.
 	if (config.type === "deepseek" && config.model === DEEPSEEK_DEFAULT_MODEL)
@@ -789,7 +830,10 @@ export function createProvider(
 		case "xai":
 		case "groq":
 		case "custom": {
-			provider = new OpenAIProvider(config);
+			const matchedCustom = matchCustomProvider(config.model);
+			provider = new OpenAIProvider(
+				matchedCustom ? { ...config, model: matchedCustom.wireModel } : config,
+			);
 			break;
 		}
 		case "oauth":

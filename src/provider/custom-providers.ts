@@ -1,0 +1,187 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { runtimeHome } from "../profile/runtime.ts";
+
+export interface CustomProviderEntry {
+	baseUrl: string;
+	apiKeyEnv?: string;
+	apiKey?: string;
+	stripPrefix?: boolean;
+	models: string[];
+}
+
+export interface CustomProviderMatch {
+	name: string;
+	config: CustomProviderEntry;
+	wireModel: string;
+}
+
+interface CustomProvidersFile {
+	providers: Record<string, CustomProviderEntry>;
+}
+
+interface CacheEntry {
+	path: string;
+	mtimeMs: number;
+	size: number;
+	data: CustomProvidersFile;
+}
+
+const MAX_CONFIG_BYTES = 256 * 1024;
+let cached: CacheEntry | null = null;
+
+function candidateConfigPaths(home: string = runtimeHome()): string[] {
+	return [
+		join(home, ".svelka", "custom-providers.json"),
+		join(home, "custom-providers.json"),
+		join(home, ".nakata", "custom-providers.json"),
+	];
+}
+
+function parseEntry(raw: unknown): CustomProviderEntry | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+	if (typeof obj.baseUrl !== "string" || !obj.baseUrl.trim()) return null;
+	if (!Array.isArray(obj.models)) return null;
+	const models = [
+		...new Set(
+			obj.models
+				.filter((m): m is string => typeof m === "string")
+				.map((m) => m.trim())
+				.filter(Boolean),
+		),
+	];
+	if (models.length === 0) return null;
+	const entry: CustomProviderEntry = {
+		baseUrl: obj.baseUrl.trim().replace(/\/+$/, ""),
+		models,
+	};
+	if (typeof obj.apiKeyEnv === "string" && obj.apiKeyEnv.trim()) {
+		entry.apiKeyEnv = obj.apiKeyEnv.trim();
+	}
+	if (typeof obj.apiKey === "string" && obj.apiKey.trim()) {
+		entry.apiKey = obj.apiKey.trim();
+	}
+	if (typeof obj.stripPrefix === "boolean") {
+		entry.stripPrefix = obj.stripPrefix;
+	}
+	return entry;
+}
+
+function parseConfig(raw: unknown): CustomProvidersFile {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { providers: {} };
+	}
+	const root = raw as Record<string, unknown>;
+	const rawProviders = root.providers;
+	if (!rawProviders || typeof rawProviders !== "object" || Array.isArray(rawProviders)) {
+		return { providers: {} };
+	}
+	const providers: Record<string, CustomProviderEntry> = {};
+	for (const [name, value] of Object.entries(rawProviders as Record<string, unknown>)) {
+		const trimmed = name.trim();
+		if (!trimmed || trimmed.includes("/")) continue;
+		const parsed = parseEntry(value);
+		if (parsed) providers[trimmed] = parsed;
+	}
+	return { providers };
+}
+
+export function loadCustomProviders(home?: string): CustomProvidersFile {
+	const paths = candidateConfigPaths(home);
+	const found = paths.find((p) => existsSync(p));
+	if (!found) {
+		if (!home) cached = null;
+		return { providers: {} };
+	}
+	try {
+		const st = statSync(found);
+		if (st.size > MAX_CONFIG_BYTES) return { providers: {} };
+		if (!home && cached && cached.path === found && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+			return cached.data;
+		}
+		const data = parseConfig(JSON.parse(readFileSync(found, "utf8")) as unknown);
+		if (!home) {
+			cached = { path: found, mtimeMs: st.mtimeMs, size: st.size, data };
+		}
+		return data;
+	} catch {
+		return { providers: {} };
+	}
+}
+
+export function customProviderModels(home?: string): string[] {
+	const { providers } = loadCustomProviders(home);
+	const out: string[] = [];
+	for (const [name, entry] of Object.entries(providers)) {
+		for (const model of entry.models) {
+			out.push(`${name}/${model}`);
+		}
+	}
+	return out;
+}
+
+export function matchCustomProvider(
+	modelId: string,
+	home?: string,
+): CustomProviderMatch | undefined {
+	const slash = modelId.indexOf("/");
+	if (slash <= 0 || slash >= modelId.length - 1) return undefined;
+	const prefix = modelId.slice(0, slash);
+	const rest = modelId.slice(slash + 1);
+	const { providers } = loadCustomProviders(home);
+	const config = providers[prefix];
+	if (!config) return undefined;
+	return {
+		name: prefix,
+		config,
+		wireModel: config.stripPrefix === false ? modelId : rest,
+	};
+}
+
+function readKeystoreCustomKeys(name: string, home: string): string[] {
+	const paths = [
+		join(home, ".svelka", "keys.json"),
+		join(home, "keys.json"),
+		join(home, ".nakata", "keys.json"),
+	];
+	for (const p of paths) {
+		if (!existsSync(p)) continue;
+		try {
+			const parsed = JSON.parse(readFileSync(p, "utf8")) as {
+				providers?: Record<string, unknown>;
+			};
+			const raw = parsed?.providers?.[name];
+			if (Array.isArray(raw)) {
+				const keys = raw
+					.filter((k): k is string => typeof k === "string")
+					.map((k) => k.trim())
+					.filter(Boolean);
+				if (keys.length > 0) return [...new Set(keys)];
+			}
+		} catch {
+			// Ignore malformed keystore candidate and try next path.
+		}
+	}
+	return [];
+}
+
+export function resolveCustomProviderKeys(
+	name: string,
+	config: CustomProviderEntry,
+	env: NodeJS.ProcessEnv = process.env,
+	home: string = runtimeHome(),
+): string[] {
+	const keys: string[] = [];
+	if (config.apiKeyEnv) {
+		const val = env[config.apiKeyEnv]?.trim();
+		if (val) keys.push(val);
+	}
+	if (config.apiKey?.trim()) keys.push(config.apiKey.trim());
+	keys.push(...readKeystoreCustomKeys(name, home));
+	return [...new Set(keys)];
+}
+
+export function resetCustomProvidersCacheForTest(): void {
+	cached = null;
+}
