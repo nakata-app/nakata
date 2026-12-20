@@ -97,6 +97,7 @@ export const MODELS = [
 	"google/gemini-4-argon",
 	"x-ai/grok-4.7",
 	"moonshotai/kimi-k3.1-pro",
+	"meta/muse-glimmer-1.5",
 	// nvidia nim
 	"mistralai/ministral-14b-instruct-2512",
 	"mistralai/mistral-medium-3.5-128b",

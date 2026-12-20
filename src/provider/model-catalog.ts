@@ -341,6 +341,10 @@ const OPENROUTER_MODELS = [
 	"google/gemini-4-argon", // Gemini 4 (native free-tier 429, burada canlı)
 	"x-ai/grok-4.7", // xAI güncel amiral (native xai key yok)
 	"moonshotai/kimi-k3.1-pro", // Moonshot (native hesap askıda, burada canlı)
+	// 2026-12-20: Meta Muse Glimmer 1.5 (dün yayınlandı). Ollama'da yalnız
+	// yerel pull (cloud tag yok, API 404); API rotası OpenRouter'da canlı
+	// (slug /models API'den doğrulandı).
+	"meta/muse-glimmer-1.5", // 30B, 1M ctx, vision+tools, Apache 2.0
 ];
 
 /** First curated OpenRouter ":free" model, offered when a paid route hits 402. */
