@@ -264,7 +264,7 @@ export async function buildTuiRuntime(
 	// MCP: connect eager servers + register bridged tools BEFORE the system prompt.
 	// Lazy servers stay deferred until the model calls EnableMcp.
 	const mcp = new McpManager(ctx.cwd);
-	await mcp.start(log, { forceLazy: lean });
+	await mcp.start(log, { forceLazy: true });
 	for (const t of mcp.bridgedTools()) registry.register(t);
 	// MCP prompts → slash commands (/mcp__<server>__<prompt>); built-in/user
 	// commands win the (near-impossible) name clash.
@@ -278,21 +278,32 @@ export async function buildTuiRuntime(
 	const lsp = new LspManager(ctx.cwd);
 	lsp.start(log);
 	if (lsp.hasServers()) {
-		ctx.lspDiagnostics = (p, t) => lsp.diagnostics(p, t);
+		ctx.lspDiagnostics = (p, t) =>
+			Promise.race([
+				lsp.diagnostics(p, t),
+				new Promise<null>((resolve) => {
+					const timer = setTimeout(() => resolve(null), 100);
+					timer.unref?.();
+				}),
+			]);
 		ctx.lspNavigate = (action, p, line, character, query) =>
 			lsp.navigate(action, p, line, character, query);
 	}
 
-	let systemPrompt = (
-		await getSystemPrompt(
-			registry.toDefinitions(),
-			providerConfig.model,
-			undefined,
-			mcp.promptConnections(),
-			ctx.cwd,
-			discoveredSkills,
-		)
-	).join("\n\n");
+	const promptSections = await getSystemPrompt(
+		registry.toDefinitions(),
+		providerConfig.model,
+		undefined,
+		mcp.promptConnections(),
+		ctx.cwd,
+		discoveredSkills,
+	);
+	const envSectionIdx = promptSections.findIndex((s) =>
+		s.startsWith("# Environment"),
+	);
+	const envSection =
+		envSectionIdx >= 0 ? promptSections.splice(envSectionIdx, 1)[0] : null;
+	let systemPrompt = promptSections.join("\n\n");
 	// Entrypoint-shared tail (skills + MCP instructions + runtime guidance) lives
 	// in ONE helper so the TUI and headless can never drift apart again.
 	systemPrompt = await appendSharedPromptSections(
@@ -306,6 +317,12 @@ export async function buildTuiRuntime(
 	// Tiered contract: tell the model how to reach tools outside the eager set.
 	if (tiered) {
 		systemPrompt += `\n\n${tieredToolsNotice(registry.toVisibleDefinitions().length, registry.toDefinitions().length)}`;
+	}
+
+	// Keep dynamic environment (CWD, git repo status) at the very tail so every
+	// static section, skill, MCP list, and tiered notice shares one KV prefix.
+	if (envSection) {
+		systemPrompt += `\n\n${envSection}`;
 	}
 
 	// Legacy cross-session cache is fallback-only. Per-turn Mnemonics already
