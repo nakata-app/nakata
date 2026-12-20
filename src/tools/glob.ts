@@ -498,7 +498,7 @@ export const globTool: Tool = {
 			};
 		}
 
-		// ── sort by mtime ascending (oldest first) ────────────────────────────
+		// ── sort by mtime descending (newest first) ──────────────────────────
 		const withMtime: { path: string; mtime: number }[] = [];
 		for (let i = 0; i < matches.length; i++) {
 			if (ctx.signal?.aborted) break;
@@ -511,7 +511,7 @@ export const globTool: Tool = {
 			}
 			withMtime.push({ path: matches[i], mtime });
 		}
-		withMtime.sort((a, b) => a.mtime - b.mtime);
+		withMtime.sort((a, b) => b.mtime - a.mtime);
 
 		// ── cap + relativize ─────────────────────────────────────────────────
 		const truncated = withMtime.length > DEFAULT_LIMIT || hitLimit.value;

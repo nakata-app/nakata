@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { globTool, HOME_SKIP_DIRS } from "./glob.ts";
@@ -41,6 +41,29 @@ describe("globTool async & macOS TCC home safety", () => {
 			);
 			expect(res.isError).toBeFalsy();
 			expect(res.content).toBe("src/worker.js");
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps the newest files when matches exceed the 100-file cap", async () => {
+		const tmp = mkdtempSync(join(tmpdir(), "glob-mtime-"));
+		try {
+			const base = Date.now() - 200 * 86_400_000;
+			for (let i = 0; i < 130; i++) {
+				const file = join(tmp, `f${String(i).padStart(3, "0")}.ts`);
+				writeFileSync(file, `export const v${i} = ${i};\n`);
+				utimesSync(file, new Date(base + i * 86_400_000), new Date(base + i * 86_400_000));
+			}
+			const res = await globTool.execute(
+				{ pattern: "**/*.ts" },
+				{ cwd: tmp, env: {}, signal: new AbortController().signal, readFileState: new Map() },
+			);
+			expect(res.isError).toBeFalsy();
+			const lines = String(res.content).split("\n").filter((l) => l.endsWith(".ts"));
+			expect(lines).toHaveLength(100);
+			expect(lines[0]).toBe("f129.ts");
+			expect(lines).not.toContain("f000.ts");
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
 		}

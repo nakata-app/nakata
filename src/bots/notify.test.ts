@@ -3,9 +3,16 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Approval } from "./approvals.ts";
-import { notifyApprovalPending, saveNotifyConfig } from "./notify.ts";
+import { appleScriptString, notifyApprovalPending, saveNotifyConfig } from "./notify.ts";
 
 const got: { message: string }[] = [];
+
+test("appleScriptString escapes quotes and backslashes instead of dropping them", () => {
+	expect(appleScriptString('say "hi"')).toBe('say \\"hi\\"');
+	expect(appleScriptString("C:\\temp\\run")).toBe("C:\\\\temp\\\\run");
+	expect(appleScriptString("line1\nline2")).toBe("line1 line2");
+	expect(appleScriptString("x".repeat(500))).toHaveLength(200);
+});
 const hook = Bun.serve({ port: 0, async fetch(req) { got.push(await req.json()); return Response.json({ success: true }); } });
 afterAll(() => hook.stop(true));
 const url = `http://127.0.0.1:${hook.port}/api/notify`;

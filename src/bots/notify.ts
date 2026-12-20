@@ -29,8 +29,20 @@ export function saveNotifyConfig(config: NotifyConfig, home = homedir()): void {
 
 export function desktopNotice(title: string, body: string, env: NodeJS.ProcessEnv = process.env): void {
 	if (platform() !== "darwin" || env.NAKATA_BOT_QUIET === "1") return;
-	const clean = (value: string) => value.replace(/[\\"]/g, " ").replace(/\s+/g, " ").slice(0, 200);
-	spawnSync("osascript", ["-e", `display notification "${clean(body)}" with title "${clean(title)}"`], { timeout: 5_000 });
+	spawnSync(
+		"osascript",
+		["-e", `display notification "${appleScriptString(body)}" with title "${appleScriptString(title)}"`],
+		{ timeout: 5_000 },
+	);
+}
+
+/** Escape a value for embedding in an AppleScript double-quoted string. */
+export function appleScriptString(value: string): string {
+	return value
+		.replace(/\\/g, "\\\\")
+		.replace(/"/g, '\\"')
+		.replace(/\s+/g, " ")
+		.slice(0, 200);
 }
 
 export async function sendWebhookNotice(config: NotifyConfig, message: string): Promise<boolean> {

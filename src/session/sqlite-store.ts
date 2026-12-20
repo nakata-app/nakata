@@ -147,7 +147,13 @@ function isBusyError(error: unknown): boolean {
     (error.name === "SQLiteError" && /database (?:is |table is )?locked/i.test(error.message));
 }
 
-/** Only SQLITE_BUSY/SQLITE_LOCKED are retried, and only after contention. */
+/**
+ * Only SQLITE_BUSY/SQLITE_LOCKED are retried, and only after contention.
+ * The wait is deliberately synchronous: bun:sqlite has no async API and every
+ * caller of this store is sync, so an await here would mean turning the whole
+ * session store async. Blocking is bounded to <=36ms (3 retries, 4-36ms) and
+ * happens only while another writer holds the WAL write lock.
+ */
 function retryBusy<T>(work: () => T, retries = 3): T {
   for (let attempt = 0; ; attempt++) {
     try {
