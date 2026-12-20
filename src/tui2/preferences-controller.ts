@@ -12,7 +12,7 @@ export const COMPOSER_TIPS: readonly string[] = [
 	"Type @ to reference a file or symbol in your prompt",
 	"shift+tab cycles permission: accept → plan → deny",
 	"/model <name> switches provider/model mid-session",
-	"BYOK: /key <provider> <key>, then set SVELKA_PROVIDER=<provider> to run direct",
+	"BYOK: /key <provider> <key>, then set NAKATA_PROVIDER=<provider> to run direct",
 	"/goal <condition> keeps Nakata working until the condition is met",
 	"/session list/resume to pick up where you left off",
 	"/effort low|medium|high|xhigh|max|ultracode controls reasoning depth",
