@@ -317,11 +317,11 @@ describe("buildActivityStream", () => {
 		expect(stream[1]?.group?.[0]?.summary).toBe("bg bg_0007");
 	});
 
-	test("Bash groups stay open while live or errored and auto-fold once completed until expanded", () => {
+	test("Bash groups stay collapsed while live or completed (no snap-fold blink) and open on error or explicit expand", () => {
 		const live = buildActivityStream([
 			row({ id: "b1", kind: "tool", name: "Bash", preview: "bun test", status: "live", collapsed: false }),
 		]);
-		expect(live[0]?.collapsed).toBe(false);
+		expect(live[0]?.collapsed).toBe(true);
 
 		const err = buildActivityStream([
 			row({ id: "b2", kind: "tool", name: "Bash", preview: "bun test", status: "error", collapsed: false }),

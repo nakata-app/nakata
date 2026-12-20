@@ -183,7 +183,7 @@ function projectTools(rows: TranscriptRow[], phase: ActivityPhaseKey, close = fa
 			: toolCollapseExplicit
 				? first.collapsed !== false
 				: isBashGroup
-					? status === "complete"
+					? status !== "error"
 					: isWaitGroup
 						? status !== "error"
 						: rows.length > AUTO_COLLAPSE_GROUP_MEMBERS
