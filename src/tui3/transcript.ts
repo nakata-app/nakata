@@ -98,8 +98,7 @@ function renderAssistantRow(
 	const safe = sanitizeTranscriptText(row.content).trim();
 	if (!safe && row.status !== "live") return [];
 	const innerW = Math.max(12, width - 7);
-	const pulseOn = Math.floor(animationTimeMs / 450) % 2 === 0;
-	const cursor = row.status === "live" ? paintFg(pulseOn ? "▍" : "▎", theme.accentPrimary) : undefined;
+	const cursor = row.status === "live" ? paintFg("▍", theme.accentPrimary) : undefined;
 	if (!safe && cursor) {
 		return [paintSurfaceBand(`     ${cursor}`, width, theme.canvasBg)];
 	}
