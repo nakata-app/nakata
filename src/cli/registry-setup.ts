@@ -170,11 +170,28 @@ export function buildCoreRegistry(): ToolRegistry {
   return registry;
 }
 
+/**
+ * Minimal coding core kept visible on turn 1 in lazy-full mode.
+ * All other tools (105+) stay registered and reachable via ToolSearch / EnableMcp.
+ */
+export function minimalEagerToolNames(): string[] {
+  return [
+    "Read",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "Bash",
+    "Glob",
+    "Grep",
+    "LS",
+    "ToolSearch",
+    "EnableMcp",
+  ];
+}
+
 /** Names of tools that are cheap to register eagerly and remain visible at startup. */
 function eagerToolNames(): string[] {
-  return buildCoreRegistry()
-    .all()
-    .map((t) => t.name);
+  return minimalEagerToolNames();
 }
 
 /**

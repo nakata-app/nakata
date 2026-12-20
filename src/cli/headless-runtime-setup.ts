@@ -38,6 +38,7 @@ import {
 	coreToolNames,
 	isTieredToolsRequested,
 	leanStartupNotice,
+	minimalEagerToolNames,
 	tieredToolsNotice,
 } from "./registry-setup.ts";
 
@@ -75,7 +76,7 @@ export function buildHeadlessToolSurface(
 	}
 	const tiered = !opts.lean || isTieredToolsRequested();
 	if (tiered) {
-		registry.setVisible(coreToolNames());
+		registry.setVisible(opts.lean ? coreToolNames() : minimalEagerToolNames());
 		opts.ctx.attachVisibleTools = (names: string[]) => registry.attachVisible(names);
 		setWireAttachHandler((names) => registry.attachVisible(names));
 		writeStderr(

@@ -379,7 +379,7 @@ async function main(): Promise<void> {
 	});
 
 	const promptSections = await getSystemPrompt(
-		registry.toDefinitions(),
+		registry.toVisibleDefinitions(),
 		providerConfig.model,
 		undefined,
 		mcp.promptConnections(),
@@ -393,13 +393,11 @@ async function main(): Promise<void> {
 	// Lean skips instruction blobs and bulky user-skill catalogs to preserve context.
 	const activeSkills = unusableTools.has("Skill")
 		? []
-		: lean
-			? skillRegistry.all().filter((s) => s.source !== "user")
-			: skillRegistry.all();
+		: skillRegistry.all().filter((s) => s.source !== "user");
 	systemPrompt = await appendSharedPromptSections(
 		systemPrompt,
 		activeSkills,
-		lean ? [] : mcp.instructions(),
+		[],
 		ctx.cwd,
 	);
 	systemPrompt += deferredMcpPromptSection(mcp);
