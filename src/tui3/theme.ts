@@ -717,7 +717,9 @@ function elevateClassicTheme(classic: ClassicTheme): Tui3Theme {
 		mode,
 	);
 	const accentThinking = ensureContrast(
-		resolveColorToken(classic.markdown.inlineCode, base.accentThinking, mode),
+		classic.name === "ozgun" || classic.name === "eva"
+			? "#e5c07b"
+			: resolveColorToken(classic.markdown.inlineCode, base.accentThinking, mode),
 		[canvasBg, panelBg],
 		3.5,
 		mode,

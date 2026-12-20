@@ -1189,10 +1189,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		).map((l) => stripVTControlCharacters(l));
 		const liveJoined = liveRailView.join("\n");
 		expect((liveJoined.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g) ?? []).length).toBe(1);
-		expect(liveJoined).toContain("⠿");
-		expect(liveJoined).toContain("Bash");
-		expect(liveJoined).toContain("running");
-		expect(liveJoined).toContain("ctrl+b for details");
+		expect(liveJoined).not.toContain("ctrl+b for details");
 	});
 
 	test("composer shifts highlight background per permission mode and omits transient orange queued highlight", () => {
@@ -2025,7 +2022,8 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			const shellRail = renderTui3ShellCommandRail(liveOverlay, 96, theme, 4500);
 			const actBar = renderTui3ActivityBar(liveOverlay, 96, theme);
 			const toolPanel = renderTui3ToolOverlay(liveOverlay, 96, theme, 10, 4500);
-			for (const block of [shellRail, actBar, toolPanel]) {
+			expect(shellRail).toEqual([]);
+			for (const block of [actBar, toolPanel]) {
 				const raw = block.join("\n");
 				expect(block.length).toBeGreaterThan(0);
 				expect(raw).toContain(bgSgr(theme.canvasBg));
@@ -2034,7 +2032,6 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 				expect(raw).not.toContain("48;2;62;78;68");
 				expect(raw).not.toContain("48;2;86;66;66");
 			}
-			expect(shellRail.join("\n")).toContain(bgSgr(theme.codeBg));
 			expect(toolPanel.join("\n")).toContain(bgSgr(theme.codeBg));
 		}
 
@@ -2487,12 +2484,12 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			false,
 		).map((l) => stripVTControlCharacters(l));
 		const joined = repeatedExpanded.join("\n");
-		expect(joined).toContain("Waited bg_0007");
-		expect(joined).toContain("Bg output bg_0007");
+		expect(joined).toContain("Waited background");
+		expect(joined).toContain("Bg output background");
 		expect(joined).toContain("×5");
 		expect(joined).toContain("exit 0");
 		expect(joined).toContain("2.2s");
-		expect(repeatedExpanded.filter((l) => l.includes("Bg output bg_0007"))).toHaveLength(1);
+		expect(repeatedExpanded.filter((l) => l.includes("Bg output background"))).toHaveLength(1);
 
 		const collapsedSingleWait = stripVTControlCharacters(
 			renderTui3ToolRow(
@@ -2510,7 +2507,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 				false,
 			).join("\n"),
 		);
-		expect(collapsedSingleWait).toContain("Waited bg_0000");
+		expect(collapsedSingleWait).toContain("Waited background");
 		expect(collapsedSingleWait).toContain("running");
 		expect(collapsedSingleWait).not.toContain("Bg output");
 
@@ -2533,7 +2530,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 				false,
 			).join("\n"),
 		);
-		expect(collapsedWait).toContain("Waited bg_0007");
+		expect(collapsedWait).toContain("Waited background");
 		expect(collapsedWait).toContain("×2");
 		expect(collapsedWait).toContain("running");
 
@@ -2554,9 +2551,8 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			svelka,
 			false,
 		).map((l) => stripVTControlCharacters(l));
-		expect(distinctWait.some((l) => l.includes("bg_0001"))).toBe(true);
-		expect(distinctWait.some((l) => l.includes("bg_0002"))).toBe(true);
-		expect(distinctWait.join("\n")).not.toContain("×2");
+		expect(distinctWait.filter((l) => l.includes("Bg output background"))).toHaveLength(1);
+		expect(distinctWait.join("\n")).toContain("×2");
 	});
 
 	test("grouped Bash cards strip duplicated header commands, render $ cmd + tailed output, and coalesce repeats", () => {
@@ -2791,7 +2787,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(statsModels).toContain("claude-opus-4-6");
 	});
 
-	test("renders ※ recap: system cards with Markdown body and left rail header", () => {
+	test("hides ※ recap: system cards from transcript", () => {
 		const svelka = getTui3Theme("svelka");
 		const lines = renderTui3Row(
 			makeRow({
@@ -2802,9 +2798,6 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			88,
 			svelka,
 		);
-		const plain = stripVTControlCharacters(lines.join("\n"));
-		expect(plain).toContain("▎  ※ Recap");
-		expect(plain).toContain("Goal & Scope");
-		expect(plain).toContain("src/recap/recap.ts");
+		expect(lines).toEqual([]);
 	});
 });

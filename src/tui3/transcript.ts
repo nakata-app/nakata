@@ -259,28 +259,7 @@ function renderSystemRow(
 		return out;
 	}
 	if (safe.startsWith("※ recap:")) {
-		const rail = { char: "▎", fg: theme.accentWarning, padLeft: 2 };
-		const cardBg = theme.panelBg;
-		const innerW = Math.max(12, width - 8);
-		const body = safe.slice("※ recap:".length).trim();
-		const cardTheme: Tui3Theme = {
-			...theme,
-			canvasBg: cardBg,
-			textPrimary: theme.textPrimary,
-			textSecondary: theme.textSecondary,
-		};
-		const out: string[] = [
-			paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-			paintCardRow(paintFgBold("※ Recap", theme.accentWarning), width, theme.canvasBg, cardBg, 2, rail),
-		];
-		if (body) {
-			out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-			for (const line of renderTui3Markdown(body, innerW, cardTheme)) {
-				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
-			}
-		}
-		out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-		return out;
+		return [];
 	}
 	if (SECTION_CARD_PREFIXES.some((p) => safe.startsWith(p))) {
 		const rail = { char: "▎", fg: theme.accentWarning, padLeft: 2 };

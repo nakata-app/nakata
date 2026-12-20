@@ -689,7 +689,7 @@ export function renderTui3Footer(
 
 	const rightParts: string[] = [];
 	if (state.bgShells && state.bgShells > 0) {
-		rightParts.push(paintFg(`${state.bgShells} bg`, theme.accentSecondary));
+		rightParts.push(paintFg(`↓ ${state.bgShells} shell${state.bgShells === 1 ? "" : "s"}`, theme.accentSecondary));
 	}
 	if (state.todoProgress && state.todoProgress.total > 0) {
 		rightParts.push(paintFg(`✓ ${state.todoProgress.done}/${state.todoProgress.total}`, theme.accentSuccess));
@@ -721,7 +721,8 @@ export function renderTui3Footer(
 		rightParts.push(`${pillBgSeq}${inner.replaceAll(RESET, `${RESET}${pillBgSeq}`)}${RESET}`);
 	}
 	if (state.contextTokens !== undefined && state.contextLimit) {
-		rightParts.push(paintFg(compactCount(state.contextTokens), theme.textMuted));
+		const pct = Math.min(100, Math.round((state.contextTokens / state.contextLimit) * 100));
+		rightParts.push(paintFg(`${compactCount(state.contextTokens)} (${pct}%)`, theme.textMuted));
 	}
 	rightParts.push(paintFg(`${theme.name}  `, theme.textDim));
 

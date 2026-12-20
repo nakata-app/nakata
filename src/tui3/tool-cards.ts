@@ -88,12 +88,14 @@ function formatToolTarget(preview: string | undefined): string {
 	const line = preview?.trim().split("\n")[0] ?? "";
 	if (!line) return "";
 	if (line.startsWith("{") || line.startsWith("[")) return humanArgHint(line);
-	return extractDiffFilePath(preview) ?? line;
+	const target = extractDiffFilePath(preview) ?? line;
+	return target.replace(/\bbg_\d+\b/gi, "background");
 }
 
 function sanitizeActivityTitle(raw: string): string {
-	const match = raw.match(/^(.*?\s)(\{.*|\[.*)$/);
-	if (!match) return raw;
+	const cleaned = raw.replace(/\bbg_\d+\b/gi, "background").trim();
+	const match = cleaned.match(/^(.*?\s)(\{.*|\[.*)$/);
+	if (!match) return cleaned;
 	const prefix = match[1]!.trimEnd();
 	const hint = humanArgHint(match[2]!);
 	return hint ? `${prefix} ${hint}` : prefix;
