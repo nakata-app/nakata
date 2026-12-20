@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { detectProviderType, modelCatalog } from "./model-catalog.ts";
+import { customProviderModels } from "./custom-providers.ts";
 
 /** Load the desktop pre-boot fallback. Computed specifier so the type checker
  *  leaves it `any` instead of resolving a .js outside tsconfig's include. */
@@ -27,7 +28,8 @@ test("desktop fallback MODELS mirrors the CLI modelCatalog() exactly", async () 
 	// claude-code/ OAuth ids, so compare against the same production shape.
 	delete process.env.SVELKA_DEV;
 	try {
-		expect(await desktopFallback()).toEqual(modelCatalog());
+		const userCustom = new Set(customProviderModels());
+		expect(await desktopFallback()).toEqual(modelCatalog().filter((m) => !userCustom.has(m)));
 	} finally {
 		if (prevDev === undefined) delete process.env.SVELKA_DEV;
 		else process.env.SVELKA_DEV = prevDev;

@@ -2,27 +2,13 @@ import {
 	canonicalModelId,
 	catalogForType,
 	detectProviderType,
-	modelCatalog as baseModelCatalog,
 	namesProviderNamespace,
 } from "./model-catalog.ts";
 import {
-	customProviderModels,
 	matchCustomProvider,
 	resolveCustomProviderKeys,
 } from "./custom-providers.ts";
-export { canonicalModelId, cheapestModelForProvider, detectProviderType, modelCatalogDisplayName, providerDisplayLabel } from "./model-catalog.ts";
-
-/** The cross-provider model list shown by the interactive picker, plus any
- * user-defined OpenAI-compatible models from custom-providers.json. */
-export function modelCatalog(): string[] {
-	const extra = customProviderModels();
-	if (extra.length === 0) return baseModelCatalog();
-	return [...new Set([...baseModelCatalog(), ...extra])];
-}
-
-export function mergeModelCatalog(_discovered: string[]): string[] {
-	return modelCatalog();
-}
+export { canonicalModelId, cheapestModelForProvider, detectProviderType, mergeModelCatalog, modelCatalog, modelCatalogDisplayName, providerDisplayLabel } from "./model-catalog.ts";
 // The provider factory + config resolution. Multi-provider dispatch, plus the
 // fallback chain builder (createProviderChain) that fronts a primary with
 // SVELKA_FALLBACK_MODELS for cross-provider failover.

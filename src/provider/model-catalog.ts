@@ -1,5 +1,6 @@
-// Curated model identities and routing policy. No SDK, credentials, or filesystem.
+// Curated model identities and routing policy.
 import type { ProviderType } from "../types/core.ts";
+import { customProviderModels } from "./custom-providers.ts";
 
 // NVIDIA NIM model ids (also consulted by detectProviderType, so declared
 // before it). Verified live against this machine's NIM key on 2026-06-28 and
@@ -478,7 +479,7 @@ export function providerDisplayLabel(type: string): string {
 
 /** The cross-provider model list shown by the interactive picker. */
 export function modelCatalog(): string[] {
-	return [
+	const curated = [
 		...DEEPSEEK_MODELS,
 		...oauthModels(),
 		...OPENAI_MODELS,
@@ -493,6 +494,8 @@ export function modelCatalog(): string[] {
 		...XAI_MODELS,
 		...GROQ_MODELS,
 	];
+	const custom = customProviderModels();
+	return custom.length === 0 ? curated : [...new Set([...curated, ...custom])];
 }
 
 /**
