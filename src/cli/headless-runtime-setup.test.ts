@@ -32,7 +32,7 @@ describe("headless-runtime-setup", () => {
 			writeStderr: (chunk) => stderr.push(chunk),
 		});
 
-		expect(surface.tiered).toBe(false);
+		expect(surface.tiered).toBe(true);
 		expect(stderr.join("")).toContain("[lean]");
 		expect(surface.unusableTools.has("Bash")).toBe(true);
 		const visibleNames = surface.registry.toVisibleDefinitions().map((d) => d.name);

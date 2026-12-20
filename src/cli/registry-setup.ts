@@ -170,6 +170,29 @@ export function buildCoreRegistry(): ToolRegistry {
   return registry;
 }
 
+/** Names of tools that are cheap to register eagerly and remain visible at startup. */
+function eagerToolNames(): string[] {
+  return buildCoreRegistry()
+    .all()
+    .map((t) => t.name);
+}
+
+/**
+ * Full tool surface with deferred schema loading. The full registry is built
+ * immediately so get()/all()/toDefinitions() are complete, but only the
+ * cheap core tools are visible to the model at startup. The remaining tools are
+ * attached lazily via ToolSearch or by calling EnableMcp, exactly like tiered
+ * mode, so the first-turn schema matches lean mode without losing any capability.
+ *
+ * This shaves ~112k schema characters from the initial provider request while
+ * keeping the entire built-in surface available on demand.
+ */
+export function buildLazyFullRegistry(): ToolRegistry {
+  const registry = buildRegistry();
+  registry.setVisible(eagerToolNames());
+  return registry;
+}
+
 export function buildRegistry(): ToolRegistry {
   const registry = new ToolRegistry();
   registry.register(readTool);

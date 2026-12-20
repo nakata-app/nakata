@@ -387,6 +387,7 @@ const OLLAMA_MODELS = [
 	"ollama/mistral-large-4", // 1.05T, 1M ctx — Mistral güncel flagship
 	"ollama/hy4", // 774B VL, 1M ctx — Hunyuan 4
 	"ollama/muse-spark-open", // 822B, 1M ctx — open weights
+	"ollama/muse-glimmer-1.5", // 19 GB local pull (ollama ≥0.40), 1M ctx — Muse Glimmer 1.5
 	"ollama/beam", // 501B, 1M ctx
 	"ollama/inkling-2-small", // 594B, 1M ctx (adına rağmen frontier ölçek)
 ];

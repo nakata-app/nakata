@@ -121,6 +121,10 @@ process.env.HOME = FAKE_HOME;
 // cannot read the operator's real ~/.svelka/auth.json (the pst_ gateway token
 // that was leaking into every provider-key assertion).
 process.env.SVELKA_RUNTIME_HOME = FAKE_HOME;
+// nakataEnv() prefers NAKATA_* over SVELKA_*; a machine that globally exports
+// NAKATA_RUNTIME_HOME shadows the legacy pin above and leaks the operator's
+// real auth.json into provider-key assertions (see ec9823d for other tests).
+process.env.NAKATA_RUNTIME_HOME = FAKE_HOME;
 
 function main(): void {
 	clearEnv();
@@ -193,7 +197,7 @@ function main(): void {
 			"modelCatalog hides OAuth models unless SVELKA_DEV=1",
 			!modelCatalog().includes("gpt-5.6-sol") && !modelCatalog().some((m) => m.startsWith("claude-code/")) && cat.includes("gpt-5.6-sol"),
 		);
-		check("modelCatalog contains 105 wired models", cat.length === 105);
+		check("modelCatalog contains 106 wired models", cat.length === 106);
 		check("modelCatalog omits the removed HF free endpoint", !cat.includes("deepseek-ai/DeepSeek-V4-Flash-0731"));
 		check("native model display preserves its wire id", modelCatalogDisplayName("deepseek-v4-flash") === "deepseek-v4-flash");
 		check("modelCatalog lists kimi-k3 (moonshot)", cat.includes("kimi-k3"));

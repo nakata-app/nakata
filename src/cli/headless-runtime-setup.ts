@@ -33,6 +33,7 @@ import {
 } from "./headless-permissions.ts";
 import {
 	buildCoreRegistry,
+	buildLazyFullRegistry,
 	buildRegistry,
 	coreToolNames,
 	isTieredToolsRequested,
@@ -62,7 +63,7 @@ export function buildHeadlessToolSurface(
 	opts: BuildHeadlessToolSurfaceOptions,
 ): HeadlessToolSurface {
 	const writeStderr = opts.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
-	const baseRegistry = opts.lean ? buildCoreRegistry() : buildRegistry();
+	const baseRegistry = opts.lean ? buildCoreRegistry() : buildLazyFullRegistry();
 	const registry = opts.developmentChild ? new ToolRegistry() : baseRegistry;
 	if (opts.developmentChild) {
 		for (const tool of baseRegistry.all()) {
@@ -72,7 +73,7 @@ export function buildHeadlessToolSurface(
 	if (opts.lean) {
 		writeStderr(`[lean] ${leanStartupNotice(registry.toDefinitions().length)}\n`);
 	}
-	const tiered = isTieredToolsRequested() && !opts.lean;
+	const tiered = !opts.lean || isTieredToolsRequested();
 	if (tiered) {
 		registry.setVisible(coreToolNames());
 		opts.ctx.attachVisibleTools = (names: string[]) => registry.attachVisible(names);

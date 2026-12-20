@@ -274,11 +274,16 @@ function renderGroupedActivityRow(
 		let collapsedMeta = "";
 		if (row.activityPhase === "wait") {
 			const latestSummary = [...group].reverse().find((m) => m.summary)?.summary;
+			const totalMs = group.reduce((acc, m) => acc + (typeof m.durationMs === "number" ? m.durationMs : 0), 0);
+			const elapsed = totalMs >= 1000 ? `${Math.round(totalMs / 1000)}s` : "";
+			const targetId = [...group].reverse().find((m) => m.preview)?.preview;
+			const targetPart = targetId && !title.includes(targetId) ? ` ${paintFg(targetId, theme.accentSecondary)}` : "";
 			const countPart = group.length > 1 ? ` ${paintFg(`×${group.length}`, theme.textDim)}` : "";
+			const elapsedPart = elapsed ? ` ${paintFg(elapsed, theme.textDim)}` : "";
 			const sumPart = latestSummary
 				? ` ${paintFg(`· ${latestSummary}`, summaryBadgeColor(latestSummary, theme))}`
 				: "";
-			collapsedMeta = `${countPart}${sumPart}`;
+			collapsedMeta = `${targetPart}${countPart}${elapsedPart}${sumPart}`;
 		} else if (group.length > 1 && items.length === 1) {
 			collapsedMeta = ` ${paintFg(`×${group.length}`, theme.textDim)}`;
 		}

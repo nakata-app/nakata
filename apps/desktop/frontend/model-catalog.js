@@ -68,6 +68,7 @@ export const MODELS = [
 	"ollama/mistral-large-4",
 	"ollama/hy4",
 	"ollama/muse-spark-open",
+	"ollama/muse-glimmer-1.5",
 	"ollama/beam",
 	"ollama/inkling-2-small",
 	// openrouter

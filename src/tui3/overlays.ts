@@ -838,12 +838,48 @@ function outputLineFg(line: string, theme: Tui3Theme): string {
  * command on `codeBg` — replaces legacy TUI2 hardcoded `rgb(68,68,76)` bands.
  */
 export function renderTui3ShellCommandRail(
-	_overlay: ToolOverlayView | undefined,
-	_width: number,
-	_theme: Tui3Theme,
-	_nowMs = Date.now(),
+	overlay: ToolOverlayView | undefined,
+	width: number,
+	theme: Tui3Theme,
+	nowMs = Date.now(),
 ): string[] {
-	return [];
+	if (width <= 6) return [];
+	const entry = [...(overlay?.entries ?? [])]
+		.reverse()
+		.find((candidate) => candidate.status === "live" && candidate.name === "Bash");
+	if (!entry) return [];
+	const preview = entry.preview?.trim();
+	if (!preview || !isPinnedCdCommand(preview.split("\n")[0] ?? "")) return [];
+
+	const innerW = cardInnerWidth(width);
+	const rail = { char: "▎", fg: theme.accentSecondary, padLeft: 2 };
+	const target = shortenHome(pinnedCdTarget(preview));
+	const elapsed = liveToolElapsed(entry, nowMs);
+	const headLeft =
+		`${paintFgBold("⠿", theme.accentSecondary)} ` +
+		`${paintFgBold("Bash", theme.accentPrimary)}` +
+		(target ? ` ${paintFg(target, theme.accentSecondary)}` : "");
+	const headRight = paintFg(`running${elapsed ? ` · ${elapsed}` : ""}`, theme.textMuted);
+
+	const cmdLines = preview.replace(/\r\n/g, "\n").split("\n").map((l) => shortenHome(sanitizeLine(l)));
+	const shownCmd = cmdLines.slice(0, SHELL_RAIL_MAX_COMMAND_LINES);
+	const extraCount = cmdLines.length - shownCmd.length;
+	const cmdRendered = renderCodeSurfaceLines(
+		shownCmd.map((l, idx) =>
+			idx === shownCmd.length - 1 && extraCount > 0 ? `${l}  +${extraCount} ${extraCount === 1 ? "line" : "lines"}` : l,
+		),
+		"bash",
+		innerW,
+		theme,
+		{ text: "$ ", fg: theme.accentSecondary },
+	);
+	const hint = paintFg("ctrl+b for details · ctrl+g to background", theme.textDim);
+
+	return [
+		paintCardRow(alignRow(headLeft, headRight, innerW), width, theme.canvasBg, theme.panelBg, 2, rail),
+		...cmdRendered.map((ln) => paintCardRow(ln, width, theme.canvasBg, theme.panelBg, 2, rail)),
+		paintCardRow(clipAnsi(hint, innerW), width, theme.canvasBg, theme.panelBg, 2, rail),
+	];
 }
 
 /** Compact single-row TUI3 lifecycle card for the latest tool in a visible batch. */
