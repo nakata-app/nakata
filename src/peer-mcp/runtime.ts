@@ -268,7 +268,9 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 
 		const registry = buildRegistry();
 		const mcp = new McpManager(cwd);
-		await mcp.start((line) => onDiagnostic(`[mcp] ${line}`));
+		await mcp.start((line) => onDiagnostic(`[mcp] ${line}`), {
+			forceLazy: true,
+		});
 		for (const tool of mcp.bridgedTools()) {
 			if (!registry.get(tool.name)) registry.register(tool);
 		}
@@ -277,7 +279,14 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 		const lsp = new LspManager(cwd);
 		lsp.start((line) => onDiagnostic(`[lsp] ${line}`));
 		if (lsp.hasServers()) {
-			ctx.lspDiagnostics = (path, text) => lsp.diagnostics(path, text);
+			ctx.lspDiagnostics = (path, text) =>
+				Promise.race([
+					lsp.diagnostics(path, text),
+					new Promise<null>((resolve) => {
+						const timer = setTimeout(() => resolve(null), 100);
+						timer.unref?.();
+					}),
+				]);
 			ctx.lspNavigate = (action, path, line, character, query) =>
 				lsp.navigate(action, path, line, character, query);
 		}
