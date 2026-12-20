@@ -260,7 +260,14 @@ export async function startHeadlessMcpAndLsp(opts: {
 	const lsp = new LspManager(opts.ctx.cwd);
 	if (!opts.developmentChild) lsp.start((msg) => writeStderr(`${msg}\n`));
 	if (lsp.hasServers()) {
-		opts.ctx.lspDiagnostics = (p, t) => lsp.diagnostics(p, t);
+		opts.ctx.lspDiagnostics = (p, t) =>
+			Promise.race([
+				lsp.diagnostics(p, t),
+				new Promise<null>((resolve) => {
+					const timer = setTimeout(() => resolve(null), 100);
+					timer.unref?.();
+				}),
+			]);
 		opts.ctx.lspNavigate = (action, p, line, character, query) =>
 			lsp.navigate(action, p, line, character, query);
 		process.once("exit", () => lsp.shutdown());
