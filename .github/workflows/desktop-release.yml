@@ -167,6 +167,15 @@ jobs:
             printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$NO_UPDATER_CFG"
             ARGS+=(--config "$NO_UPDATER_CFG")
           fi
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+          fi
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
           bun run build ${ARGS[@]+"${ARGS[@]}"}
         env:
           # Optional updater signing (gracefully skips updater artifacts when unset).

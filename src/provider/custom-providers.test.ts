@@ -90,8 +90,9 @@ describe("custom-providers", () => {
 			{
 				model: "mygw/glm-5.3",
 				systemPrompt: "sys",
-				messages: [{ role: "user", content: "hi" }],
+				messages: [{ type: "user", content: "hi" }],
 				tools: [],
+				maxTokens: 1024,
 			},
 			{ providerType: "custom", baseURL: "https://gw.example.com/v1" },
 		);
