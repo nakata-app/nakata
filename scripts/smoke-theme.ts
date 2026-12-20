@@ -74,6 +74,7 @@ function main(): void {
 		"signature",
 		"ozgun",
 		"zenith",
+		"magi",
 		"terminal",
 		"eva-op",
 		"light",
