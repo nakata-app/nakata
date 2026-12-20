@@ -291,7 +291,7 @@ export async function buildTuiRuntime(
 	}
 
 	const promptSections = await getSystemPrompt(
-		registry.toDefinitions(),
+		registry.toVisibleDefinitions(),
 		providerConfig.model,
 		undefined,
 		mcp.promptConnections(),

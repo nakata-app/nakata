@@ -1181,7 +1181,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		getProvider: () => runTurnDeps.providerRef.current,
 		getModel: () => runTurnDeps.modelRef.current,
 		getSystemPrompt: () => runTurnDeps.systemPromptRef.current,
-		getTools: () => runTurnDeps.registry.toDefinitions(),
+		getTools: () => runTurnDeps.registry.toVisibleDefinitions(),
 		getSessionId: () => runTurnDeps.sessionRef.current?.id,
 		getCwd: () => runtime.ctx.cwd,
 		isBusy: () => busy,
