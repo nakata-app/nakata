@@ -560,15 +560,15 @@ export async function getSystemPrompt(
 						? getPreferenceLearningSection()
 						: null,
 				),
-				systemPromptSection("env_info_simple", () =>
-					computeSimpleEnvInfo(model, additionalWorkingDirectories, workingDirectory),
-				),
 				systemPromptSection("language", () =>
 					getLanguageSection(rawSettings?.language as string | undefined),
 				),
 				systemPromptSection(
 					"summarize_tool_results",
 					() => SUMMARIZE_TOOL_RESULTS_SECTION,
+				),
+				systemPromptSection("env_info_simple", () =>
+					computeSimpleEnvInfo(model, additionalWorkingDirectories, workingDirectory),
 				),
 			];
 

@@ -386,6 +386,11 @@ async function main(): Promise<void> {
 		ctx.cwd,
 		skillRegistry.all(),
 	);
+	const envSectionIdx = promptSections.findIndex((s) =>
+		s.startsWith("# Environment"),
+	);
+	const envSection =
+		envSectionIdx >= 0 ? promptSections.splice(envSectionIdx, 1)[0] : null;
 	let systemPrompt = promptSections.join("\n\n");
 
 	// Entrypoint-shared tail (skills + MCP instructions + runtime guidance) lives
@@ -405,6 +410,12 @@ async function main(): Promise<void> {
 	// Tiered contract: tell the model how to reach tools outside the eager set.
 	if (tiered) {
 		systemPrompt += `\n\n${tieredToolsNotice(registry.toVisibleDefinitions().length, registry.toDefinitions().length)}`;
+	}
+
+	// Keep dynamic environment (CWD, git repo status) at the very tail so every
+	// static section, skill, MCP list, and tiered notice shares one KV prefix.
+	if (envSection) {
+		systemPrompt += `\n\n${envSection}`;
 	}
 
 	// --append-system-prompt: extra per-run instructions appended last (highest
