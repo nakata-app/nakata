@@ -16,6 +16,7 @@ import type {
 import { sanitizeToolPairing } from "./message-sanitize.ts";
 import { openAICompatibleWireModel } from "./ollama-wire.ts";
 import { freeOpenRouterModel } from "./model-catalog.ts";
+import { matchCustomProvider } from "./custom-providers.ts";
 import { condenseErrorBody } from "./error-body.ts";
 import { capabilitiesOf, modelTail } from "./model-capabilities.ts";
 import { resolveWireEffort } from "./wire-effort.ts";
@@ -455,9 +456,12 @@ export function prepareOpenAIWire(
 	request: CompletionRequest,
 	options: OpenAIRequestOptions,
 ): PreparedOpenAIWire {
-	// request.model may carry the namespaced Ollama id ("ollama/glm-5.2") when it
-	// flows from the TUI's model state; the endpoint needs the bare name.
-	const compatibleModel = openAICompatibleWireModel(request.model);
+	// request.model may carry a namespaced Ollama or custom-provider id when it
+	// flows from the TUI's model state; the endpoint needs the wire name.
+	const customMatch = matchCustomProvider(request.model);
+	const compatibleModel = customMatch
+		? customMatch.wireModel
+		: openAICompatibleWireModel(request.model);
 	const wireModel =
 		options.providerType === "deepseek" &&
 		(compatibleModel === "deepseek-v4.1-flash" || compatibleModel === "deepseek-v4-flash-vision-exp")

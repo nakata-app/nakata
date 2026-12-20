@@ -14,6 +14,7 @@ import {
 	modelCatalog,
 	resolveProviderConfig,
 } from "./index.ts";
+import { prepareOpenAIWire } from "./openai-wire.ts";
 
 const tempDirs: string[] = [];
 const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
@@ -84,6 +85,18 @@ describe("custom-providers", () => {
 
 		const noStrip = matchCustomProvider("noprefix/vendor/model-a");
 		expect(noStrip?.wireModel).toBe("noprefix/vendor/model-a");
+
+		const wire = prepareOpenAIWire(
+			{
+				model: "mygw/glm-5.3",
+				systemPrompt: "sys",
+				messages: [{ role: "user", content: "hi" }],
+				tools: [],
+			},
+			{ providerType: "custom", baseURL: "https://gw.example.com/v1" },
+		);
+		expect(wire.wireModel).toBe("glm-5.3");
+		expect(wire.buildBody(undefined).model).toBe("glm-5.3");
 
 		const resolved = resolveProviderConfig("mygw/glm-5.3", { explicit: true });
 		expect(resolved.type).toBe("custom");
