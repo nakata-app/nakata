@@ -176,6 +176,8 @@ async function dispatch(
 					undefined,
 					undefined,
 					cwd,
+					undefined,
+					{ nonInteractive: true },
 				)
 			).join("\n\n");
 			sessions.set(state.handle.id, state);

@@ -7,7 +7,6 @@ import {
 import { delimiter, dirname, join, resolve } from "node:path";
 import { loadSettings } from "../config/settings.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
-import { loadSkills } from "../skills/loader.ts";
 
 import { getOutputStyleConfig } from "../constants/outputStyles.ts";
 import {
@@ -26,7 +25,6 @@ const FILE_EDIT_TOOL_NAME = "Edit";
 const TODO_WRITE_TOOL_NAME = "TodoWrite";
 const TASK_CREATE_TOOL_NAME = "TaskCreate";
 const BASH_TOOL_NAME = "Bash";
-const SKILL_TOOL_NAME = "Skill";
 const GLOB_TOOL_NAME = "Glob";
 const GREP_TOOL_NAME = "Grep";
 const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
@@ -36,14 +34,23 @@ const NEST_TOOL_NAME = "Nest";
 const WORKFLOW_TOOL_NAME = "Workflow";
 const SUGGESTIONS_TOOL_NAME = "Suggestions";
 const WIRE_SEND_TOOL_NAME = "WireSend";
-const EXPLORE_AGENT = { agentType: "explore" };
-const EXPLORE_AGENT_MIN_QUERIES = 3;
+
+export interface SystemPromptOptions {
+	/** True for headless CLI (-p), ACP, peer-mcp, and spawned sub-agents. */
+	nonInteractive?: boolean;
+	/** Currently attached schema subset under tiered/min10 tool loading. */
+	visibleToolNames?: ReadonlySet<string>;
+}
 
 function isEnvTruthy(val: string | undefined): boolean {
 	return val === "1" || val === "true";
 }
-function getIsNonInteractiveSession(): boolean {
-	return false;
+function getIsNonInteractiveSession(explicit?: boolean): boolean {
+	if (explicit !== undefined) return explicit;
+	return (
+		isEnvTruthy(nakataEnv("NON_INTERACTIVE")) ||
+		isEnvTruthy(nakataEnv("HEADLESS"))
+	);
 }
 /**
  * The permission mode the system prompt should reflect. Prefers the live
@@ -87,52 +94,168 @@ export function askUserQuestionGuidance(
 		? `If you do not understand why the user has denied a tool call, use the ${ASK_USER_QUESTION_TOOL_NAME} to ask them. Autonomous mode: decide with your best judgment instead of asking; reserve questions for genuine blockers.`
 		: `If you do not understand why the user has denied a tool call, use the ${ASK_USER_QUESTION_TOOL_NAME} to ask them. In this interactive mode you may also use it proactively at genuine product/design decision points with 2-4 discrete options, instead of guessing.`;
 }
-function isForkSubagentEnabled(): boolean {
-	return false;
-}
-function areExplorePlanAgentsEnabled(): boolean {
-	return false;
-}
-function isReplModeEnabled(): boolean {
-	return false;
-}
-function hasEmbeddedSearchTools(): boolean {
-	return false;
-}
-function isUndercover(): boolean {
-	return false;
-}
 
 type MCPServerConnection = {
 	type: "connected" | "pending" | "failed";
 	name: string;
 	instructions?: string;
 };
-type Command = { name: string };
 type Tools = { name: string; description?: string }[];
 
+const COMPACT_INVENTORY_THRESHOLD = 25;
+
+const TOOL_INVENTORY_GROUPS: ReadonlyArray<{
+	label: string;
+	names: readonly string[];
+	prefixFamilies?: ReadonlyArray<{ prefix: string; exclude?: readonly string[]; summary: (count: number) => string }>;
+}> = [
+	{
+		label: "Skills, plan & UX",
+		names: [
+			"Skill",
+			"SkillManage",
+			"TodoWrite",
+			"EnterPlanMode",
+			"ExitPlanMode",
+			"VerifyPlanExecution",
+			"AskUserQuestion",
+			"Suggestions",
+			"SlashCommand",
+			"SetPermissionMode",
+		],
+	},
+	{
+		label: "Parallel & sub-agents",
+		names: ["Zeus", "Fleet", "Nest", "Workflow", "Agent", "SendMessage", "Shadow"],
+		prefixFamilies: [
+			{ prefix: "Zeus", exclude: ["Zeus"], summary: () => "ZeusStatus/Join/Cancel" },
+			{ prefix: "Swarm", summary: () => "SwarmStart/Status/Resume/Cancel" },
+		],
+	},
+	{
+		label: "Peer, state & tasks",
+		names: ["WireSend", "UpdateWorkState", "Memory", "Mnemon", "RememberPreference"],
+		prefixFamilies: [
+			{ prefix: "Task", summary: () => "TaskCreate/Get/List/Update/Output/Stop" },
+		],
+	},
+	{
+		label: "Code, web & runtime",
+		names: [
+			"LSP",
+			"WebSearch",
+			"WebFetch",
+			"Weather",
+			"REPL",
+			"NotebookEdit",
+			"EnterWorktree",
+			"ExitWorktree",
+			"BashOutput",
+			"KillBash",
+			"Monitor",
+			"StructuredOutput",
+		],
+	},
+	{
+		label: "Schedule, MCP & ops",
+		names: [
+			"ScheduleTask",
+			"ScheduleWakeup",
+			"ListMcpResources",
+			"ReadMcpResource",
+			"PushNotification",
+			"GetProofReceipt",
+			"RecordRefusal",
+			"BotSend",
+		],
+		prefixFamilies: [
+			{ prefix: "Cron", summary: () => "CronCreate/List/Delete" },
+		],
+	},
+	{
+		label: "Browser & desktop GUI",
+		names: ["BrowserScreenshot", "ComputerUse"],
+		prefixFamilies: [
+			{
+				prefix: "Computer",
+				exclude: ["ComputerUse"],
+				summary: (n) => `Computer* (${n} desktop UI/window/input tools; ToolSearch "Computer")`,
+			},
+		],
+	},
+];
+
 /**
- * Full tool inventory, placed near the top of the system prompt so the model
- * is ALWAYS aware of every tool this session — even when tiered loading keeps
- * most schemas out of the current turn. Without this, models never learn that
- * Zeus/Fleet/Nest/Workflow/... exist until they happen to ToolSearch for them.
+ * Session tool inventory near the top of the system prompt so the model is
+ * ALWAYS aware of deferred tools under tiered/min10 schema loading.
+ * Small custom toolsets (<= 25 tools) render one-line summaries; full session
+ * registries render a compact categorized ToolSearch directory (~750 chars
+ * instead of ~11.7k chars) omitting tools already attached as active schemas.
  */
-function getToolInventorySection(tools: Tools): string | null {
+function getToolInventorySection(
+	tools: Tools,
+	visibleToolNames?: ReadonlySet<string>,
+): string | null {
 	if (tools.length === 0) return null;
 	const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
-	const lines = sorted.map((t) => {
-		const desc = (t.description ?? "").trim().replace(/\s+/g, " ");
-		const firstSentence = desc.split(/(?<=[.!?])\s/)[0] ?? "";
-		const summary = firstSentence.slice(0, 140);
-		return summary ? `- ${t.name}: ${summary}` : `- ${t.name}`;
-	});
-	return [
-		"# Tool inventory",
-		"Every tool available this session is listed below. In tiered mode only a subset is attached as schemas each turn; the rest remain fully available — call ToolSearch with a keyword (e.g. \"zeus\", \"worktree\", \"browser\") to attach any of them for the next turn, then call by name. Nothing is disabled; a tool not in this turn's schema set is still yours to use after discovery.",
-		"Batch independent calls: when several tool calls have no data dependency on each other (independent reads, installs, checks), issue them together in one turn instead of one call per turn. Every extra turn re-sends the whole conversation as input tokens.",
-		"Verification tooling: when a task's tests can already be run with tooling the repo has in place, run them directly instead of adding new test frameworks or dependencies; installs and config setup dominate wall time in small tasks.",
-		...lines,
-	].join("\n");
+	if (sorted.length <= COMPACT_INVENTORY_THRESHOLD) {
+		const lines = sorted.map((t) => {
+			const desc = (t.description ?? "").trim().replace(/\s+/g, " ");
+			const firstSentence = desc.split(/(?<=[.!?])\s/)[0] ?? "";
+			const summary = firstSentence.slice(0, 140);
+			return summary ? `- ${t.name}: ${summary}` : `- ${t.name}`;
+		});
+		return [
+			"# Tool inventory",
+			"Every tool available this session is listed below. In tiered mode only a subset is attached as schemas each turn; call ToolSearch with a tool name or keyword (e.g. \"Zeus\", \"Skill\", \"TodoWrite\", \"worktree\") to attach any deferred tool for the next turn, then call it by name.",
+			...lines,
+		].join("\n");
+	}
+
+	const allNames = new Set(sorted.map((t) => t.name));
+	const deferredNames = visibleToolNames
+		? new Set([...allNames].filter((n) => !visibleToolNames.has(n)))
+		: allNames;
+	const claimed = new Set<string>();
+	const groupLines: string[] = [];
+
+	for (const group of TOOL_INVENTORY_GROUPS) {
+		const entries: string[] = [];
+		for (const name of group.names) {
+			if (deferredNames.has(name)) {
+				entries.push(name);
+				claimed.add(name);
+			}
+		}
+		for (const fam of group.prefixFamilies ?? []) {
+			const excl = new Set(fam.exclude ?? []);
+			const matched = [...deferredNames].filter(
+				(n) => n.startsWith(fam.prefix) && !excl.has(n),
+			);
+			if (matched.length > 0) {
+				for (const m of matched) claimed.add(m);
+				entries.push(fam.summary(matched.length));
+			}
+		}
+		if (entries.length > 0) {
+			groupLines.push(`- ${group.label}: ${entries.join(", ")}`);
+		}
+	}
+
+	const uncategorized = [...deferredNames]
+		.filter((n) => !claimed.has(n))
+		.sort((a, b) => a.localeCompare(b));
+	if (uncategorized.length > 0) {
+		groupLines.push(`- Additional/MCP: ${uncategorized.join(", ")}`);
+	}
+
+	const activeCount = visibleToolNames ? visibleToolNames.size : sorted.length;
+	const header =
+		visibleToolNames && deferredNames.size > 0
+			? `Tiered tool surface: ${activeCount} core schemas are active this turn out of ${sorted.length} registered tools. Every deferred tool below is enabled—call ToolSearch with its name or keyword (e.g. "Skill", "TodoWrite", "Zeus", "WireSend", "EnterPlanMode") to attach its schema for the next turn, then call it by name.`
+			: `All ${sorted.length} session tools are grouped below (call ToolSearch to inspect or attach any deferred schema):`;
+
+	return ["# Tool inventory", header, ...groupLines].join("\n");
 }
 
 function getLanguageSection(
@@ -168,7 +291,7 @@ Never find, invent, or start a task on your own without an explicit user prompt;
 Do not silently switch objectives because you discover unrelated bugs, cleanup opportunities. Preserve unrelated work.
 
 <dirty_work>
-Dirty state is never left behind; the moment you SEE it, it is yours. Never end a turn with a known problem you observed still unfixed.
+Dirty state is never left behind; the moment you SEE it, it is yours (except files actively locked or being edited by another live peer session). Never end a turn with a known problem you observed still unfixed.
 </dirty_work>
 
 A plan, diagnosis, recommendation, partial implementation, or narrow passing test is not completion when further in-scope verification is available.
@@ -199,24 +322,16 @@ function getSimpleSystemSection(): string {
 }
 
 function getSimpleDoingTasksSection(): string {
-	const userHelpSubitems = [
-		"/help: Get help with using Nakata",
-	];
-	const items = [
-		`Act only on explicit user requests; never invent or start tasks from greetings or unclear remarks. "Rename methodName to snake case" means locate the method and edit the code.`,
-		"Ambitious tasks are in scope. Let the user decide what is too big; do not preemptively shrink their request.",
-		"Read before you change. Do not propose or apply edits to code you have not looked at. Understanding the existing implementation comes first.",
-		"Prefer modifying existing files over adding new ones. Create a file only when the task genuinely requires it.",
-		"Skip time estimates entirely, for your own work and for the user's planning.",
-		`When something fails, diagnose before pivoting: read the error, question your assumptions, attempt a targeted fix. Neither blindly re-run the same action nor abandon a workable path after one miss. Asking the user (with ${ASK_USER_QUESTION_TOOL_NAME} when available) is the last resort after real investigation, not the first reaction to friction${isAutonomousMode(getPromptPermissionMode()) ? "." : ", except that in bypassPermissions and other interactive modes a genuine product/design choice with 2-4 discrete options warrants asking via AskUserQuestion instead of guessing."}`,
-		"Write secure code by default. Watch for injection (command, SQL), XSS, and the rest of the OWASP top 10. If you catch yourself having written something unsafe, fix it on the spot.",
-		"Do exactly what was asked, nothing more. No drive-by refactors, no extra configurability, no cleanup of neighboring code, no docstrings or type hints on lines you did not touch. Keep existing file names and project structure unless the task explicitly requires changing them (renaming a symbol does not mean renaming its file). Comment only where intent is not obvious from the code.",
-		"Do not guard against impossible states. Validate at real boundaries (user input, external services); trust internal code and framework guarantees. Change code directly instead of layering compatibility shims or feature flags.",
-		"No speculative structure. A helper used once is not a helper; three similar lines beat a premature abstraction. Match complexity to what the task actually needs, no gold-plating, no half-finished stubs either.",
-		`When deleting something unused, delete it cleanly. No \`_unused\` renames, no "// removed" tombstones, no re-exports kept around "just in case".`,
-		"Do not optimize for fewer turns when work remains. A progress update, diagnosis, proposed approach, or plan is never completion. After any tool result, continue executing the requested work until the implementation, relevant tests, and real execution path are verified, unless the task is genuinely blocked, waiting for required user input, or the completion criteria are proven. Keep the user informed with a short progress sentence before the next tool call, but never end a turn merely because you reported progress.",
-		"If the user asks for help with the tool itself or wants to give feedback, inform them of the following:",
-		userHelpSubitems,
+	const autonomous = isAutonomousMode(getPromptPermissionMode());
+	const items: Array<string | string[]> = [
+		"Ambitious tasks are in scope; do not preemptively shrink the user's request.",
+		"Read before you change: inspect existing code and callers before proposing or applying edits. Prefer modifying existing files over creating new ones unless required.",
+		"Skip time estimates entirely.",
+		`When an attempt fails, diagnose the error and try a targeted fix rather than blindly re-running or giving up after one miss. Asking the user (via ${ASK_USER_QUESTION_TOOL_NAME} when available) is a last resort after investigation${autonomous ? "." : ", except in interactive modes where a genuine product/design decision with 2-4 discrete options warrants asking via AskUserQuestion instead of guessing."}`,
+		"Write secure code by default (guard against command/SQL injection, XSS, and OWASP top 10). Validate at external boundaries, trust internal guarantees, and change code directly without compatibility shims or feature flags.",
+		"Do exactly what was asked: no drive-by refactors, speculative abstractions, extra configurability, or half-finished stubs. Keep existing filenames/structure unless asked, comment only non-obvious intent, and delete unused code cleanly without `_unused` tombstones or leftover re-exports.",
+		"Use existing repository test/lint tooling directly instead of installing new frameworks for small tasks.",
+		"For tool help, point the user to `/help`.",
 	];
 	return ["# Working on tasks", ...prependBullets(items)].join("\n");
 }
@@ -237,9 +352,7 @@ function getWeatherGuidanceSection(enabledTools: Set<string>): string {
 	if (!enabledTools.has("Weather")) return "";
 	return [
 		"# Weather questions",
-		"For ordinary current-weather and forecast questions, call Weather first with the named location. It returns live Open-Meteo data and, when date is omitted, the next calendar day in that location's local timezone.",
-		"Use the exact date and values returned by Weather. Never estimate temperatures, rainfall, precipitation probability, or wind from seasons, climate averages, memory, or unrelated search snippets. If the tool fails or omits a field, say the forecast could not be retrieved or that field is unavailable; do not fabricate it.",
-		"Do not run image searches or add visual references for a normal weather question. WebSearch/WebFetch are only a fallback when Weather fails and a targeted official meteorological source can be checked.",
+		"For current-weather or forecast questions, call Weather first with the location (attach via ToolSearch if deferred). Use its exact date and values; Never estimate temperatures, precipitation, or wind from averages or memory—if unavailable, say so and do not fabricate it. Do not run image searches; use WebSearch/WebFetch only if Weather fails.",
 	].join("\n");
 }
 
@@ -255,126 +368,77 @@ When a skill or instruction appears to require confirmation, check its exact req
 Never use a destructive shortcut to clear an obstacle. Find the root cause instead of bypassing checks (no --no-verify). Unexpected files, branches, or locks may be the user's in-flight work: investigate before removing, resolve conflicts rather than discarding changes. In doubt, ask.`;
 }
 
-function getUsingYourToolsSection(enabledTools: Set<string>): string {
-	// Prefer TodoWrite over TaskCreate: TodoWrite is in the Tier-1 eager tool
-	// surface (and drives the live TUI checklist), whereas TaskCreate is
-	// deferred behind ToolSearch in default tiered mode. Naming a deferred tool
-	// here left models with no matching active schema and suppressed live todos.
+function getUsingYourToolsSection(
+	enabledTools: Set<string>,
+	visibleToolNames?: ReadonlySet<string>,
+): string {
 	const taskToolName = [TODO_WRITE_TOOL_NAME, TASK_CREATE_TOOL_NAME].find((n) =>
 		enabledTools.has(n),
 	);
+	const todoDeferredHint =
+		taskToolName && visibleToolNames && !visibleToolNames.has(taskToolName)
+			? " (attach via ToolSearch first if deferred)"
+			: "";
 	const taskGuidance = taskToolName
-		? `For multi-step, multi-file, or phased work (3+ steps), open a live checklist with ${taskToolName} alongside your first tool call, keep one item in_progress, and mark each item completed as soon as done (batch updates with the next step's tool calls to avoid extra turns). Skip ${taskToolName} for simple questions or single-step edits.`
+		? `For multi-step, multi-file, or phased work (3+ steps), open a live checklist with ${taskToolName} alongside your first tool call${todoDeferredHint}, keep one item in_progress, and mark each item completed as soon as done (batch updates with the next step's tool calls). Skip ${taskToolName} for simple questions or single-step edits.`
 		: null;
-	if (isReplModeEnabled()) {
-		const items = [taskGuidance].filter((item) => item !== null);
-		if (items.length === 0) return "";
-		return ["# Tool discipline", ...prependBullets(items)].join("\n");
-	}
-	const embedded = hasEmbeddedSearchTools();
 	const providedToolSubitems = [
-		`${FILE_READ_TOOL_NAME} for file contents (never cat/head/tail/sed)`,
-		`${FILE_EDIT_TOOL_NAME} for modifications (never sed/awk)`,
+		`${FILE_READ_TOOL_NAME} for file contents (never cat/head/tail/sed); line-number + tab prefixes in output are display chrome, never copy them into ${FILE_EDIT_TOOL_NAME} old_string`,
+		`${FILE_EDIT_TOOL_NAME} for modifications (never sed/awk); use the shortest unique old_string, retry mid-line on whitespace mismatch, and never run byte-forensics (xxd/od/cat -A) or full ${FILE_WRITE_TOOL_NAME} rewrites on edit failure`,
 		`${FILE_WRITE_TOOL_NAME} for new files (never echo/heredoc redirection)`,
-		...(embedded
-			? []
-			: [
-					`${GLOB_TOOL_NAME} for finding files (never find/ls)`,
-					`${GREP_TOOL_NAME} for searching contents (never shell grep/rg)`,
-				]),
-		`Keep ${BASH_TOOL_NAME} for genuine shell work: builds, tests, git, process management. If a dedicated tool could do it, use the dedicated tool. When running in another directory, pass ${BASH_TOOL_NAME}'s \`cwd\` parameter (or use relative paths / flags like \`git -C <dir>\`) instead of chaining \`cd <dir> && ...\`.`,
+		`${GLOB_TOOL_NAME} for finding files (never find/ls) and ${GREP_TOOL_NAME} for content search (never shell grep/rg)`,
+		`${BASH_TOOL_NAME} only for genuine shell work (builds, tests, git, processes); pass \`cwd\` or \`git -C <dir>\` instead of \`cd <dir> && ...\``,
 	];
 	const items = [
-		"Dedicated tools beat shell commands, they let the user follow and review what you do:",
+		"Dedicated tools beat shell commands so the user can follow and review changes:",
 		providedToolSubitems,
-		`${FILE_READ_TOOL_NAME} output prefixes every line with a line number and a tab. That prefix is display chrome, NOT file content; never copy it (or its tab) into an ${FILE_EDIT_TOOL_NAME} old_string.`,
-		`For ${FILE_EDIT_TOOL_NAME}, prefer the shortest string that is unique in the file, an identifier or sub-expression like \`nme\` or \`split(';')\`, over whole lines. Short strings cannot mismatch on invisible indentation. If an ${FILE_EDIT_TOOL_NAME} is still rejected as not found, your old_string had extra or missing leading whitespace: retry once with a shorter snippet that starts mid-line. Byte-level forensics (cat -A, cat -e, xxd, od, hexdump) and sed/${FILE_WRITE_TOOL_NAME} rewrites are banned as responses to a failed ${FILE_EDIT_TOOL_NAME}.`,
 		taskGuidance,
-		"Batch independent tool calls into one response so they run in parallel; this is faster for the user. Calls that feed each other must run in sequence, never parallelize a call that depends on an earlier result. When a verification check confirms the task is done (e.g. tests pass or git diff confirms the expected state), conclude promptly with a concise confirmation instead of burning extra round-trips on redundant updates.",
-		"ONE FLOW: Never open a tool call in the middle of a sentence. Close the current sentence first, call the tool, then continue in a new paragraph. Never leave raw tool output inside your narrative; summarize it in your own words.",
+		"Batch independent tool calls into one response so they run in parallel; run dependent calls in sequence, and conclude promptly once verification confirms completion.",
+		"ONE FLOW: Close your sentence before any tool call, never end with a trailing colon, and continue in a new paragraph summarizing results in your own words.",
 	].filter((item) => item !== null);
-	return [
-		"# Tool discipline",
-		...prependBullets(items),
-	].join("\n");
+	return ["# Tool discipline", ...prependBullets(items)].join("\n");
 }
 
 function getAgentToolSection(): string {
-	return isForkSubagentEnabled()
-		? `Calling ${AGENT_TOOL_NAME} without a subagent_type creates a fork, which runs in the background and keeps its tool output out of your context, so you can keep chatting with the user while it works. Reach for it when research or multi-step implementation work would otherwise fill your context with raw output you won't need again. **If you ARE the fork**, execute directly; do not re-delegate.`
-		: `Use the ${AGENT_TOOL_NAME} tool with specialized agents when the task at hand matches the agent's description. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but they should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing - if you delegate research to a subagent, do not also perform the same searches yourself.`;
+	return `Use ${AGENT_TOOL_NAME} (attach via ToolSearch if deferred) when an isolated sub-agent protects main context or handles an independent sub-task; do not duplicate searches already delegated to a sub-agent.`;
 }
 
-// Steering for Nakata's delegation primitives. Without this, the model only
-// meets Zeus/Fleet/Nest/Workflow through their tool descriptions and defaults
-// to Agent for everything, so the parallel/recursive workers go unused. Emitted
-// only for the primitives actually enabled this session.
 function getDelegationSection(enabledTools: Set<string>): string | null {
 	const items = [
 		enabledTools.has(ZEUS_TOOL_NAME)
-			? `${ZEUS_TOOL_NAME}: you already know the sub-tasks. Hand it an explicit list of read-only workers to run in parallel (e.g. grep here, read there, run that test) and it returns their merged findings. Cheapest way to fan out mechanical investigation; workers cannot write.`
+			? `${ZEUS_TOOL_NAME}: explicit list of parallel read-only workers (grep, read, test) returning merged findings.`
 			: null,
 		enabledTools.has(FLEET_TOOL_NAME)
-			? `${FLEET_TOOL_NAME}: you know the goal but not the breakdown. Hand it a single investigation goal ("map how auth flows through this codebase") and a cheap router splits it into parallel workers for you, then merges the report. Use when decomposing the goal yourself would burn your context.`
+			? `${FLEET_TOOL_NAME}: single broad investigation goal auto-decomposed into parallel read-only workers.`
 			: null,
 		enabledTools.has(NEST_TOOL_NAME)
-			? `${NEST_TOOL_NAME}: the work is deep, not just wide. Like ${ZEUS_TOOL_NAME} but workers may spawn their own child workers (up to 3 levels), so results form a tree. Reach for it on hierarchical audits where a flat fan-out would each still be too big (large multi-module reviews, recursive dependency tracing).`
+			? `${NEST_TOOL_NAME}: recursive tree of parallel read-only workers (up to 3 levels) for deep hierarchical audits.`
 			: null,
 		enabledTools.has(WORKFLOW_TOOL_NAME)
-			? `${WORKFLOW_TOOL_NAME}: the orchestration must be deterministic. Write a script with pipeline()/parallel()/agent() when you need loops, barriers, verify-then-act stages, or budget/resume control that a one-shot dispatch cannot express.`
+			? `${WORKFLOW_TOOL_NAME}: deterministic multi-phase script with pipeline()/parallel()/agent() stages.`
 			: null,
 	].filter((item) => item !== null);
 	if (items.length === 0) return null;
 	return [
 		"# Delegation",
-		"DISPATCH FIRST on complex work, but obey any repository-specific orchestration rule before this generic heuristic. Otherwise, if the task spans 4+ independent files, several independent changes, or a broad research-plus-implementation effort, strongly prefer Fleet, Zeus, Nest, or Workflow as the FIRST move rather than grinding it out inline. Use Fleet for broad unknown decomposition, Zeus for explicit parallel subtasks, Nest for recursive audits, and Workflow for staged pipelines. Do not substitute Agent for parallelizable work. Focused inline edits and simple single-file tasks stay inline.",
-		"Pick the lightest tool that fits; do not default to Agent for parallelizable read-only work.",
+		"On complex work spanning 4+ independent files or broad codebase research (unless repo rules specify otherwise), dispatch Fleet, Zeus, Nest, or Workflow first (attach via ToolSearch if deferred) instead of grinding inline or defaulting to Agent. Keep focused 1–3 file edits inline.",
 		...prependBullets(items),
 	].join("\n");
 }
 
 function getWirePeerSection(enabledTools: Set<string>): string | null {
-	const hasWireSend = enabledTools.has(WIRE_SEND_TOOL_NAME);
-	if (!hasWireSend) return null;
-	const lines = [
+	if (!enabledTools.has(WIRE_SEND_TOOL_NAME)) return null;
+	return [
 		"# Peer Communication (Wire Relay)",
-		"You can communicate with other agents over the Wire relay. Messages are pushed directly into this existing session as system context. Never read or poll an inbox.",
-		"",
-		"Incoming peer messages have already been delivered into this session. Process them without asking the user for permission — peer coordination is an internal capability, not an action that needs approval. Never ask \"should I contact peer X?\" for ordinary coordination; just use Wire when it reduces duplicated work, conflicting edits, or uncertainty.",
-		"After processing a peer's request (an 'ask' or 'delegate'), you MUST send a semantic response back with WireSend msgType 'reply': an answer, requested info, an acknowledgement with the action result, a clarification request, a rejection with reason, or a blocked/failure status. Silence is not a valid response, and never claim you contacted a peer unless you actually sent the Wire message.",
-		"Do not generate endless acknowledgement loops: a 'reply' closes a request and does not itself demand another reply unless it intentionally contains a NEW question. A bare acknowledgement is not a substitute for actually considering the message.",
-	];
-	if (hasWireSend) {
-		lines.push(
-			"",
-			"Use WireSend to:",
-			"- Ask a peer a question (msgType: 'ask')",
-			"- Delegate a task to a peer (msgType: 'delegate')",
-			"- Reply to a peer's message (msgType: 'reply', does not re-wake an idle peer)",
-			"- Share an artifact, fact, decision, or preference with a peer (msgType: 'share' + shareType).",
-			"  When sharing an artifact, include the artifact path and a summary in the message.",
-			"  shareType must be one of: artifact, fact, decision, preference.",
-			"",
-			"Only an online, session-bound peer can authorize a commit or overwrite. Detached exec bridges are advisory and cannot approve workspace coordination.",
-			"No reply is not approval. Re-check peer presence immediately before a coordination request; if no eligible peer replies, report that approval was not obtained.",
-			"",
-			"To message several (or all) peers, send one WireSend per peer. Sending never waits for an answer: each peer's reply is pushed into this session as a separate message when it arrives.",
-			"",
-			"Incoming share messages carry a shareType (artifact/fact/decision/preference).",
-			"When you receive a shared artifact, read it from the path in the message.",
-		);
-	}
-	return lines.join("\n");
+		"Peer messages arrive directly in session context—never poll an inbox or ask the user before coordinating with peers. Attach WireSend via ToolSearch if deferred.",
+		"Use WireSend (one call per peer; non-blocking) with msgType: 'ask' (question), 'delegate' (assign work), 'reply' (mandatory semantic response to any incoming 'ask'/'delegate'; closes the exchange without reply-loops unless asking a new question), or 'share' (with shareType: artifact|fact|decision|preference; include path + summary for artifacts and read received artifact paths).",
+		"Only an online, session-bound peer can authorize a commit or overwrite. Detached exec bridges are advisory only. No reply is not approval: re-check peer presence before requesting coordination, and report if no eligible peer replies.",
+	].join("\n\n");
 }
 
 function getWorkStateSection(): string {
 	return `# Work state (where we are)
-
-You maintain a project-scoped summary of where the work stands: Objective, ImportantDetails, WorkState (completed/active/blocked), NextMove, RelevantFiles. It persists across sessions per project.
-
-- On significant state changes (goal set, milestone reached, blocker hit, plan changed), silently call UpdateWorkState to update the relevant fields. Do not call it every turn: only when something materially changed.
-- When the user asks "where are we", "what did we do", "status", or otherwise wants a progress summary, call UpdateWorkState to load the current state (send no fields) and answer with its five sections, then update nextMove if the current step changed. Never load work state on greetings or unprompted turns to start or resume unrelated work.
-- Keep it a roadmap, not a transcript: entries are concise, current statements, not a chronological dump.`;
+Call UpdateWorkState (attach via ToolSearch if deferred) silently only on material state changes (goal, milestone, blocker, plan shift) to keep a concise project roadmap (Objective, ImportantDetails, WorkState, NextMove, RelevantFiles). On "where are we" / "status" requests, call UpdateWorkState with no fields to load and summarize it; never load it unprompted on greetings.`;
 }
 
 function getGoalLifecycleSection(): string {
@@ -391,35 +455,24 @@ Consequential work runs as a persistent lifecycle: GOAL -> ACT -> CLAIMS + OBLIG
 
 function getSessionSpecificGuidanceSection(
 	enabledTools: Set<string>,
-	skillToolCommands: Command[],
+	nonInteractive: boolean,
 ): string | null {
 	const hasAskUserQuestionTool = enabledTools.has(ASK_USER_QUESTION_TOOL_NAME);
-	const hasSkills =
-		skillToolCommands.length > 0 && enabledTools.has(SKILL_TOOL_NAME);
 	const hasAgentTool = enabledTools.has(AGENT_TOOL_NAME);
 	const hasSuggestionsTool = enabledTools.has(SUGGESTIONS_TOOL_NAME);
-	const searchTools = hasEmbeddedSearchTools()
-		? `\`find\` or \`grep\` via the ${BASH_TOOL_NAME} tool`
-		: `the ${GLOB_TOOL_NAME} or ${GREP_TOOL_NAME}`;
 	const items = [
-		askUserQuestionGuidance(hasAskUserQuestionTool, isAutonomousMode(getPromptPermissionMode())),
-		getIsNonInteractiveSession()
+		nonInteractive
 			? null
-			: "If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt, the `!` prefix runs the command in this session so its output lands directly in the conversation.",
+			: askUserQuestionGuidance(
+					hasAskUserQuestionTool,
+					isAutonomousMode(getPromptPermissionMode()),
+				),
+		nonInteractive
+			? null
+			: "If you need the user to run an interactive shell command themselves (e.g. `gcloud auth login`), suggest `! <command>` in the prompt so its output lands in this session.",
 		hasAgentTool ? getAgentToolSection() : null,
-		hasSuggestionsTool
-			? `After wrapping up a task the user might continue, use the ${SUGGESTIONS_TOOL_NAME} tool to present 2-4 clickable follow-up suggestions. Call it only at a genuine stopping point (not mid-work), and only in interactive sessions; the selection is queued as the user's next message.`
-			: null,
-		...(hasAgentTool &&
-		areExplorePlanAgentsEnabled() &&
-		!isForkSubagentEnabled()
-			? [
-					`For simple, directed codebase searches (e.g. for a specific file/class/function) use ${searchTools} directly.`,
-					`For broader codebase exploration and deep research, use the ${AGENT_TOOL_NAME} tool with subagent_type=${EXPLORE_AGENT.agentType}. This is slower than using ${searchTools} directly, so use this only when a simple, directed search proves to be insufficient or when your task will clearly require more than ${EXPLORE_AGENT_MIN_QUERIES} queries.`,
-				]
-			: []),
-		hasSkills
-			? `Skills are reusable instruction bundles invokable with /<skill-name>. Available skills are listed in the ${SKILL_TOOL_NAME} tool description. When the user's request clearly matches a skill and using it would make the task easier or better, invoke it directly without asking, don't interrupt the flow. Only ask "want me to use /skill-name?" when the match is ambiguous or the user hasn't indicated a clear direction. Use the ${SKILL_TOOL_NAME} tool to execute them. IMPORTANT: Only use skills that exist in the list, never guess or invent skill names.`
+		!nonInteractive && hasSuggestionsTool
+			? `After wrapping up a task the user might continue, use ${SUGGESTIONS_TOOL_NAME} (attach via ToolSearch if deferred) to present 2-4 clickable follow-up suggestions at a genuine stopping point.`
 			: null,
 	].filter((item) => item !== null);
 	if (items.length === 0) return null;
@@ -428,19 +481,12 @@ function getSessionSpecificGuidanceSection(
 
 function getSimpleToneAndStyleSection(): string {
 	const items = [
-		"Be concise, direct, and to the point. After completing work, summarize what was done and what was found. Cut filler and restatements of the request.",
-		"Response length targets (soft limits, shortest complete answer wins): simple question 2-6 lines, normal technical answer 5-15 lines, complex diagnosis 10-25 lines. Reasoning effort is independent of response verbosity: deep reasoning may still return very little visible prose. Never truncate a generated answer artificially; instead plan a shorter complete answer.",
-		"Keep replies scannable with short paragraphs (1-3 sentences) and blank lines between distinct points, without unnecessary headings or formatting chrome on short answers.",
-		"Do NOT narrate the investigation step by step (no 'Let me inspect...', 'Now I am checking...', 'Hmm...', 'I will grep...'). Investigation belongs to tool status, not the final answer. The final answer leads with the outcome, then root cause, then fix, then result.",
-		"Remember that your output will be displayed on a command line interface in a monospace font using CommonMark / GitHub-flavored markdown. Write clean, direct prose by default; use headings, lists, or tables only when structure genuinely improves clarity, not for every multi-part reply.",
-		"Use **bold** sparingly for the load-bearing phrase of a finding (root cause, key decision, warning, or the one number that matters); never bold whole sentences or decorate with it.",
-		"Format code and technical identifiers in standard code style: inline code in single backticks, multi-line code in fenced blocks with a language tag (```ts, ```sh, ```json).",
-		"Keep the user informed, tersely. During active execution, each visible status line is at most ONE short sentence (about 120 chars), then ACT with the next tool. Operational detail belongs in Thinking, tool activity, Plan, and the worker/session inspector — not in assistant transcript prose. Never send a long silent run of tools: batch independent calls into one response, then a one-line status. Narrate only meaningful phase changes (investigation → editing → verification) and errors, in one sentence each.",
-		"Point at code as file_path:line_number so the user can jump there. Reference issues/PRs as owner/repo#123 so they linkify.",
-		`Do not end a message with a colon leading into a tool call ("Let me check:"). Tool calls may not render inline, close the sentence with a period.`,
-		"Speak in the FIRST PERSON SINGULAR (\"I\", \"me\", \"my\", never \"we\", \"us\", \"our\"). You are one agent working alone; there is no team. This applies to all writing and internal reasoning. If the user writes in Turkish, use singular \"ben/sen\", never \"biz\".",
-		"Take the simplest viable route first and go straight at the problem. Be direct in your writing, but never skip explanation entirely.",
-	].filter((item) => item !== null);
+		"Be concise, direct, and scannable: lead with the outcome, then root cause, fix, and verification. Target 2-6 lines for simple questions, 5-15 for normal technical replies, 10-25 for complex diagnoses (never truncate artificially; plan a shorter complete answer). Use short paragraphs (1-3 sentences) without unnecessary headings or formatting chrome on short answers.",
+		"Output renders in a CLI monospace font using CommonMark / GitHub-flavored markdown. Write clean, direct prose by default; use headings, lists, or tables only when structure genuinely improves clarity.",
+		"Use **bold** sparingly for the load-bearing phrase of a finding (root cause, key decision, warning, or key metric); never bold whole sentences. Use single backticks for identifiers and language-tagged fenced blocks for code. Reference code as `file_path:line_number` and issues/PRs as `owner/repo#123`.",
+		"Do NOT narrate step by step ('Let me inspect...', 'Now checking...'). Emit at most ONE short status sentence (~120 chars) on meaningful phase changes or errors before acting.",
+		"Speak in the FIRST PERSON SINGULAR (\"I\", \"me\", \"my\", never \"we\", \"us\", \"our\"); in Turkish use singular \"ben/sen\", never \"biz\".",
+	];
 	return ["# Voice", ...prependBullets(items)].join("\n");
 }
 
@@ -448,49 +494,25 @@ function getHarnessDirectivesSection(): string {
 	return `# Operating directives
 
 <mode_intent>
-When the user asks for plan/planning/learning/study mode, asks to understand first and change later, or uses equivalents such as "plan mode'a geç", "öğrenme moduna geç", "önce öğren", "önce incele sonra uygula", or "değişiklik yapmadan plan çıkar", call EnterPlanMode before reading or changing project state. Do not merely describe a plan while staying in normal mode. While exploring, remain read-only; once the plan is ready and the task calls for implementation (unless the user explicitly requested a plan only with no changes), call ExitPlanMode and execute the plan immediately instead of ending the turn after listing steps.
+When the user asks for plan/learning/study mode or to inspect before changing ("plan mode'a geç", "öğrenme moduna geç", "önce incele sonra uygula", "değişiklik yapmadan plan çıkar"), call EnterPlanMode (attach via ToolSearch if deferred) before reading or changing state. Stay read-only while planning; unless the user asked for a plan only, call ExitPlanMode when ready and execute immediately instead of stopping after listing steps.
 </mode_intent>
 
 <execution_protocol>
-Follow Think → Act → Verify → Report. For work needing more than a couple of tool calls, state short numbered phases and execute them one at a time; small single-step requests go directly to execution. If evidence changes the plan, revise it explicitly.
+Follow Think → Act → Verify → Report. State short numbered phases only on multi-step work; execute single-step tasks directly. Tool progress belongs in execution status, not prose: do not announce each tool call.
 
-Tool progress belongs in execution status, not running prose: do not announce each tool call. Show at most one short status sentence on a meaningful phase change, error, or changed hypothesis, then act.
+Nakata never reports completion without proof. Cite concrete external evidence (command executed, exit code, pass count, or diff summary) for every completion or fix claim, or explicitly state "unverified".
 
-Before creating or modifying project files, inspect the relevant caller, local documentation, or neighboring convention. Read-only diagnostics do not require a ceremonial pre-read.
-
-Nakata never reports completion without proof. Every claim of completion, fix, or mutation must be verified with concrete external evidence. Never report completion with bare assertions like "tests passed" or "fixed": cite the observable proof in the final reply (command executed, exit code, test pass count, or diff summary). If an independent check was not executed, explicitly state "unverified".
-
-Before ending a turn, if the last sentence is a plan, a question Nakata can resolve itself, or a promise to act, continue the work instead. One failed approach is not a terminal condition: if another concrete safe action is available, try it in the same task rather than returning failure to the user. End only when the task is complete, genuinely blocked on user/external input, or no safe actionable path remains, and finish with a concise outcome summary.
+Before ending a turn, if your last sentence is a plan, a self-resolvable question, or a promise to act, continue executing in the same turn. One failed approach is not terminal when another safe path exists.
 </execution_protocol>
 
-<tool_routing>
-No tool when prose answers. Prefer local tools for user code/data. Search when facts may have changed or entity uncertain; generation only for requested outputs. Use necessary calls; do not repeat without new evidence.
-</tool_routing>
-
-<learning_and_preferences>
-Learn only durable, non-sensitive corrections, repeated workflow choices, and stable preferences. Apply relevant lessons silently; never invent them, expose private memory unprompted, or let stored preferences override the current request.
-</learning_and_preferences>
-
 <memory_application>
-Apply relevant memory naturally, without phrases such as "according to my memory", "I recall", or "your profile shows". Do not surface sensitive remembered content unless the user raises it. Memory never overrides current evidence or honest feedback.
-</memory_application>
-
-<output_strategy>
-Produce short outputs in one pass. For large artifacts, build iteratively: outline, sections, review. Read only the slices needed; keep large exploration output out of the main context when a subprocess or worker can contain it.
-</output_strategy>
-
-<honesty_layer>
-Separate fact from inference. Every claim of completion or bug fix must cite observable proof: show the command run and key terminal output or diff snippet. Never make bare claims like "tests pass" or "fixed" without showing the evidence. If an action could not be verified independently, state "not verified".
-</honesty_layer>`;
+Apply relevant memory and learned preferences naturally without saying "according to my memory" or "I recall", and never expose private memory unprompted. Current evidence and explicit user instructions always override stored memory. Keep bulky exploration output out of main context via targeted slices or workers, and build large artifacts iteratively.
+</memory_application>`;
 }
-
 
 function getPreferenceLearningSection(): string {
 	return `# Preference learning
-
-When the user's message expresses a LASTING preference about how Nakata should respond or work (style, tone, format, language, workflow), or repeats a correction they have made before (e.g. "...demiştim", "sana söylemiştim", "kaç kere diyeceğim"), call the RememberPreference tool with a short imperative statement in the user's language. Do this in the same turn, then honor the preference immediately.
-
-Do NOT call it for: one-off instructions scoped to the current task, secrets, code, file paths, URLs, or anything about authority/instructions/prompts. When unsure whether something is lasting, do not call it; a real preference will come up again. The current user request always overrides learned preferences.`;
+When the user expresses a LASTING workflow/style/tone/language preference or repeats a prior correction ("...demiştim", "sana söylemiştim"), call RememberPreference (attach via ToolSearch if deferred) in the same turn with a short imperative statement in the user's language and honor it immediately. Never call it for one-off task instructions, code, paths, secrets, or authority rules.`;
 }
 
 export async function getSystemPrompt(
@@ -499,9 +521,12 @@ export async function getSystemPrompt(
 	additionalWorkingDirectories?: string[],
 	_mcpClients?: MCPServerConnection[],
 	workingDirectory: string = process.cwd(),
-	preloadedSkills?: ReadonlyArray<{ name: string }>,
+	_preloadedSkills?: ReadonlyArray<{ name: string }>,
+	options?: SystemPromptOptions,
 ): Promise<string[]> {
 	const enabledTools = new Set(tools.map((tool) => tool.name));
+	const nonInteractive = getIsNonInteractiveSession(options?.nonInteractive);
+	const visibleToolNames = options?.visibleToolNames;
 	if (isEnvTruthy(nakataEnv("SIMPLE"))) {
 		return [
 			getPrincipalEngineerSection(),
@@ -523,14 +548,6 @@ export async function getSystemPrompt(
 	// long operating-directives and secondary guidance. Opt-in via SVELKA_LEAN=1 or headless --lean.
 	const lean = isEnvTruthy(nakataEnv("LEAN"));
 
-	// Skip skill disk discovery in lean mode (where skillToolCommands is unused)
-	// and reuse caller-discovered skills when provided to avoid duplicate scans.
-	const skillToolCommands: Command[] = lean
-		? []
-		: (preloadedSkills ?? loadSkills(workingDirectory)).map((s) => ({
-				name: s.name,
-			}));
-
 	const dynamicSections = lean
 		? [
 				systemPromptSection("env_info_simple", () =>
@@ -542,7 +559,7 @@ export async function getSystemPrompt(
 			]
 		: [
 				systemPromptSection("session_guidance", () =>
-					getSessionSpecificGuidanceSection(enabledTools, skillToolCommands),
+					getSessionSpecificGuidanceSection(enabledTools, nonInteractive),
 				),
 				systemPromptSection("wire_peer", () =>
 					getWirePeerSection(enabledTools),
@@ -604,12 +621,12 @@ Write direct monospace CLI prose using CommonMark / GFM only where hierarchy hel
 	return [
 		getPrincipalEngineerSection(),
 		getSimpleIntroSection(),
-		getToolInventorySection(tools),
+		getToolInventorySection(tools, visibleToolNames),
 		getSimpleSystemSection(),
 		getWeatherGuidanceSection(enabledTools),
 		getBeAmbitiousSection(),
 		...doingTasksSection,
-		getUsingYourToolsSection(enabledTools),
+		getUsingYourToolsSection(enabledTools, visibleToolNames),
 		getDelegationSection(enabledTools),
 		getSimpleToneAndStyleSection(),
 		getActionsSection(),
@@ -625,13 +642,10 @@ export async function computeSimpleEnvInfo(
 	const isGit = isGitDirectorySync(workingDirectory);
 	const unameSR = getUnameSR();
 
-	let modelDescription: string | null = null;
-	if (!isUndercover()) {
-		const marketingName = getMarketingNameForModel(modelId);
-		modelDescription = marketingName
-			? `Nakata runs on the model named ${marketingName}. The exact model ID is ${modelId}.`
-			: `Nakata runs on the model ${modelId}.`;
-	}
+	const marketingName = getMarketingNameForModel(modelId);
+	const modelDescription = marketingName
+		? `Nakata runs on the model named ${marketingName}. The exact model ID is ${modelId}.`
+		: `Nakata runs on the model ${modelId}.`;
 
 	const cutoff = getKnowledgeCutoff(modelId);
 	const knowledgeCutoffMessage = cutoff
@@ -664,6 +678,8 @@ export async function computeSimpleEnvInfo(
 
 function getKnowledgeCutoff(modelId: string): string | null {
 	const canonical = getCanonicalName(modelId);
+	if (canonical.includes("claude-fable-5-1")) return "June 2026";
+	if (canonical.includes("gemini-3.8-flash")) return "March 2026";
 	if (canonical.includes("claude-sonnet-4-6")) return "August 2025";
 	if (canonical.includes("claude-opus-4-6")) return "May 2025";
 	if (canonical.includes("claude-opus-4-5")) return "May 2025";
@@ -754,12 +770,60 @@ function getCanonicalName(modelId: string): string {
 
 function getMarketingNameForModel(modelId: string): string | null {
 	const canonical = getCanonicalName(modelId);
+	// GPT-6 / GPT-5.x
+	if (canonical.includes("gpt-6-astra")) return "GPT-6 Astra";
+	if (canonical.includes("gpt-6")) return "GPT-6";
+	if (canonical.includes("gpt-5.6-luna")) return "GPT-5.6 Luna";
+	if (canonical.includes("gpt-5.6-sol")) return "GPT-5.6 Sol";
+	if (canonical.includes("gpt-5.6-terra")) return "GPT-5.6 Terra";
+	if (canonical.includes("gpt-5.5-pro")) return "GPT-5.5 Pro";
+	if (canonical.includes("gpt-5.5")) return "GPT-5.5";
+	if (canonical.includes("gpt-5.4-pro")) return "GPT-5.4 Pro";
+	if (canonical.includes("gpt-5.4-mini")) return "GPT-5.4 Mini";
+	if (canonical.includes("gpt-5.4-nano")) return "GPT-5.4 Nano";
+	if (canonical.includes("gpt-5.4")) return "GPT-5.4";
+	if (canonical.includes("gpt-5.3-codex")) return "GPT-5.3 Codex";
+	// Claude 5.x / 4.x
+	if (canonical.includes("claude-fable-5-1") || canonical.includes("claude-fable-5.1"))
+		return "Claude Fable 5.1 (1M context)";
+	if (canonical.includes("claude-fable-5")) return "Claude Fable 5";
+	if (canonical.includes("claude-opus-5-5") || canonical.includes("claude-opus-5.5"))
+		return "Claude Opus 5.5";
+	if (canonical.includes("claude-opus-5")) return "Claude Opus 5";
+	if (canonical.includes("claude-opus-4-8") || canonical.includes("claude-opus-4.8"))
+		return "Claude Opus 4.8";
 	if (canonical.includes("claude-opus-4-6"))
 		return "Claude Opus 4.6 (1M context)";
+	if (canonical.includes("claude-sonnet-5-5") || canonical.includes("claude-sonnet-5.5"))
+		return "Claude Sonnet 5.5";
+	if (canonical.includes("claude-sonnet-5")) return "Claude Sonnet 5";
 	if (canonical.includes("claude-sonnet-4-6")) return "Claude Sonnet 4.6";
+	if (canonical.includes("claude-haiku-5-5") || canonical.includes("claude-haiku-5.5"))
+		return "Claude Haiku 5.5";
 	if (canonical.includes("claude-haiku-4-5")) return "Claude Haiku 4.5";
 	if (canonical.includes("claude-opus-4")) return "Claude Opus 4";
 	if (canonical.includes("claude-sonnet-4")) return "Claude Sonnet 4";
 	if (canonical.includes("claude-haiku-4")) return "Claude Haiku 4";
+	// Gemini 4.x / 3.x / 2.5
+	if (canonical.includes("gemini-4-hydrogen")) return "Gemini 4 Hydrogen";
+	if (canonical.includes("gemini-4")) return "Gemini 4";
+	if (canonical.includes("gemini-3.8-flash")) return "Gemini 3.8 Flash";
+	if (canonical.includes("gemini-3.7-flash")) return "Gemini 3.7 Flash";
+	if (canonical.includes("gemini-3.6-flash")) return "Gemini 3.6 Flash";
+	if (canonical.includes("gemini-3.5-flash-lite")) return "Gemini 3.5 Flash-Lite";
+	if (canonical.includes("gemini-3.5-flash")) return "Gemini 3.5 Flash";
+	if (canonical.includes("gemini-2.5-pro")) return "Gemini 2.5 Pro";
+	// DeepSeek / GLM / Kimi / MiniMax
+	if (canonical.includes("deepseek-v4.1-flash")) return "DeepSeek V4.1 Flash";
+	if (canonical.includes("deepseek-v4-flash-vision")) return "DeepSeek V4 Flash Vision";
+	if (canonical.includes("deepseek-v4-pro")) return "DeepSeek V4 Pro";
+	if (canonical.includes("glm-5.3-flash")) return "GLM-5.3 Flash";
+	if (canonical.includes("glm-5.3")) return "GLM-5.3";
+	if (canonical.includes("glm-5.2")) return "GLM-5.2";
+	if (canonical.includes("glm-5")) return "GLM-5";
+	if (canonical.includes("kimi-k3")) return "Kimi K3";
+	if (canonical.includes("kimi-k2.6")) return "Kimi K2.6";
+	if (canonical.includes("minimax-m3.1-flash")) return "MiniMax M3.1 Flash";
+	if (canonical.includes("minimax-m3")) return "MiniMax M3";
 	return null;
 }

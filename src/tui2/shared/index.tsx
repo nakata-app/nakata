@@ -290,13 +290,17 @@ export async function buildTuiRuntime(
 			lsp.navigate(action, p, line, character, query);
 	}
 
+	const visibleToolNames = new Set(
+		registry.toVisibleDefinitions().map((t) => t.name),
+	);
 	const promptSections = await getSystemPrompt(
-		registry.toVisibleDefinitions(),
+		registry.toDefinitions(),
 		providerConfig.model,
 		undefined,
 		mcp.promptConnections(),
 		ctx.cwd,
 		discoveredSkills,
+		{ visibleToolNames },
 	);
 	const envSectionIdx = promptSections.findIndex((s) =>
 		s.startsWith("# Environment"),
@@ -314,9 +318,9 @@ export async function buildTuiRuntime(
 	);
 	systemPrompt += deferredMcpPromptSection(mcp);
 
-	// Tiered contract: tell the model how to reach tools outside the eager set.
-	if (tiered) {
-		systemPrompt += `\n\n${tieredToolsNotice(registry.toVisibleDefinitions().length, registry.toDefinitions().length)}`;
+	// In lean mode # Tool inventory is omitted, so keep the compact tiered notice.
+	if (tiered && lean) {
+		systemPrompt += `\n\n${tieredToolsNotice(visibleToolNames.size, registry.toDefinitions().length)}`;
 	}
 
 	// Keep dynamic environment (CWD, git repo status) at the very tail so every
@@ -582,6 +586,7 @@ export async function buildTuiRuntime(
 					undefined,
 					ctx.cwd,
 					discoveredSkills,
+					{ nonInteractive: true },
 				)
 			).join("\n\n"),
 		baseRegistry: registry,

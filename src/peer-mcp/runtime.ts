@@ -316,6 +316,8 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 						undefined,
 						undefined,
 						cwd,
+						undefined,
+						{ nonInteractive: true },
 					)
 				).join("\n\n");
 			},

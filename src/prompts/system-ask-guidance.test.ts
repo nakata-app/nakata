@@ -5,9 +5,11 @@
 // resort" çerçevesi tüm modlarda soruyu caydırıcıydı (2026-08-30).
 
 import { describe, expect, test } from "bun:test";
+import { buildLazyFullRegistry } from "../cli/registry-setup.ts";
 import { clearSystemPromptSections } from "../constants/systemPromptSections.ts";
 import {
 	askUserQuestionGuidance,
+	computeSimpleEnvInfo,
 	getSystemPrompt,
 	isAutonomousMode,
 } from "./system.ts";
@@ -212,5 +214,81 @@ describe("Tool inventory", () => {
 	test("boş tool listesi envanter bölümü üretmez", async () => {
 		const sections = await promptWithDescTools([]);
 		expect(sections.some((s) => s.startsWith("# Tool inventory"))).toBe(false);
+	});
+
+	test("min10 tiered registry: kompakt kategori envanteri üretir ve ertelenmiş yetenek bölümlerini korur", async () => {
+		const reg = buildLazyFullRegistry();
+		const visibleToolNames = new Set(
+			reg.toVisibleDefinitions().map((t) => t.name),
+		);
+		const sections = await withStandardPrompt(() =>
+			getSystemPrompt(
+				reg.toDefinitions(),
+				"gpt-6-astra",
+				undefined,
+				undefined,
+				process.cwd(),
+				undefined,
+				{ visibleToolNames },
+			),
+		);
+		const inv = sections.find((s) => s.startsWith("# Tool inventory"));
+		expect(inv).toBeDefined();
+		expect(inv!.length).toBeLessThan(2000);
+		for (const deferred of [
+			"Skill",
+			"TodoWrite",
+			"Zeus",
+			"Fleet",
+			"WireSend",
+			"EnterPlanMode",
+		]) {
+			expect(inv).toContain(deferred);
+		}
+		const joined = sections.join("\n\n");
+		expect(joined).toContain("# Delegation");
+		expect(joined).toContain("# Peer Communication (Wire Relay)");
+		expect(joined).toContain("# Work state (where we are)");
+		expect(joined).toContain("# Preference learning");
+		expect(joined).toContain("open a live checklist with TodoWrite");
+	});
+});
+
+describe("non-interactive & model metadata", () => {
+	test("nonInteractive: true iken TUI '! <command>' ve Suggestions ipuçları sızmaz", async () => {
+		const reg = buildLazyFullRegistry();
+		const visibleToolNames = new Set(
+			reg.toVisibleDefinitions().map((t) => t.name),
+		);
+		const headlessPrompt = (
+			await withStandardPrompt(() =>
+				getSystemPrompt(
+					reg.toDefinitions(),
+					"gpt-6-astra",
+					undefined,
+					undefined,
+					process.cwd(),
+					undefined,
+					{ nonInteractive: true, visibleToolNames },
+				),
+			)
+		).join("\n\n");
+		expect(headlessPrompt).not.toContain("! <command>");
+		expect(headlessPrompt).not.toContain("clickable follow-up suggestions");
+	});
+
+	test("computeSimpleEnvInfo güncel model ailelerinin okunabilir adlarını üretir", async () => {
+		expect(await computeSimpleEnvInfo("gpt-6-astra")).toContain(
+			"model named GPT-6 Astra",
+		);
+		expect(await computeSimpleEnvInfo("claude-fable-5-1")).toContain(
+			"model named Claude Fable 5.1",
+		);
+		expect(await computeSimpleEnvInfo("gemini-4-hydrogen")).toContain(
+			"model named Gemini 4 Hydrogen",
+		);
+		expect(await computeSimpleEnvInfo("deepseek-v4.1-flash")).toContain(
+			"model named DeepSeek V4.1 Flash",
+		);
 	});
 });
