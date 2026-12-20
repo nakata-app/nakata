@@ -10,16 +10,23 @@ import { readCorrectionState } from "./store.ts";
 describe("open preference polarity for explicitly marked corrections", () => {
 	let home: string;
 	let prev: string | undefined;
+	let prevNakata: string | undefined;
 	beforeEach(() => {
 		prev = process.env.SVELKA_RUNTIME_HOME;
+		prevNakata = process.env.NAKATA_RUNTIME_HOME;
 		// The store refuses a path whose ancestry holds a symlink, and macOS tmpdir
 		// sits under the /var -> /private/var link, so resolve before creating.
 		home = mkdtempSync(join(realpathSync(tmpdir()), "observer-polarity-"));
 		process.env.SVELKA_RUNTIME_HOME = home;
+		// nakataEnv() prefers NAKATA_*; an ambient NAKATA_RUNTIME_HOME would
+		// shadow the temp home and pollute the operator's real corrections.
+		process.env.NAKATA_RUNTIME_HOME = home;
 	});
 	afterEach(() => {
 		if (prev === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 		else process.env.SVELKA_RUNTIME_HOME = prev;
+		if (prevNakata === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+		else process.env.NAKATA_RUNTIME_HOME = prevNakata;
 		rmSync(home, { recursive: true, force: true });
 	});
 

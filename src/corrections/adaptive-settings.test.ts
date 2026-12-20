@@ -57,7 +57,11 @@ describe("adaptive settings", () => {
   test("implicit adaptive settings and cursors share SVELKA_RUNTIME_HOME", () => {
     const runtimeHome = mkdtempSync(join(tmpdir(), "taste-runtime-home-"));
     const previous = process.env.SVELKA_RUNTIME_HOME;
+    const previousNakata = process.env.NAKATA_RUNTIME_HOME;
     process.env.SVELKA_RUNTIME_HOME = runtimeHome;
+    // nakataEnv() prefers NAKATA_*; an ambient NAKATA_RUNTIME_HOME would
+    // shadow the temp home and hit the operator's real settings.
+    process.env.NAKATA_RUNTIME_HOME = runtimeHome;
     try {
       setAdaptiveLearningEnabled(false);
       setAdaptiveCursor("git_history", "runtime-project", "cursor-1");
@@ -69,6 +73,8 @@ describe("adaptive settings", () => {
     } finally {
       if (previous === undefined) delete process.env.SVELKA_RUNTIME_HOME;
       else process.env.SVELKA_RUNTIME_HOME = previous;
+      if (previousNakata === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+      else process.env.NAKATA_RUNTIME_HOME = previousNakata;
     }
   });
 });

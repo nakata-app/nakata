@@ -57,7 +57,11 @@ test("delete cannot erase a peer update using an old revision or no revision", (
 test("Memory tool exposes and enforces the revision when replacing a fact", async () => {
 	const home = mkdtempSync(join(tmpdir(), "memory-tool-conflict-"));
 	const previous = process.env.SVELKA_RUNTIME_HOME;
+	const previousNakata = process.env.NAKATA_RUNTIME_HOME;
 	process.env.SVELKA_RUNTIME_HOME = home;
+	// nakataEnv() prefers NAKATA_*; an ambient NAKATA_RUNTIME_HOME would
+	// shadow the temp home and write to the operator's real memory dir.
+	process.env.NAKATA_RUNTIME_HOME = home;
 	try {
 		const ctx = {} as ToolContext;
 		await memoryTool.execute({ action: "write", name: "fact", content: "initial fact" }, ctx);
@@ -72,6 +76,8 @@ test("Memory tool exposes and enforces the revision when replacing a fact", asyn
 	} finally {
 		if (previous === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 		else process.env.SVELKA_RUNTIME_HOME = previous;
+		if (previousNakata === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+		else process.env.NAKATA_RUNTIME_HOME = previousNakata;
 		rmSync(home, { recursive: true, force: true });
 	}
 });

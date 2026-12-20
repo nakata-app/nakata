@@ -15,14 +15,20 @@ import { ensureThread, recordMessage } from "../../tools/wire-message-ledger.ts"
 // test's tmpdir. SVELKA_RUNTIME_HOME is read fresh on every runtimeHome()
 // call, so it is the correct (and only working) lever here.
 const origRuntimeHome = process.env.SVELKA_RUNTIME_HOME;
+const origNakataRuntimeHome = process.env.NAKATA_RUNTIME_HOME;
+// nakataEnv prefers NAKATA_* over SVELKA_*, so both must be redirected or
+// the ledger keeps reading the real ~/.nakata on machines that export it.
 afterEach(() => {
 	if (origRuntimeHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 	else process.env.SVELKA_RUNTIME_HOME = origRuntimeHome;
+	if (origNakataRuntimeHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+	else process.env.NAKATA_RUNTIME_HOME = origNakataRuntimeHome;
 });
 
 function setHome(): string {
 	const h = mkdtempSync(join(tmpdir(), "wire-ledger-cmd-"));
 	process.env.SVELKA_RUNTIME_HOME = h;
+	process.env.NAKATA_RUNTIME_HOME = h;
 	return h;
 }
 

@@ -20,10 +20,14 @@ const TEST_CWD = `/private/tmp/workstate-test-${process.pid}`;
 // parallel harness runs alongside files that mutate the same variable.
 let HOME = "";
 const prevRuntimeHome = process.env.SVELKA_RUNTIME_HOME;
+const prevNakataRuntimeHome = process.env.NAKATA_RUNTIME_HOME;
 
 beforeEach(() => {
 	HOME = mkdtempSync(join(tmpdir(), "svelka-workstate-home-"));
 	process.env.SVELKA_RUNTIME_HOME = HOME;
+	// nakataEnv() prefers NAKATA_*; an ambient NAKATA_RUNTIME_HOME would
+	// shadow the temp home and route the store to the real ~/.nakata.
+	process.env.NAKATA_RUNTIME_HOME = HOME;
 	rmSync(join(HOME, ".svelka", "projects", encodeCwd(TEST_CWD)), {
 		recursive: true,
 		force: true,
@@ -34,6 +38,8 @@ afterEach(() => {
 	rmSync(HOME, { recursive: true, force: true });
 	if (prevRuntimeHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 	else process.env.SVELKA_RUNTIME_HOME = prevRuntimeHome;
+	if (prevNakataRuntimeHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+	else process.env.NAKATA_RUNTIME_HOME = prevNakataRuntimeHome;
 });
 
 describe("workstate store", () => {

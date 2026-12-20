@@ -10,13 +10,17 @@ import { messageTokens } from "../../agent/compaction.ts";
 let home = "";
 
 const realRuntimeHome = process.env.SVELKA_RUNTIME_HOME;
+const realNakataRuntimeHome = process.env.NAKATA_RUNTIME_HOME;
 beforeEach(() => {
 	home = mkdtempSync(join(tmpdir(), "svelka-ctx-cmd-"));
 	process.env.SVELKA_RUNTIME_HOME = home;
+	process.env.NAKATA_RUNTIME_HOME = home;
 });
 afterEach(() => {
 	if (realRuntimeHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 	else process.env.SVELKA_RUNTIME_HOME = realRuntimeHome;
+	if (realNakataRuntimeHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+	else process.env.NAKATA_RUNTIME_HOME = realNakataRuntimeHome;
 	rmSync(home, { recursive: true, force: true });
 });
 

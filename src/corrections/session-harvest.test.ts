@@ -31,14 +31,21 @@ const project = { scope: "project" } as never;
 describe("startup taste axis: one-time decision", () => {
 	let home: string;
 	let prev: string | undefined;
+	let prevNakata: string | undefined;
 	beforeEach(() => {
 		prev = process.env.SVELKA_RUNTIME_HOME;
+		prevNakata = process.env.NAKATA_RUNTIME_HOME;
 		home = mkdtempSync(join(tmpdir(), "taste-axis-once-"));
 		process.env.SVELKA_RUNTIME_HOME = home;
+		// nakataEnv() prefers NAKATA_*; an ambient NAKATA_RUNTIME_HOME would
+		// shadow the temp home and read the operator's real sessions.
+		process.env.NAKATA_RUNTIME_HOME = home;
 	});
 	afterEach(() => {
 		if (prev === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 		else process.env.SVELKA_RUNTIME_HOME = prev;
+		if (prevNakata === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+		else process.env.NAKATA_RUNTIME_HOME = prevNakata;
 		rmSync(home, { recursive: true, force: true });
 	});
 

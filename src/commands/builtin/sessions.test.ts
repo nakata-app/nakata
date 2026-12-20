@@ -11,13 +11,20 @@ let home = "";
 // SVELKA_RUNTIME_HOME. Point it at a temp dir so tests never touch the real
 // ~/.svelka (node:os homedir() is cached, so HOME alone is not enough).
 const realRuntimeHome = process.env.SVELKA_RUNTIME_HOME;
+const realNakataRuntimeHome = process.env.NAKATA_RUNTIME_HOME;
 beforeEach(() => {
 	home = mkdtempSync(join(tmpdir(), "svelka-sessions-cmd-"));
+	// nakataEnv prefers NAKATA_* over SVELKA_*, and this machine exports
+	// NAKATA_RUNTIME_HOME globally, so both must point at the temp home or
+	// sessions leak into the real ~/.nakata and the list comes back empty.
 	process.env.SVELKA_RUNTIME_HOME = home;
+	process.env.NAKATA_RUNTIME_HOME = home;
 });
 afterEach(() => {
 	if (realRuntimeHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 	else process.env.SVELKA_RUNTIME_HOME = realRuntimeHome;
+	if (realNakataRuntimeHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+	else process.env.NAKATA_RUNTIME_HOME = realNakataRuntimeHome;
 	rmSync(home, { recursive: true, force: true });
 });
 

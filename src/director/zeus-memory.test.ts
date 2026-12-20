@@ -19,6 +19,7 @@ const profile: ZeusProfile = {
 const TEST_HOME = join(tmpdir(), "svelka-zeus-memory-test");
 const TEST_RECORDS = join(TEST_HOME, ".svelka", "learning", "lessons", "records");
 const PREV_HOME = process.env.SVELKA_RUNTIME_HOME;
+const PREV_NAKATA_HOME = process.env.NAKATA_RUNTIME_HOME;
 
 beforeAll(() => {
 	rmSync(TEST_HOME, { recursive: true, force: true });
@@ -44,11 +45,16 @@ beforeAll(() => {
 		}),
 	);
 	process.env.SVELKA_RUNTIME_HOME = TEST_HOME;
+	// nakataEnv() prefers NAKATA_*; an ambient NAKATA_RUNTIME_HOME would
+	// shadow the temp home and hit the operator's real lessons store.
+	process.env.NAKATA_RUNTIME_HOME = TEST_HOME;
 });
 
 afterAll(() => {
 	if (PREV_HOME === undefined) delete process.env.SVELKA_RUNTIME_HOME;
 	else process.env.SVELKA_RUNTIME_HOME = PREV_HOME;
+	if (PREV_NAKATA_HOME === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+	else process.env.NAKATA_RUNTIME_HOME = PREV_NAKATA_HOME;
 	rmSync(TEST_HOME, { recursive: true, force: true });
 });
 
