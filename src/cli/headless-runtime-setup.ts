@@ -248,7 +248,7 @@ export async function startHeadlessMcpAndLsp(opts: {
 	const writeStderr = opts.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
 	const mcp = new McpManager(opts.ctx.cwd);
 	if (!opts.developmentChild) {
-		await mcp.start((msg) => writeStderr(`${msg}\n`), { forceLazy: opts.lean });
+		await mcp.start((msg) => writeStderr(`${msg}\n`), { forceLazy: true });
 	}
 	for (const t of mcp.bridgedTools()) opts.registry.register(t);
 	for (const cmd of mcp.promptCommands()) {
