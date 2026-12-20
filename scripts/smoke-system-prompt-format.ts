@@ -152,7 +152,7 @@ const headlessSource = readFileSync(join(root, "src/cli/headless.ts"), "utf8");
 const tuiSource = readFileSync(join(root, "src/tui2/shared/index.tsx"), "utf8");
 const peerSource = readFileSync(join(root, "src/peer-mcp/runtime.ts"), "utf8");
 const ctxCwdPrompt =
-	/getSystemPrompt\(\s*(?:registry\.toDefinitions\(\)|subTools),\s*providerConfig\.model,\s*undefined,\s*(?:undefined|mcp\.promptConnections\(\)),\s*ctx\.cwd(?:,\s*(?:discoveredSkills|skillRegistry\.all\(\)))?,?\s*\)/gs;
+	/getSystemPrompt\(\s*(?:registry\.to(?:Visible)?Definitions\(\)|subTools),\s*providerConfig\.model,\s*undefined,\s*(?:undefined|mcp\.promptConnections\(\)),\s*ctx\.cwd(?:,\s*(?:discoveredSkills|skillRegistry\.all\(\)))?,?\s*\)/gs;
 check(
 	"headless forwards ctx.cwd to both root and sub-agent prompts",
 	(headlessSource.match(ctxCwdPrompt) ?? []).length === 2,
