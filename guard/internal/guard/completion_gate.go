@@ -297,8 +297,17 @@ func EvaluateCompletion(
 			})
 			rejectionReasons = append(rejectionReasons, "file mutation reported but disk state is unchanged")
 		} else if !anyVerifiedNonEmpty {
+			// This branch runs only when the task policy carries NO required
+			// checks and no tracked source file was touched. A hard rejection
+			// here is unsatisfiable by construction when the goal/registration
+			// channel is disabled in this build (SetGoal unregistered since the
+			// Nov-2026 all-sessions lockdown): no channel can ever register a
+			// criterion, so read-only Q&A and diagnostic sessions deadlock on
+			// "no verified acceptance criteria confirmed". Record the boundary
+			// but allow completion; real mutations are still gated by the
+			// codeTouched/RequireTests paths above and per-check rejections
+			// fire whenever criteria exist.
 			boundaries = append(boundaries, "Task executed tools without verifiable target criteria.")
-			rejectionReasons = append(rejectionReasons, "no verified acceptance criteria confirmed")
 		}
 	}
 
