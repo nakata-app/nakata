@@ -64,6 +64,12 @@ export type PermissionConfig = {
 	 * Loaded from settings.permissions.deny.
 	 */
 	deny?: string[];
+
+	/**
+	 * Ask-list rule strings (e.g. "mcp__github__create_pull_request(repo:acme*)", "Bash(git push:*)").
+	 * Loaded from settings.permissions.ask. Evaluated after deny and before allow.
+	 */
+	ask?: string[];
 	onlyTools?: string[];
 
 	/**

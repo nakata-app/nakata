@@ -75,7 +75,51 @@ describe("headless-stream", () => {
 		);
 		expect(res.exitCode).toBe(0);
 		expect(res.jsonResult?.isError).toBe(false);
+		expect(res.earlierResults).toBeUndefined();
 		expect(JSON.parse(res.jsonResult?.result ?? "{}")).toEqual({ ok: true, count: 3 });
+	});
+
+	test("json mode populates earlierResults only when multiple turns emit text", async () => {
+		const single = await streamEvents(
+			gen([
+				{ type: "text", content: "Only turn answer" },
+				{ type: "turn_done" },
+				{ type: "done", stopReason: "end_turn" },
+			]),
+			{
+				json: true,
+				streamJson: false,
+				sessionId: "sess-single",
+				providerType: "openai",
+				model: "test-model",
+				io: { stdout: () => {}, stderr: () => {}, env: {} },
+			},
+		);
+		expect(single.earlierResults).toBeUndefined();
+		expect(single.jsonResult?.result).toBe("Only turn answer");
+
+		const multi = await streamEvents(
+			gen([
+				{ type: "text", content: "Turn 1 answer" },
+				{ type: "turn_done" },
+				{ type: "text", content: "Turn 2 answer" },
+				{ type: "turn_done" },
+				{ type: "text", content: "Final background turn answer" },
+				{ type: "done", stopReason: "end_turn" },
+			]),
+			{
+				json: true,
+				streamJson: false,
+				sessionId: "sess-multi",
+				providerType: "openai",
+				model: "test-model",
+				io: { stdout: () => {}, stderr: () => {}, env: {} },
+			},
+		);
+		expect(multi.earlierResults).toEqual(["Turn 1 answer", "Turn 2 answer"]);
+		expect(multi.jsonResult?.result).toBe(
+			"Turn 1 answer\n\nTurn 2 answer\n\nFinal background turn answer",
+		);
 	});
 
 	test("exhausting event stream without done/error fails closed with exitCode 1", async () => {

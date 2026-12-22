@@ -120,12 +120,16 @@ export function emitHeadlessFinalOutput(opts: EmitHeadlessFinalOutputOptions): {
 		const finalized = opts.finalVerification
 			? applyVerificationToJsonResult(base, opts.finalVerification)
 			: base;
+		const earlierResults = opts.streamResult?.earlierResults;
 		writeStdout(
 			`${JSON.stringify({
 				type: "result",
 				subtype: finalized.subtype,
 				is_error: finalized.isError,
 				result: finalized.result,
+				...(earlierResults && earlierResults.length > 0
+					? { earlier_results: earlierResults }
+					: {}),
 				session_id: opts.sessionId,
 				model: opts.model,
 				stop_reason: opts.streamResult?.stopReason ?? null,

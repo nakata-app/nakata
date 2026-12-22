@@ -34,6 +34,8 @@ export interface StreamResult {
 	usage?: TokenUsage;
 	contextTokens?: number;
 	jsonResult?: StreamJsonResult;
+	/** Completed text answers of earlier turns when multiple turns produced text. */
+	earlierResults?: string[];
 }
 
 export interface StreamEventsOptions {
@@ -98,9 +100,18 @@ export async function streamEvents(
 	// not streamed, stdout stays a single parseable object. Diagnostics
 	// (thinking/tool) still go to stderr in both modes.
 	let collected = "";
+	let currentTurnText = "";
+	const turnTexts: string[] = [];
 	let wroteText = false;
 	let pendingTurnBoundary = false;
 	let textTail = "";
+	const finalizeEarlierResults = (): string[] | undefined => {
+		if (currentTurnText.length > 0) {
+			turnTexts.push(currentTurnText);
+			currentTurnText = "";
+		}
+		return turnTexts.length > 1 ? turnTexts.slice(0, -1) : undefined;
+	};
 	const buildResult = (
 		subtype: "success" | "error",
 		isError: boolean,
@@ -188,8 +199,12 @@ export async function streamEvents(
 									? "\n"
 									: "\n\n"
 							: "";
-					if (opts.json) collected += separator + ev.content;
-					else writeStdout(separator + ev.content.replace(/\*\*([^*]+)\*\*/g, "$1"));
+					if (opts.json) {
+						collected += separator + ev.content;
+						currentTurnText += ev.content;
+					} else {
+						writeStdout(separator + ev.content.replace(/\*\*([^*]+)\*\*/g, "$1"));
+					}
 					textTail = (textTail + separator + ev.content).slice(-2);
 					wroteText = true;
 					pendingTurnBoundary = false;
@@ -241,9 +256,13 @@ export async function streamEvents(
 				// paragraph. Defer insertion until more text actually arrives so the
 				// final result never gains trailing blank lines.
 				if (wroteText) pendingTurnBoundary = true;
+				if (opts.json && currentTurnText.length > 0) {
+					turnTexts.push(currentTurnText);
+					currentTurnText = "";
+				}
 				break;
 
-			case "done":
+			case "done": {
 				writeStderr(
 					`[done] stop_reason=${ev.stopReason ?? "end_turn"}\n`,
 				);
@@ -251,6 +270,7 @@ export async function streamEvents(
 				// Ensure text-mode stdout ends on a newline if it didn't get one.
 				if (!opts.json) writeStdout("\n");
 				emitEvalMetrics(ev.usage);
+				const earlierResults = opts.json ? finalizeEarlierResults() : undefined;
 				return {
 					exitCode: 0,
 					stopReason: ev.stopReason,
@@ -261,7 +281,9 @@ export async function streamEvents(
 							? buildSchemaResult()
 							: buildResult("success", false, collected)
 						: undefined,
+					...(earlierResults ? { earlierResults } : {}),
 				};
+			}
 
 			case "error":
 				writeStderr(`[error] ${ev.error ?? "unknown error"}\n`);

@@ -144,6 +144,29 @@ describe("headless-post-run", () => {
 			model: "claude-sonnet-4-5",
 			stop_reason: "end_turn",
 		});
+		expect("earlier_results" in parsedJson).toBe(false);
+
+		const multiJsonOut: string[] = [];
+		emitHeadlessFinalOutput({
+			outputFormat: "json",
+			sessionId: "sess-json-multi",
+			model: "claude-sonnet-4-5",
+			exitCode: 0,
+			streamResult: {
+				exitCode: 0,
+				stopReason: "end_turn",
+				jsonResult: { subtype: "success", isError: false, result: "turn 1\n\nturn 2" },
+				earlierResults: ["turn 1"],
+				usage: { input: 12, output: 8 },
+			},
+			finalVerification: null,
+			runMaxTurns: 10,
+			maxMsOverride: undefined,
+			interrupted: false,
+			writeStdout: (chunk) => multiJsonOut.push(chunk),
+		});
+		const parsedMultiJson = JSON.parse(multiJsonOut.join(""));
+		expect(parsedMultiJson.earlier_results).toEqual(["turn 1"]);
 
 		const streamOut: string[] = [];
 		emitHeadlessFinalOutput({

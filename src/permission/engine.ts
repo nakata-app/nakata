@@ -295,6 +295,121 @@ function mcpToolMatchesRule(toolName: string, ruleToolName: string): boolean {
 	return false;
 }
 
+const FORBIDDEN_PROP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isMcpScalar(value: unknown): value is string | number | boolean {
+	return (
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean"
+	);
+}
+
+/**
+ * Pure string wildcard match (`*` → any chars including `/`, `?` → any single
+ * char, `\*`/`\?` → literal `*`/`?`) for non-path MCP argument values.
+ */
+function mcpParamWildcardMatch(pattern: string, value: string): boolean {
+	let regexSrc = "^";
+	for (let i = 0; i < pattern.length; i++) {
+		const ch = pattern[i]!;
+		if (ch === "\\" && i + 1 < pattern.length) {
+			const next = pattern[++i]!;
+			regexSrc += next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			continue;
+		}
+		if (ch === "*") {
+			regexSrc += ".*";
+		} else if (ch === "?") {
+			regexSrc += ".";
+		} else {
+			regexSrc += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		}
+	}
+	regexSrc += "$";
+	return new RegExp(regexSrc, "s").test(value);
+}
+
+function resolveMcpParamValue(input: unknown, keyPath: string): unknown {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) {
+		return undefined;
+	}
+	const root = input as Record<string, unknown>;
+	if (FORBIDDEN_PROP_KEYS.has(keyPath)) return undefined;
+	if (Object.hasOwn(root, keyPath)) return root[keyPath];
+	if (!keyPath.includes(".")) return undefined;
+
+	let cur: unknown = root;
+	for (const seg of keyPath.split(".")) {
+		if (!seg || FORBIDDEN_PROP_KEYS.has(seg)) return undefined;
+		if (typeof cur !== "object" || cur === null || Array.isArray(cur)) {
+			return undefined;
+		}
+		if (!Object.hasOwn(cur, seg)) return undefined;
+		cur = (cur as Record<string, unknown>)[seg];
+	}
+	return cur;
+}
+
+/**
+ * Match an MCP permission rule `mcp__<server>__<tool>` or parameter-scoped
+ * `mcp__<server>__<tool>(<param>:<glob>[, <param2>:<glob2>])`.
+ *
+ * Fail-safe semantics:
+ *   - Malformed `<param>:<glob>` clauses never match (so a broken scoped allow
+ *     never degrades to a blanket tool-wide allow).
+ *   - Array arguments are strict under `allow` (non-empty and EVERY element
+ *     must match) and grabby under `deny`/`ask` (ANY matching element triggers).
+ */
+function mcpRuleMatchesCall(
+	parsed: PermissionRuleValue,
+	toolName: string,
+	input: unknown,
+	behavior: PermissionBehavior,
+): boolean {
+	if (!mcpToolMatchesRule(toolName, parsed.toolName)) return false;
+	if (parsed.ruleContent === undefined) return true;
+
+	const raw = parsed.ruleContent.trim();
+	if (!raw) return false;
+	const clauses = raw.split(/,(?=\s*[A-Za-z0-9_.-]+\s*:)/);
+	for (const rawClause of clauses) {
+		const clause = rawClause.trim();
+		const colon = clause.indexOf(":");
+		if (colon <= 0) return false;
+		const paramKey = clause.slice(0, colon).trim();
+		const pattern = clause.slice(colon + 1).trim();
+		if (!paramKey || pattern === "") return false;
+
+		const val = resolveMcpParamValue(input, paramKey);
+		if (isMcpScalar(val)) {
+			if (!mcpParamWildcardMatch(pattern, String(val))) return false;
+		} else if (Array.isArray(val)) {
+			if (behavior === "allow") {
+				if (
+					val.length === 0 ||
+					!val.every(
+						(item) =>
+							isMcpScalar(item) && mcpParamWildcardMatch(pattern, String(item)),
+					)
+				) {
+					return false;
+				}
+			} else if (
+				!val.some(
+					(item) =>
+						isMcpScalar(item) && mcpParamWildcardMatch(pattern, String(item)),
+				)
+			) {
+				return false;
+			}
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
 
 
 
@@ -320,9 +435,9 @@ function ruleStringMatchesCall(
 ): boolean {
 	const parsed = parseRuleString(ruleString);
 
-	// MCP tool match
+	// MCP tool match (whole-tool or parameter-scoped `mcp__server__tool(param:glob)`)
 	if (toolName.startsWith("mcp__")) {
-		return mcpToolMatchesRule(toolName, parsed.toolName);
+		return mcpRuleMatchesCall(parsed, toolName, input, behavior);
 	}
 
 	if (parsed.ruleContent === undefined) {
@@ -354,7 +469,7 @@ function ruleStringMatchesCall(
 		// (parsed.rulecontent's `undefined` was ruled out at the top of this fn).
 		const ruleContent = parsed.ruleContent;
 		const literalMatch = globMatch(ruleContent, norm(filePath), cwd);
-		if (behavior === "deny") {
+		if (behavior === "deny" || behavior === "ask") {
 			if (literalMatch) return true;
 			// A deny must ALSO match the symlink-resolved real target: a cwd-internal
 			// symlink (cwd/leak -> /etc/passwd) writes to the denied path while the
@@ -391,7 +506,7 @@ function ruleStringMatchesCall(
 			// cwd-internal symlink to a denied tree (Grep content-mode = exfil) is
 			// still caught. resolvedRealPath now resolves the literal prefix of a
 			// glob (Glob `pattern`) too, and firmlinkAliases re-adds the //etc form.
-			if (behavior === "deny") {
+			if (behavior === "deny" || behavior === "ask") {
 				const real = resolvedRealPath(p, cwd);
 				if (
 					real !== undefined &&
@@ -513,6 +628,10 @@ export function checkPermission(
 		const isDenied = denyRules.some((r) =>
 			ruleStringMatchesCall(r, toolName, input, "deny", ctx.cwd),
 		);
+		const askRules = config.ask ?? [];
+		const isAsked = askRules.some((r) =>
+			ruleStringMatchesCall(r, toolName, input, "ask", ctx.cwd),
+		);
 		// A structured toolRule (config.rules.toolRules) that denies or asks for this
 		// tool must ALSO override the always-permitted allow. Otherwise a deny/ask set
 		// via that channel is silently ignored for read-only tools, a false-security
@@ -547,13 +666,14 @@ export function checkPermission(
 				if (real === undefined) return false;
 				return firmlinkAliases(real).some((a) => globMatch(r.pattern, a, ctx.cwd));
 			});
-		if (!isDenied && !toolRuleOverride && !hasMatchingScopedPathRule) {
+		if (!isDenied && !isAsked && !toolRuleOverride && !hasMatchingScopedPathRule) {
 			return { behavior: "allow", reason: "always-permitted tool" };
 		}
 	}
 
-	// ── Step 3: policy settings, hard allow/deny lists ──────────────────────
+	// ── Step 3: policy settings, hard allow/deny/ask lists ───────────────────
 	const denyList = config.deny ?? [];
+	const askList = config.ask ?? [];
 	const allowList = config.allow ?? [];
 
 	for (const rule of denyList) {
@@ -561,6 +681,21 @@ export function checkPermission(
 			return {
 				behavior: "deny",
 				reason: `Denied by rule: ${rule}`,
+			};
+		}
+	}
+
+	for (const rule of askList) {
+		if (ruleStringMatchesCall(rule, toolName, input, "ask", ctx.cwd)) {
+			if (mode === "dontAsk") {
+				return {
+					behavior: "deny",
+					reason: dontAskRejectMessage(toolName, ` (matched ask rule: ${rule})`),
+				};
+			}
+			return {
+				behavior: "ask",
+				reason: `Ask required by rule: ${rule}`,
 			};
 		}
 	}
@@ -769,13 +904,25 @@ export function checkPermission(
 	if (toolName.startsWith("mcp__")) {
 		for (const ruleStr of denyList) {
 			const parsed = parseRuleString(ruleStr);
-			if (mcpToolMatchesRule(toolName, parsed.toolName)) {
+			if (mcpRuleMatchesCall(parsed, toolName, input, "deny")) {
 				return { behavior: "deny", reason: `MCP deny rule: ${ruleStr}` };
+			}
+		}
+		for (const ruleStr of askList) {
+			const parsed = parseRuleString(ruleStr);
+			if (mcpRuleMatchesCall(parsed, toolName, input, "ask")) {
+				if (mode === "dontAsk") {
+					return {
+						behavior: "deny",
+						reason: dontAskRejectMessage(toolName, ` (matched ask rule: ${ruleStr})`),
+					};
+				}
+				return { behavior: "ask", reason: `MCP ask rule: ${ruleStr}` };
 			}
 		}
 		for (const ruleStr of allowList) {
 			const parsed = parseRuleString(ruleStr);
-			if (mcpToolMatchesRule(toolName, parsed.toolName)) {
+			if (mcpRuleMatchesCall(parsed, toolName, input, "allow")) {
 				return { behavior: "allow", reason: `MCP allow rule: ${ruleStr}` };
 			}
 		}

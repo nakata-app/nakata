@@ -27,6 +27,7 @@ export interface Settings {
 		mode?: PermissionMode;
 		allow?: string[];
 		deny?: string[];
+		ask?: string[];
 		rules?: {
 			pathRules?: Array<{ pattern: string; action: string }>;
 			shellRules?: Array<{ pattern: string; action: string }>;
@@ -168,6 +169,8 @@ export function sanitizeProjectSettings(
 		const permissions: Record<string, unknown> = {};
 		const deny = validStringArray(data.permissions.deny);
 		if (deny !== undefined) permissions.deny = deny;
+		const ask = validStringArray(data.permissions.ask);
+		if (ask !== undefined) permissions.ask = ask;
 		if (isPlainObject(data.permissions.rules)) {
 			const rules: Record<string, unknown> = {};
 			for (const kind of ["pathRules", "shellRules", "toolRules"] as const) {
