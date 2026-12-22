@@ -346,6 +346,18 @@ const OPENROUTER_MODELS = [
 	// yerel pull (cloud tag yok, API 404); API rotası OpenRouter'da canlı
 	// (slug /models API'den doğrulandı).
 	"meta/muse-glimmer-1.5", // 30B, 1M ctx, vision+tools, Apache 2.0
+	// 2026-12-21 frontier: OpenRouter canlı /models API'den doğrulandı 2026-12-22
+	// (slug + created damgası + context_length). Native openai/anthropic key'i
+	// bu makinede yok, bu yüzden OPENAI_MODELS/ANTHROPIC_MODELS'a DEĞİL yalnızca
+	// OpenRouter rotasına eklenir.
+	"openai/gpt-6.2-cyber", // 2026-12-21, 1.05M ctx, GPT-6.2 Cyber
+	"anthropic/claude-opus-5.6", // 2026-12-21, 1M ctx, Claude Opus 5.6 (amiral)
+	"anthropic/claude-sonnet-5.6", // 2026-12-21, 1M ctx, Claude Sonnet 5.6
+	"subquadratic/subq-savant-1.5", // 2026-12-21, 4M ctx, SubQ Savant 1.5
+	"prime-intellect/intellect-4", // 2026-12-19, 1M ctx, INTELLECT-4
+	"prime-intellect/intellect-4:free", // 2026-12-19, 1M ctx, ücretsiz varyant
+	"google/gemini-helium", // 2026-12-18, 1M ctx, Gemini Helium
+	"~google/gemini-helium-latest", // 2026-12-18, 1M ctx, OpenRouter latest-router slug
 ];
 
 /** First curated OpenRouter ":free" model, offered when a paid route hits 402. */

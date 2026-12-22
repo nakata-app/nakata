@@ -37,3 +37,31 @@ test("catalog preserves curated routes and does not merge untrusted discovery", 
  // exact-match only: the vision-exp sibling is NOT a legacy checkpoint, must pass through
  expect(catalog.canonicalModelId("deepseek-v4-flash-vision-exp")).toBe("deepseek-v4-flash-vision-exp");
 });
+
+// 2026-12-21 frontier releases verified live against OpenRouter /models on
+// 2026-12-22. They must be curated (picker-visible) and route to openrouter,
+// while OpenAI/Anthropic non-native-key additions stay out of the native
+// provider catalogs so they never hit a missing native key.
+test("2026-12-21 frontier slugs are curated and routed via openrouter", () => {
+ const models = catalog.modelCatalog();
+ const frontier = [
+  "openai/gpt-6.2-cyber",
+  "anthropic/claude-opus-5.6",
+  "anthropic/claude-sonnet-5.6",
+  "subquadratic/subq-savant-1.5",
+  "prime-intellect/intellect-4",
+  "prime-intellect/intellect-4:free",
+  "google/gemini-helium",
+  "~google/gemini-helium-latest",
+ ];
+ for (const slug of frontier) {
+  expect(models).toContain(slug);
+  expect(catalog.catalogForType("openrouter")).toContain(slug);
+  expect(catalog.detectProviderType(slug)).toBe("openrouter");
+ }
+ expect(catalog.catalogForType("openai")).not.toContain("openai/gpt-6.2-cyber");
+ expect(catalog.catalogForType("anthropic")).not.toContain("anthropic/claude-opus-5.6");
+ expect(catalog.catalogForType("anthropic")).not.toContain("anthropic/claude-sonnet-5.6");
+ // The 402 fallback still picks the first curated :free route (nvidia), not a later one.
+ expect(catalog.freeOpenRouterModel()).toBe("nvidia/nemotron-3-ultra-550b-a55b:free");
+});
