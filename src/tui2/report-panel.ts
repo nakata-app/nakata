@@ -211,6 +211,14 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 	function key(k: ParsedKey) {
 		const tab = current();
 		if (!tab || k.eventType === "release") return false;
+		// Wheel events are navigation keys with coordinates in the SGR sequence.
+		if (!k.isPasted && (k.name === "wheelup" || k.name === "wheeldown")) {
+			const col = /^\x1b\[<\d+;(\d+);\d+[Mm]$/.exec(k.sequence ?? "")?.[1];
+			if (col ? Number(col) <= boundary : !focused) return false;
+			tab.offset += k.name === "wheelup" ? -3 : 3;
+			refresh();
+			return true;
+		}
 		if (k.name === "f6" && !k.isPasted) {
 			focused = !focused;
 			narrowHidden = !focused;

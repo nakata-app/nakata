@@ -121,3 +121,14 @@ test("mouse controls never take the composer keyboard", async () => {
 	click("×");
 	expect(t.draw()).toBe("CHAT 130");
 });
+
+test("SGR wheel follows the pointer without a focus change", async () => {
+	const t = setup();
+	await t.panel.show(t.write("long.txt", "Top line\n" + "Body\n".repeat(40)));
+	expect(t.draw()).toContain("Top line");
+	const wheel = (x: number) => t.panel.key({ name: "wheeldown", sequence: `\x1b[<65;${x};6M` } as ParsedKey);
+	expect(wheel(12)).toBe(false);
+	expect(wheel(106)).toBe(true);
+	expect(t.draw()).not.toContain("Top line");
+	expect(t.key("g")).toBe(false);
+});
