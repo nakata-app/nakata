@@ -268,6 +268,18 @@ export function fitContextBudget(
 			return next;
 		});
 	};
+	// Under pressure, discard stale generated context before cutting the
+	// user's actual request. Never remove the active turn's instructions.
+	const latestUser = bounded.findLastIndex(m => m.type === "user");
+	update((m, i) => {
+		if (total <= budgetTokens || m.type !== "user" || i === latestUser) return m;
+		const at = m.content.indexOf("\n\n[dynamic task context]\n# Current date\n");
+		if (at <= 0) return m;
+		const next = { ...m, content: m.content.slice(0, at) };
+		if (protectedTurns.has(m)) protectedTurns.add(next);
+		return next;
+	});
+	if (total <= budgetTokens) return { messages: bounded, changed: true };
 	update((m, i) => {
 		if (m.type === "user" && m.images?.length && i < lastRetainedAssistant) { return { ...m, images: undefined }; }
 		return m;

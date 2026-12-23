@@ -84,3 +84,17 @@ test("later user constraints survive group eviction and repeated lossy summaries
 		}
 	}
 });
+
+test("budget pressure drops historical date context before actual instructions", async () => {
+	const { fitContextBudget } = await import("./compaction.ts");
+	const marker = "\n\n[dynamic task context]\n# Current date\n";
+	const old = "Keep the migration local. " + "x".repeat(1200) + " Never publish.";
+	const latest = "Continue" + marker + "Today is Friday";
+	const messages: ConversationMessage[] = [
+		{ type: "user", content: old + marker + "z".repeat(8000) },
+		{ type: "assistant", content: "OK" }, { type: "user", content: latest },
+	];
+	const result = fitContextBudget(messages, 1100);
+	expect(result.messages.filter(m => m.type === "user").map(m => m.content)).toEqual([old, latest]);
+	expect(messages[0].content).toContain("z".repeat(8000));
+});
