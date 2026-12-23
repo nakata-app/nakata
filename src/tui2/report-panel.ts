@@ -104,7 +104,7 @@ function rowsFor(tab: Tab, width: number, theme: Theme) {
 		const max = Math.max(1, ...numbers);
 		const labels = values.map(row => row.filter((_, i) => !columns.some(c => c.i === i)).join(" "));
 		const w = Math.min(Math.floor(width / 2), labels.reduce((max, label) => Math.max(max, ansiVisibleWidth(label)), 0));
-		lines = [paintBold(column.label, theme.header), paint("← → ölçüt değiştir", theme.system), ""];
+		lines = [paintBold(column.label, theme.header), paint("‹ ›  Ölçüt seç", theme.system), ""];
 		for (const [i, label] of labels.entries()) {
 			const value = values[i][column.i];
 			const n = Math.round((width - w - 10) * numbers[i] / max);
@@ -129,6 +129,8 @@ function rowsFor(tab: Tab, width: number, theme: Theme) {
 export function createReportPanel(cwd: () => string, refresh: () => void, notice: (text: string) => void) {
 	const tabs: Tab[] = [];
 	let panelWidth = 0;
+	let narrowHidden = false;
+	const controls: { first: number; last: number; action: string }[] = [];
 	let active = 0, boundary = Infinity, page = 1, max = 0, serial = 0;
 	let focused = false, expanded = false, polling = false;
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -187,7 +189,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 				index = tabs.push({ path, ...data, offset: 0, mode: "preview", column: 0 }) - 1;
 			} else Object.assign(tabs[index], data, { cache: undefined });
 			active = index;
-			focused = true;
+			focused = expanded = narrowHidden = false;
 			timer ??= setInterval(() => void update(), 1200);
 			timer.unref();
 			refresh();
@@ -202,23 +204,43 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 			const tab = current();
 			if (!tab || extname(target) !== extname(tab.path)) notice("Açık dosyayla aynı uzantıyı kullan");
 			else void copyFile(tab.path, target, constants.COPYFILE_EXCL).then(() => notice("Kaydedildi · " + clean(basename(target))), fail);
-		} else if (!arg && current()) { focused = true; refresh(); }
+		} else if (!arg && current()) { narrowHidden = false; refresh(); }
 		else void show(arg || "benchmark");
 		return true;
 	}
 	function key(k: ParsedKey) {
 		const tab = current();
-		if (!tab || k.isPasted || k.ctrl || k.meta || k.eventType === "release") return false;
-		if (k.name === "f6") { focused = !focused; expanded = false; refresh(); return true; }
-		if (!focused) return false;
+		if (!tab || k.eventType === "release") return false;
+		if (k.name === "f6" && !k.isPasted) {
+			focused = !focused;
+			narrowHidden = !focused;
+			expanded = false;
+			refresh();
+			return true;
+		}
+		if (!focused && boundary === 0) {
+			if (k.name === "escape") { close(); return true; }
+			if (!k.isPasted && ["up", "down", "pageup", "pagedown", "home", "end"].includes(k.name ?? ""))
+				return action(k.name!);
+			expanded = false;
+			narrowHidden = true;
+			refresh();
+		}
+		if (k.isPasted || k.ctrl || k.meta || !focused) return false;
 		if (k.sequence === "/") {
 			focused = expanded = false;
 			refresh();
 			return false;
 		}
-		switch (k.name) {
+		return action(k.name ?? "", k.shift);
+	}
+	function action(name: string, shift = false) {
+		const tab = current();
+		if (!tab) return false;
+		switch (name) {
+			case "back": expanded = focused = false; narrowHidden = true; break;
 			case "escape": case "q": close(); return true;
-			case "tab": change(k.shift ? -1 : 1); return true;
+			case "tab": change(shift ? -1 : 1); return true;
 			case "e":
 				if (process.platform === "darwin" && !image.test(tab.path) && !/\.pdf$/i.test(tab.path)) {
 					void execute("/usr/bin/open", ["-t", tab.path], { timeout: 5000 }).catch(fail);
@@ -244,7 +266,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 				break;
 			}
 			case "left": case "right": {
-				const delta = k.name === "left" ? -1 : 1;
+				const delta = name === "left" ? -1 : 1;
 				const table = tab.mode === "chart" && chartTable(tab.text);
 				if (!table) { change(delta); return true; }
 				tab.column = (tab.column + delta + table.columns.length) % table.columns.length;
@@ -262,9 +284,11 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		session = id;
 		const { width, height, theme } = view;
 		const tab = current();
-		const full = expanded || width < 92;
+		const narrow = width < 80;
+		const full = expanded || narrow;
+		controls.length = 0;
 		boundary = Infinity;
-		if (!tab || overlay || (full && !focused) || height < 7 || width < 24) return render(state, view);
+		if (!tab || overlay || (narrow && narrowHidden && !expanded) || height < 7 || width < 24) return render(state, view);
 		const left = full ? 0 : Math.floor(width * 0.55);
 		boundary = left;
 		panelWidth = width - left;
@@ -276,7 +300,27 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		tab.offset = Math.max(0, Math.min(tab.offset, max));
 		const badge = tab.stamp === "missing" ? "ESKİ" : tab.mode === "chart" ? "GRAFİK" : tab.mode === "source" ? "KAYNAK" : "ÖNİZLEME";
 		const title = paintBold(badge, theme.header) + "  " + paint((active + 1) + "/" + tabs.length, theme.system) + "  " + clean(basename(tab.path));
-		const foot = focused ? (w < 46 ? "↑↓ G S F E Tab Esc" : "↑↓ G grafik S kaynak F tam E düzenle Tab Esc") : "F6  Panele geç";
+		let foot = "";
+		const button = (label: string, action: string) => {
+			const start = ansiVisibleWidth(foot);
+			const text = "[" + label + "]";
+			const end = start + ansiVisibleWidth(text);
+			if (end > w) return;
+			controls.push({ first: left + 3 + start, last: left + 2 + end, action });
+			foot += text + " ";
+		};
+		if (full) button("Sohbet", "back");
+		if (tab.mode === "chart") {
+			button("‹", "left");
+			button("›", "right");
+			button("Rapor", "g");
+		} else if (/\.(?:md|markdown)$/i.test(tab.path)) button("Grafik", "g");
+		if (!full) button("Tam", "f");
+		if (!image.test(tab.path) && !/\.pdf$/i.test(tab.path)) {
+			button(tab.mode === "source" ? "Rapor" : "Kaynak", "s");
+			if (process.platform === "darwin") button("Düzenle", "e");
+		}
+		if (tabs.length > 1) button("Sekme", "tab");
 		const percent = Math.round(100 * (tab.offset + page) / Math.max(page, body.length));
 		const rule = paint("─".repeat(w), theme.system);
 		const panel = [fitAnsi(title, w - 3) + "  ×", rule, ...body.slice(tab.offset, tab.offset + page)];
@@ -292,8 +336,10 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 			if (m.action === "press" && (m.button === 0 || (m.button & 64))) {
 				if (m.button & 64) current().offset += m.button & 1 ? 3 : -3;
 				else if (m.button === 0) {
-					focused = true;
-					if (m.row === 1 && m.col >= boundary + panelWidth - 1) close();
+					focused = false;
+					const hit = m.row === page + 4 && controls.find(c => m.col >= c.first && m.col <= c.last);
+					if (hit) action(hit.action);
+					else if (m.row === 1 && m.col >= boundary + panelWidth - 1) close();
 					else if (m.row === 1 && tabs.length > 1) change(1);
 				}
 				refresh();

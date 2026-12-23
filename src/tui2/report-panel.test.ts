@@ -32,6 +32,8 @@ test("chart, focus, narrow screen, overlay, source and session switch", async ()
 	const t = setup();
 	await t.panel.show(t.write("veri.md", "# Rapor\n\n| Grup | İlk | Son |\n|---|---|---|\n| A | 1 | 79 |\n| B | 2 | 96 |"));
 	expect(t.draw()).toContain("CHAT 71");
+	expect(t.key("g")).toBe(false);
+	t.key("f6");
 	t.key("g");
 	expect(t.draw()).toContain("█");
 	t.key("left");
@@ -52,6 +54,7 @@ test("live refresh, scrolling, tabs and close", async () => {
 	const t = setup();
 	await t.panel.show(t.write("a.txt", "one\n".repeat(24) + "end-of-file"));
 	expect(t.draw()).not.toContain("end-of-file");
+	t.key("f6");
 	t.key("end");
 	expect(t.draw()).toContain("end-of-file");
 	t.write("a.txt", "changed 雪 🌊");
@@ -59,6 +62,7 @@ test("live refresh, scrolling, tabs and close", async () => {
 	expect(t.draw()).toContain("changed");
 	await t.panel.show(t.write("b.html", "<h1>Title</h1><script>DO_NOT_RENDER</script>"));
 	expect(t.draw()).not.toContain("DO_NOT_RENDER");
+	t.key("f6");
 	t.key("tab");
 	expect(t.draw()).toContain("a.txt");
 	t.key("escape");
@@ -93,4 +97,27 @@ test("export copies without replacing files and strips terminal escapes from dis
 	t.panel.command("/preview export b.txt");
 	for (let i = 0; i < 50 && t.notes.length < 2; i++) await Bun.sleep(10);
 	expect(readFileSync(join(t.dir, "b.txt"), "utf8")).toBe("keep");
+});
+
+test("mouse controls never take the composer keyboard", async () => {
+	const t = setup();
+	await t.panel.show(t.write("table.md", "| Row | Value |\n|---|---|\n| A | 17 |"));
+	const click = (text: string) => {
+		const lines = t.draw().split("\n");
+		const row = lines.findIndex(line => line.includes(text));
+		expect(row).toBeGreaterThanOrEqual(0);
+		const col = ansiVisibleWidth(lines[row].split(text)[0]) + 1;
+		for (const action of ["press", "release"])
+			t.panel.mouse({ button: 0, action, col, row: row + 1 } as ParsedMouse, lines, () => [], null);
+	};
+	click("[Grafik]");
+	expect(t.draw()).toContain("GRAFİK");
+	for (const name of ["g", "s", "e", "q", "return", "up"]) expect(t.key(name)).toBe(false);
+	click("[Rapor]");
+	click("[Tam]");
+	expect(t.draw()).not.toContain("CHAT");
+	expect(t.key("h")).toBe(false);
+	expect(t.draw()).toContain("CHAT 71");
+	click("×");
+	expect(t.draw()).toBe("CHAT 130");
 });
