@@ -1,3 +1,4 @@
+import { createReportPanel } from "./report-panel.ts";
 import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
@@ -504,10 +505,11 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		process.stderr.write(`[core] vimEnabled=${vimEnabled} env=${process.env.SVELKA_VIM}\n`);
 	}
 	editState.vimMode = vimEnabled ? "normal" : "insert";
-	const commandNames = [...runtime.commandRegistry.infos().map((c) => c.name), "peer"];
+	const commandNames = [...runtime.commandRegistry.infos().map((c) => c.name), "peer", "preview"];
 	const commandDescriptions = new Map(
 		[
 			...runtime.commandRegistry.infos().map((c) => [c.name, c.description] as const),
+			["preview", "Open a local report · /preview benchmark or /preview <path> · F6 focus"] as const,
 			["peer", "Route the composer to a live ChatGPT peer (/peer list, /peer A, /peer local)."] as const,
 		],
 	);
@@ -626,8 +628,15 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		usageCodeChanges = loadUsage(runtime.ctx.cwd, runtime.session.id).codeChanges;
 	}
 
+	const reportPanel = createReportPanel(
+		() => runtime.ctx.cwd,
+		() => requestRender(),
+		(message) => showCopyHint(message, 4500),
+	);
 	const frameCtl = createFrameController({
-		activeRenderView,
+		activeRenderView: (state, view) => reportPanel.draw(
+			state, view, activeRenderView, overlays.hasAnyOpen(), runtime.session.id,
+		),
 		turnState,
 		overlays,
 		input,
@@ -921,6 +930,9 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		) {
 			return;
 		}
+		if (!overlays.hasAnyOpen() && reportPanel.mouse(
+			mouse, lastRenderedPlainLines, () => turnState.snapshot().rows, lastTranscriptRows,
+		)) return;
 		const result = handleMouseEvent(mouseDrag, mouse, {
 			width: process.stdout.columns ?? 80,
 			plainLines: lastRenderedPlainLines,
@@ -1916,7 +1928,9 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		applyModel,
 		applyEffort,
 		applyTheme,
-		submit: peerComposer.submitComposer,
+		submit: (text) => {
+			if (!reportPanel.command(text)) peerComposer.submitComposer(text);
+		},
 		handleQuestionAction,
 		deleteSession,
 		renameSession: (id, title, cwd) => {
@@ -2230,7 +2244,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		abortTurn: () => turnAcRef.current?.abort(),
 		markActivity,
 		handleMouse,
-		handleVoiceKey: pttCtl.handleVoiceKey,
+		handleVoiceKey: (key) =>
+			(!overlays.hasAnyOpen() && reportPanel.key(key)) || pttCtl.handleVoiceKey(key),
 		hasAnyOverlay: () => overlays.hasAnyOpen(),
 		isInputEmpty: () => input.text.length === 0,
 		isVimEnabled: () => vimEnabled,
@@ -2293,6 +2308,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		} catch {
 			process.stderr.write(exitSeq + PASTE_MODE_EXIT);
 		}
+		reportPanel.dispose();
 		frameCtl.dispose();
 	};
 
