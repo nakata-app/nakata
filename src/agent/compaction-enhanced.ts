@@ -13,7 +13,7 @@
 import type { LLMProvider } from "../provider/provider.ts";
 import { markSessionRewriteBase } from "../session/rewrite-guard.ts";
 import type { ConversationMessage } from "../types/core.ts";
-import { prepareSummaryInput, trimToolOutputs, sanitizeToolPairs, summarizeWithModelFallback } from "./compaction.ts";
+import { recentUserTurns, prepareSummaryInput, trimToolOutputs, sanitizeToolPairs, summarizeWithModelFallback } from "./compaction.ts";
 import {
 	type WorkState,
 	extractWorkStateUpdate,
@@ -314,9 +314,11 @@ export async function compactAnchored(
       (stateBlock ? `\n\n[Work state, refreshed]\n${stateBlock}` : ""),
   };
 
+  const keep = recentUserTurns(messages);
   const result = [
     ...preservedLeadingSystem,
     ...(preserved ? [preserved] : []),
+    ...oldMessages.filter(m => keep.has(m) && (preserveFirst || m !== messages[firstUserIndex])),
     summaryMessage,
     ...trimmedRecent,
   ];

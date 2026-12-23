@@ -147,7 +147,7 @@ function asStringList(value: unknown): string[] {
 }
 
 /** Persist a bounded workstate atomically without following a state/project symlink. */
-export function saveWorkState(cwd: string, raw: Partial<WorkState>): WorkState {
+export function saveWorkState(cwd: string, raw: Partial<WorkState>, owner?: string): WorkState {
 	assertWorkStatePathSafe(cwd);
 	const dir = workStateDir(cwd);
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -173,7 +173,9 @@ export function saveWorkState(cwd: string, raw: Partial<WorkState>): WorkState {
 			throw new Error(`stale workstate revision: expected ${expectedRevision}, current ${currentRevision}`);
 		}
 		const now = new Date().toISOString();
-		const snapshotId = activeSessionResolver?.();
+		const snapshotId = owner ?? activeSessionResolver?.();
+		if (snapshotId && !isValidSessionId(snapshotId)) throw new Error("invalid workstate session");
+		const sameOwner = !snapshotId || previous.sessionId === snapshotId;
 		const state: WorkState = {
 			objective: boundedString(raw.objective),
 			importantDetails: asStringList(raw.importantDetails),
@@ -187,8 +189,8 @@ export function saveWorkState(cwd: string, raw: Partial<WorkState>): WorkState {
 			updatedAt: now,
 			revision: currentRevision + 1,
 			...(snapshotId ? { sessionId: snapshotId } : typeof raw.sessionId === "string" ? { sessionId: boundedString(raw.sessionId) } : previous.sessionId ? { sessionId: previous.sessionId } : {}),
-			...(typeof raw.lastReliableAction === "string" ? { lastReliableAction: boundedString(raw.lastReliableAction) } : previous.lastReliableAction ? { lastReliableAction: previous.lastReliableAction } : {}),
-			createdAt: previous.createdAt || now,
+			...(typeof raw.lastReliableAction === "string" ? { lastReliableAction: boundedString(raw.lastReliableAction) } : sameOwner && previous.lastReliableAction ? { lastReliableAction: previous.lastReliableAction } : {}),
+			createdAt: (sameOwner && previous.createdAt) || raw.createdAt || now,
 		};
 		assertWorkStatePathSafe(cwd);
 		const serialized = JSON.stringify(state, null, 2);
@@ -234,6 +236,17 @@ export function loadSessionWorkState(cwd: string, sessionId: string): WorkState 
 	} catch {
 		return emptyWorkState();
 	}
+}
+
+/** A project revision guards the write, but only this session owns its content. */
+export function loadTaskState(cwd: string, sessionId?: string): WorkState {
+	const project = loadWorkState(cwd);
+	if (!sessionId) return project;
+	if (!isValidSessionId(sessionId)) return emptyWorkState();
+	if (project.sessionId === sessionId) return project;
+	const saved = loadSessionWorkState(cwd, sessionId);
+	const state = saved.sessionId && saved.sessionId !== sessionId ? emptyWorkState() : saved;
+	return { ...state, sessionId, revision: project.revision };
 }
 
 /** Called only with the project lock held; does not try to reacquire it. */
@@ -330,7 +343,7 @@ export function workStatePromptBlock(state: WorkState): string {
 		"PERSISTED WORK STATE (project-scoped; survives session restarts and earlier compactions).",
 		"It is a starting point, NOT ground truth: the conversation is authoritative. Correct any field the conversation contradicts, keep everything still valid, and drop finished or obsolete items.",
 		current,
-		`After the summary, emit the refreshed work state as a single JSON object between ${WORK_STATE_OPEN_TAG} and ${WORK_STATE_CLOSE_TAG} tags, with no prose or code fences inside the block. Keys: objective (string), importantDetails (string[]), workState {completed (string[]), active (string[]), blocked (string[])}, nextMove (string), relevantFiles (string[]). Include every key; use "" or [] when empty.`,
+		`Preserve current user decisions and prohibitions in importantDetails. Replace superseded decisions with the latest user correction. Record failed attempts and their causes in blocked, verified progress in completed, unfinished work in active and the immediate next step in nextMove. Never infer permission from a plan. After the summary, emit the refreshed work state as a single JSON object between ${WORK_STATE_OPEN_TAG} and ${WORK_STATE_CLOSE_TAG} tags, with no prose or code fences inside the block. Keys: objective (string), importantDetails (string[]), workState {completed (string[]), active (string[]), blocked (string[])}, nextMove (string), relevantFiles (string[]). Include every key; use "" or [] when empty.`,
 	].join("\n\n");
 }
 
@@ -457,11 +470,18 @@ export function stripWorkStateBlock(text: string): string {
 
 export function renderWorkStateCompact(state: WorkState): string {
 	const lines: string[] = [];
-	if (state.objective) lines.push(`Objective: ${state.objective}`);
-	if (state.workState.active.length > 0) lines.push(`Active: ${state.workState.active.join("; ")}`);
-	if (state.workState.blocked.length > 0) lines.push(`Blocked: ${state.workState.blocked.join("; ")}`);
-	if (state.nextMove) lines.push(`Next move: ${state.nextMove}`);
-	if (state.relevantFiles.length > 0) lines.push(`Relevant files: ${state.relevantFiles.join(", ")}`);
+	const field = (label: string, text: string, cap = 360) => {
+		const value = text.replace(/\s+/g, " ").trim();
+		if (value) lines.push(label + ": " + (value.length > cap ? value.slice(0, cap - 1) + "…" : value));
+	};
+	field("Objective", state.objective);
+	field("Decisions and constraints", state.importantDetails.join("; "), 900);
+	field("Completed", state.workState.completed.slice(-5).join("; "));
+	field("Active", state.workState.active.join("; "));
+	field("Blocked", state.workState.blocked.join("; "));
+	field("Last verified action", state.lastReliableAction ?? "");
+	field("Next move", state.nextMove);
+	field("Relevant files", state.relevantFiles.join(", "));
 	return lines.join("\n");
 }
 

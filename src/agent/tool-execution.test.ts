@@ -264,3 +264,57 @@ test("TodoWrite and WebFetch declare concurrencySafe: true", async () => {
 	expect(todoWriteTool.concurrencySafe).toBe(true);
 	expect(webFetchTool.concurrencySafe).toBe(true);
 });
+
+test("parallel batches sharing a manager never steal each other's completions", async () => {
+	const manager = new LocalToolOperationManager();
+	let waits = 0;
+	const wait = manager.wait.bind(manager);
+	manager.wait = id => { waits++; return wait(id); };
+	let running = 0;
+	let peak = 0;
+	const collect = async (prefix: string) => {
+		const calls = Array.from({ length: 32 }, (_, i) => call(prefix + i));
+		const runner: ToolRunner = {
+			isConcurrencySafe: () => true,
+			gate: async () => ({ approved: true }),
+			exec: async c => {
+				peak = Math.max(peak, ++running);
+				await Bun.sleep(prefix === "slow" ? 4 : 1);
+				running--;
+				return { content: c.id };
+			},
+		};
+		const seen = new Set<number>();
+		for await (const { index, result } of executeTurnTools(calls, {
+			executeTool: runner.exec, toolRunner: runner, operationManager: manager,
+		})) {
+			expect(result.content).toBe(calls[index].id);
+			expect(seen.has(index)).toBe(false);
+			seen.add(index);
+		}
+		expect(seen.size).toBe(32);
+	};
+	await Promise.all([collect("slow"), collect("fast")]);
+	expect(waits).toBe(64);
+	expect(peak).toBeGreaterThan(1);
+	expect(peak).toBeLessThanOrEqual(20);
+});
+
+test("a pending permission prompt does not hide a completed sibling", async () => {
+	const permit = Promise.withResolvers<void>();
+	const runner: ToolRunner = {
+		isConcurrencySafe: () => true,
+		gate: async c => {
+			if (c.id === "second") await permit.promise;
+			return { approved: true };
+		},
+		exec: async c => ({ content: c.id }),
+	};
+	const stream = executeTurnTools([call("first"), call("second")], {
+		executeTool: runner.exec, toolRunner: runner,
+	});
+	expect((await stream.next()).value).toEqual({ index: 0, result: { content: "first" } });
+	permit.resolve();
+	expect((await stream.next()).value).toEqual({ index: 1, result: { content: "second" } });
+	expect((await stream.next()).done).toBe(true);
+});

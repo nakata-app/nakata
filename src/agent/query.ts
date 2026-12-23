@@ -63,6 +63,7 @@ import { createQueryEpisodeLifecycle } from "./query-episode-lifecycle.ts";
 import { handleQueryDone, handleQueryError, type QueryTurnState } from "./query-finalize.ts";
 import { createQueryStreamGuard } from "./query-narration-guard.ts";
 import { precompactMessages } from "./query-precompact.ts";
+import { RouteHistory } from "../cost-router/adaptive.ts";
 import { autoRouteModel } from "./query-routing.ts";
 import { withRetry } from "./retry.ts";
 import {
@@ -78,7 +79,7 @@ import {
 	trackVerificationRunner,
 	type VerificationScope,
 } from "./verification-receipts.ts";
-import { loadWorkState, saveWorkState } from "./workstate.ts";
+import { loadTaskState, saveWorkState } from "./workstate.ts";
 
 /**
  * Compact a session's prior history and PERSIST the compacted form to disk when it
@@ -118,7 +119,7 @@ export async function compactAndPersist(
 	try {
 		const hook = await opts?.hooks?.run("PreCompact", { trigger: "auto" });
 		// Try anchored summary first (preserves previous context)
-		const workState = opts?.cwd ? loadWorkState(opts.cwd) : undefined;
+		const workState = opts?.cwd ? loadTaskState(opts.cwd, handle.id) : undefined;
 		const prevSummary = loadPreviousSummary(handle.path);
 		const {
 			messages: compacted,
@@ -139,15 +140,15 @@ export async function compactAndPersist(
 			},
 		);
 		opts?.signal?.throwIfAborted();
+		rewriteSession(handle, compacted);
 		if (summary) savePreviousSummary(handle.path, summary);
 		if (workStateUpdate && opts?.cwd) {
 			try {
-				saveWorkState(opts.cwd, workStateUpdate);
+				saveWorkState(opts.cwd, workStateUpdate, handle.id);
 			} catch {
 				/* best-effort; the compacted session is already rewritten */
 			}
 		}
-		rewriteSession(handle, compacted);
 		// Compaction shrinks the cached prefix on purpose; tell the cache guard
 		// so the next call's cache_read drop is not flagged as a break.
 		notifyCompaction(model);
@@ -418,7 +419,7 @@ export async function* runQuery(
 	if (opts.session) {
 		initCostTracker(opts.session.cwd, opts.session.handle.id);
 	}
-	autoRouteModel(opts);
+	let recordRoute = autoRouteModel(opts, opts.autoRoute && process.env.NAKATA_ADAPTIVE_ROUTER === "1" ? new RouteHistory() : undefined);
 
 	// ── Step 1: pre-process (compaction) ───────────────────────────────────────
 	let messages: ConversationMessage[] = opts.messages;
@@ -787,7 +788,15 @@ export async function* runQuery(
 			},
 		})) {
 			if (terminalEventSeen) continue;
-			if (event.type === "done" || event.type === "error") terminalEventSeen = true;
+			if (event.type === "done" || event.type === "error") {
+				terminalEventSeen = true;
+				if (recordRoute && !opts.signal?.aborted && event.outcome !== "BLOCKED" && event.outcome !== "INCONCLUSIVE") {
+					if (event.type === "error") recordRoute("error");
+					else if (event.outcome === "VERIFIED") recordRoute("verified");
+					else if (event.outcome === "FAILED") recordRoute("failed");
+				}
+				recordRoute = undefined;
+			}
 			evolutionObserver?.observe(event);
 			// M2: mirror each engine event into the durable Act (best-effort, no-op
 			// after the Act closes). The terminal `done` event is closed below, not

@@ -2,6 +2,7 @@
 // extracted from src/agent/engine.ts.
 
 import { DEFAULT_MAX_TURNS } from "../constants/common.ts";
+import { projectRepeatedReads } from "./read-context.ts";
 import { notifyCompaction } from "../provider/cache-guard.ts";
 import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
 import {
@@ -180,15 +181,20 @@ export async function prepareProviderWorkingSet(deps: {
 		Math.ceil((opts.systemPrompt.length + JSON.stringify(toolsForTurn).length) / 2.5) +
 		opts.maxTokens +
 		1024;
-	const fitted = fitContextBudget(messages, contextWindow - fixedTokens);
-	messages = fitted.messages;
+	const budget = contextWindow - fixedTokens;
+	let outgoing = projectRepeatedReads(messages);
+	const fitted = fitContextBudget(outgoing, budget);
 	if (fitted.changed) {
+		// Fitting may remove the referenced result. Fit original records and
+		// rebuild references only among the surviving full outputs.
+		messages = outgoing === messages ? fitted.messages : fitContextBudget(messages, budget).messages;
+		outgoing = projectRepeatedReads(messages);
 		notifyCompaction(opts.model);
 	}
 
 	const providerMessageBase: ConversationMessage[] = guard.asyncPending
 		? [
-				...messages,
+				...outgoing,
 				...guard.asyncPending.calls.map((call, index) => {
 					const ref = guard.asyncPending!.operations.find((op) => op.index === index);
 					const operation = ref ? operationManager.get(ref.operationId) : undefined;
@@ -205,7 +211,7 @@ export async function prepareProviderWorkingSet(deps: {
 				...(deferredSteering ?? []),
 				...(deferredSystems ?? []),
 			]
-		: messages;
+		: outgoing;
 
 	// Prefix stability omits ephemeral planText when prefixStable is enabled.
 	const planText = prefixStable ? undefined : opts.currentPlan?.();

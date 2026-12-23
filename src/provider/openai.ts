@@ -5,7 +5,7 @@ import type { CompletionEvent, CompletionRequest, ProviderConfig, ProviderType }
 import type { LLMProvider } from "./provider.ts";
 import { sanitizeToolPairing } from "./message-sanitize.ts";
 import { mark as ttftMark } from "../telemetry/latency-probe.ts";
-import { recordPromptState, checkCacheBreak } from "./cache-guard.ts";
+import { recordPromptState, checkCacheBreak, startRequestTiming } from "./cache-guard.ts";
 import { normalizeStopReason } from "./stop-reason.ts";
 import { collectCompletionText, maxToolArgumentChars } from "./stream-collect.ts";
 import { coerceToolInputBySchema } from "../tools/coerce-input.ts";
@@ -103,7 +103,9 @@ export class OpenAIProvider implements LLMProvider {
 		// TTFT probe (SVELKA_TTFT=1): mark the dispatch boundary. Streaming provider,
 		// so first_event/first_content ARE observable; true first-byte is
 		// SDK-abstracted (create() resolving = stream_open). Zero-cost when disabled.
+		const requestId = crypto.randomUUID();
 		const ttftMeta = {
+			requestId,
 			provider: this.type,
 			model: request.model,
 			endpoint: this.client.baseURL,
@@ -113,6 +115,7 @@ export class OpenAIProvider implements LLMProvider {
 		let ttftFirstEvent = false;
 		let ttftFirstContent = false;
 		const cacheGuardKey = recordPromptState({
+			requestId,
 			model: request.model,
 			system: systemMessage(wire.effectiveSystemPrompt, wire.wireModel),
 			tools: activeTools as { name?: string }[] | undefined,
@@ -123,6 +126,7 @@ export class OpenAIProvider implements LLMProvider {
 			messages: request.messages,
 			isKeepalive: request.isKeepalive,
 		});
+		const timing = startRequestTiming(requestId, this.type, request.model, request.isKeepalive);
 		try {
 			debugRenderLoop(`OpenAIProvider.create-before tools=${activeTools?.length ?? 0}`);
 			ttftMark("dispatch_start", ttftMeta);
@@ -281,6 +285,7 @@ export class OpenAIProvider implements LLMProvider {
 					if (reasoning) {
 						if (!ttftFirstContent) {
 							ttftFirstContent = true;
+							timing.content();
 							ttftMark("first_content", ttftMeta);
 						}
 						const cleanReasoning = filterDsmlChunk(reasoning, reasoningDsmlState);
@@ -295,6 +300,7 @@ export class OpenAIProvider implements LLMProvider {
 					if (delta.content) {
 						if (!ttftFirstContent) {
 							ttftFirstContent = true;
+							timing.content();
 							ttftMark("first_content", ttftMeta);
 						}
 						if (textToolProbeActive || textToolCapture) {
@@ -315,6 +321,11 @@ export class OpenAIProvider implements LLMProvider {
 					}
 
 					if (delta.tool_calls) {
+						if (delta.tool_calls.length && !ttftFirstContent) {
+							ttftFirstContent = true;
+							timing.content();
+							ttftMark("first_content", ttftMeta);
+						}
 						// Native tool_calls are authoritative; drop any textual duplicate or flush probe.
 						if (textToolCapture) {
 							textToolProbe = "";
@@ -416,8 +427,10 @@ export class OpenAIProvider implements LLMProvider {
 				}
 				if (!ttftFirstContent && (toolState.emitted.size > 0 || syntheticTextToolCalls > 0)) {
 					ttftFirstContent = true;
+					timing.content();
 					ttftMark("first_content", ttftMeta);
 				}
+				timing.finish("ok", capturedUsage?.input, capturedUsage?.output);
 				ttftMark("stream_end", {
 					...ttftMeta,
 					inputTokens: capturedUsage?.input,
@@ -430,6 +443,7 @@ export class OpenAIProvider implements LLMProvider {
 						capturedUsage.cacheHit,
 						capturedUsage.cacheMiss ?? 0,
 						request.isKeepalive,
+						requestId,
 					);
 				}
 				yield {
@@ -438,6 +452,8 @@ export class OpenAIProvider implements LLMProvider {
 					usage: capturedUsage,
 				};
 			} else {
+				timing.finish("error");
+				ttftMark("stream_end", { ...ttftMeta, note: "empty" });
 				yield {
 					type: "error",
 					error: `provider stream closed with no events (model: ${this.model})`,
@@ -445,10 +461,13 @@ export class OpenAIProvider implements LLMProvider {
 				};
 			}
 		} catch (err: unknown) {
+			timing.finish(request.signal?.aborted ? "cancelled" : "error");
 			ttftMark("stream_end", { ...ttftMeta, note: "error" });
 			const pending = coalescer.takePending();
 			if (pending) yield pending;
 			yield buildProviderFailureEvent(err, this.type, this.client.baseURL, request.model);
+		} finally {
+			timing.finish("cancelled");
 		}
 	}
 

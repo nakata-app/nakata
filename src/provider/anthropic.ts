@@ -19,7 +19,7 @@ import type {
 } from "../types/core.ts";
 import type { LLMProvider } from "./provider.ts";
 import { sanitizeToolPairing } from "./message-sanitize.ts";
-import { recordPromptState, checkCacheBreak } from "./cache-guard.ts";
+import { recordPromptState, checkCacheBreak, startRequestTiming } from "./cache-guard.ts";
 import { normalizeStopReason } from "./stop-reason.ts";
 import { collectCompletionText, maxToolArgumentChars } from "./stream-collect.ts";
 import { condenseErrorBody } from "./error-body.ts";
@@ -350,7 +350,9 @@ export class AnthropicProvider implements LLMProvider {
 		// Cache-guard phase 1: snapshot the exact wire-level cache prefix
 		// (tools + system + knobs) so a later cache_read drop can be explained.
 		// Keyed by model + first message; see cache-guard.ts.
+		const requestId = crypto.randomUUID();
 		const cacheGuardKey = recordPromptState({
+			requestId,
 			model: request.model,
 			system: body.system,
 			tools: body.tools as { name?: string }[] | undefined,
@@ -362,233 +364,247 @@ export class AnthropicProvider implements LLMProvider {
 			isKeepalive: request.isKeepalive,
 		});
 
-		let res: Response;
+		const timing = startRequestTiming(requestId, this.type, request.model, request.isKeepalive);
 		try {
-			res = await fetch(`${this.baseUrl}/v1/messages`, {
-				method: "POST",
-				headers: this.headers(extendedTtl ? ["extended-cache-ttl-2025-04-11"] : []),
-				body: JSON.stringify(body),
-				signal: request.signal,
-			});
-		} catch (err: unknown) {
-			yield {
-				type: "error",
-				error: err instanceof Error ? err.message : String(err),
-				retryable: !isAbortError(err),
-			};
-			return;
-		}
+			let res: Response;
+			try {
+				res = await fetch(`${this.baseUrl}/v1/messages`, {
+					method: "POST",
+					headers: this.headers(extendedTtl ? ["extended-cache-ttl-2025-04-11"] : []),
+					body: JSON.stringify(body),
+					signal: request.signal,
+				});
+			} catch (err: unknown) {
+				timing.finish(request.signal?.aborted ? "cancelled" : "error");
+				yield {
+					type: "error",
+					error: err instanceof Error ? err.message : String(err),
+					retryable: !isAbortError(err),
+				};
+				return;
+			}
 
-		if (!res.ok || !res.body) {
-			const text = await res.text().catch(() => "");
-			const ra = res.headers.get("retry-after");
-			yield {
-				type: "error",
-				error: `Anthropic API ${res.status}: ${condenseErrorBody(text).slice(0, 500)}`,
-				status: res.status,
-				retryable: res.status === 429 || res.status >= 500,
-				retryAfterMs: ra ? Number(ra) * 1000 : undefined,
-			};
-			return;
-		}
+			if (!res.ok || !res.body) {
+				const text = await res.text().catch(() => "");
+				const ra = res.headers.get("retry-after");
+				timing.finish(request.signal?.aborted ? "cancelled" : "error");
+				yield {
+					type: "error",
+					error: `Anthropic API ${res.status}: ${condenseErrorBody(text).slice(0, 500)}`,
+					status: res.status,
+					retryable: res.status === 429 || res.status >= 500,
+					retryAfterMs: ra ? Number(ra) * 1000 : undefined,
+				};
+				return;
+			}
 
-		const reader = res.body.getReader();
-		const decoder = new TextDecoder();
-		const buffer = { value: "" };
-		const blocks = new Map<number, BlockState>();
-		const toolArgumentLimit = maxToolArgumentChars();
-		let lastToolProgressAt = 0;
-		let stopReason: string | undefined;
-		let usageIn = 0;
-		let usageOut = 0;
-		let usageCacheRead = 0;
-		let usageCacheCreate = 0;
-		let sawDone = false;
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			const buffer = { value: "" };
+			const blocks = new Map<number, BlockState>();
+			const toolArgumentLimit = maxToolArgumentChars();
+			let lastToolProgressAt = 0;
+			let stopReason: string | undefined;
+			let usageIn = 0;
+			let usageOut = 0;
+			let usageCacheRead = 0;
+			let usageCacheCreate = 0;
+			let sawDone = false;
 
-		try {
-			while (true) {
-				const { done, value } = await readChunkWithIdleTimeout(reader, undefined, request.signal);
-				if (done) break;
-				const chunk = decoder.decode(value, { stream: true });
-				for (const line of drainLines(buffer, chunk)) {
-					const trimmed = line.trim();
-					if (!trimmed.startsWith("data:")) continue;
-					const payload = trimmed.slice(5).trim();
-					if (!payload || payload === "[DONE]") continue;
-					let ev: Record<string, unknown>;
-					try {
-						ev = JSON.parse(payload);
-					} catch {
-						continue; // skip a non-JSON keep-alive line
-					}
-
-					switch (ev.type) {
-						case "message_start": {
-							const u = (
-								ev.message as {
-									usage?: {
-										input_tokens?: number;
-										cache_read_input_tokens?: number;
-										cache_creation_input_tokens?: number;
-									};
-								}
-							)?.usage;
-							// Anthropic reports input_tokens EXCLUDING cached blocks. svelka caches
-							// the system prompt + tool definitions (cache_control above), so on a
-							// cache hit input_tokens is only the uncached delta, far below the real
-							// prompt size. The true context occupancy (what compaction gates on via
-							// the `context` field) is input + cache_read + cache_creation; fold them
-							// so `input` means the same full-prompt size that OpenAI's prompt_tokens
-							// already carries. Missing cache fields (non-caching wire like MiniMax)
-							// read 0, so behaviour is unchanged there.
-							const base = typeof u?.input_tokens === "number" ? u.input_tokens : 0;
-							usageCacheRead =
-								typeof u?.cache_read_input_tokens === "number"
-									? u.cache_read_input_tokens
-									: 0;
-							usageCacheCreate =
-								typeof u?.cache_creation_input_tokens === "number"
-									? u.cache_creation_input_tokens
-									: 0;
-							usageIn = base + usageCacheRead + usageCacheCreate;
-							// Cache-guard phase 2: a >5% and >2k drop in cache reads vs the
-							// previous call of this conversation is a confirmed cache break;
-							// logged to the ledger with its cause.
-							checkCacheBreak(cacheGuardKey, usageCacheRead, usageCacheCreate, request.isKeepalive);
-							break;
+			try {
+				while (true) {
+					const { done, value } = await readChunkWithIdleTimeout(reader, undefined, request.signal);
+					if (done) break;
+					const chunk = decoder.decode(value, { stream: true });
+					for (const line of drainLines(buffer, chunk)) {
+						const trimmed = line.trim();
+						if (!trimmed.startsWith("data:")) continue;
+						const payload = trimmed.slice(5).trim();
+						if (!payload || payload === "[DONE]") continue;
+						let ev: Record<string, unknown>;
+						try {
+							ev = JSON.parse(payload);
+						} catch {
+							continue; // skip a non-JSON keep-alive line
 						}
-						case "content_block_start": {
-							const idx = ev.index as number;
-							const cb = ev.content_block as {
-								type?: string;
-								id?: string;
-								name?: string;
-							};
-							blocks.set(idx, {
-								type:
-									cb?.type === "tool_use"
-										? "tool_use"
-										: cb?.type === "thinking"
-											? "thinking"
-											: cb?.type === "text"
-												? "text"
-												: "unknown",
-								toolId: cb?.id,
-								toolName: cb?.name,
-								json: "",
-							});
-							break;
-						}
-						case "content_block_delta": {
-							const idx = ev.index as number;
-							const delta = ev.delta as {
-								type?: string;
-								text?: string;
-								thinking?: string;
-								partial_json?: string;
-								signature?: string;
-							};
-							if (delta?.type === "text_delta" && delta.text) {
-								yield { type: "text", content: delta.text };
-							} else if (delta?.type === "thinking_delta" && delta.thinking) {
-								yield { type: "thinking", content: delta.thinking };
-							} else if (delta?.type === "signature_delta" && delta.signature) {
-								const b = blocks.get(idx);
-								if (b) b.signature = (b.signature ?? "") + delta.signature;
-							} else if (delta?.type === "input_json_delta") {
-								const b = blocks.get(idx);
-								if (b) {
-									const fragment = delta.partial_json ?? "";
-									if (b.json.length + fragment.length > toolArgumentLimit) {
-										throw new Error(
-											`tool arguments exceeded ${toolArgumentLimit} characters ` +
-											`for ${b.toolName || "unknown tool"}`,
-										);
-									}
-									b.json += fragment;
-									// Throttled args-growth ping (same contract as the
-									// OpenAI path) so a big Edit/Write shows progress
-									// instead of dead air until the block seals.
-									const now = performance.now();
-									if (b.type === "tool_use" && b.json.length > 0 && now - lastToolProgressAt >= 150) {
-										lastToolProgressAt = now;
-										yield {
-											type: "tool_progress",
-											toolProgress: { name: b.toolName ?? "", chars: b.json.length, index: idx },
+
+						switch (ev.type) {
+							case "message_start": {
+								const u = (
+									ev.message as {
+										usage?: {
+											input_tokens?: number;
+											cache_read_input_tokens?: number;
+											cache_creation_input_tokens?: number;
 										};
 									}
-								}
+								)?.usage;
+								// Anthropic reports input_tokens EXCLUDING cached blocks. svelka caches
+								// the system prompt + tool definitions (cache_control above), so on a
+								// cache hit input_tokens is only the uncached delta, far below the real
+								// prompt size. The true context occupancy (what compaction gates on via
+								// the `context` field) is input + cache_read + cache_creation; fold them
+								// so `input` means the same full-prompt size that OpenAI's prompt_tokens
+								// already carries. Missing cache fields (non-caching wire like MiniMax)
+								// read 0, so behaviour is unchanged there.
+								const base = typeof u?.input_tokens === "number" ? u.input_tokens : 0;
+								usageCacheRead =
+									typeof u?.cache_read_input_tokens === "number"
+										? u.cache_read_input_tokens
+										: 0;
+								usageCacheCreate =
+									typeof u?.cache_creation_input_tokens === "number"
+										? u.cache_creation_input_tokens
+										: 0;
+								usageIn = base + usageCacheRead + usageCacheCreate;
+								// Cache-guard phase 2: a >5% and >2k drop in cache reads vs the
+								// previous call of this conversation is a confirmed cache break;
+								// logged to the ledger with its cause.
+								checkCacheBreak(cacheGuardKey, usageCacheRead, usageCacheCreate, request.isKeepalive, requestId);
+								break;
 							}
-							break;
-						}
-						case "content_block_stop": {
-							const idx = ev.index as number;
-							const b = blocks.get(idx);
-							if (b && b.type === "thinking" && b.signature) {
-								// Seal signal: engine stores this on the assistant message
-								// so the thinking block round-trips on the next call.
-								yield { type: "thinking", thinkingSignature: b.signature };
-							} else if (b && b.type === "tool_use") {
-								yield {
-									type: "tool_call",
-									toolCall: finalizeToolCall(b),
+							case "content_block_start": {
+								const idx = ev.index as number;
+								const cb = ev.content_block as {
+									type?: string;
+									id?: string;
+									name?: string;
 								};
+								if (cb?.type === "tool_use") timing.content();
+								blocks.set(idx, {
+									type:
+										cb?.type === "tool_use"
+											? "tool_use"
+											: cb?.type === "thinking"
+												? "thinking"
+												: cb?.type === "text"
+													? "text"
+													: "unknown",
+									toolId: cb?.id,
+									toolName: cb?.name,
+									json: "",
+								});
+								break;
 							}
-							break;
-						}
-						case "message_delta": {
-							const d = ev.delta as { stop_reason?: string };
-							if (d?.stop_reason) stopReason = normalizeStopReason(d.stop_reason);
-							const u = ev.usage as { output_tokens?: number };
-							if (typeof u?.output_tokens === "number") usageOut = u.output_tokens;
-							break;
-						}
-						case "message_stop":
-							sawDone = true;
-							break;
-						case "error": {
-							const e = ev.error as { message?: string; type?: string };
-							yield {
-								type: "error",
-								error: e?.message ?? "anthropic stream error",
-								retryable: !PERMANENT_STREAM_ERRORS.has(e?.type ?? ""),
-							};
-							return;
+							case "content_block_delta": {
+								const idx = ev.index as number;
+								const delta = ev.delta as {
+									type?: string;
+									text?: string;
+									thinking?: string;
+									partial_json?: string;
+									signature?: string;
+								};
+								if (delta?.type === "text_delta" && delta.text) {
+									timing.content();
+									yield { type: "text", content: delta.text };
+								} else if (delta?.type === "thinking_delta" && delta.thinking) {
+									timing.content();
+									yield { type: "thinking", content: delta.thinking };
+								} else if (delta?.type === "signature_delta" && delta.signature) {
+									const b = blocks.get(idx);
+									if (b) b.signature = (b.signature ?? "") + delta.signature;
+								} else if (delta?.type === "input_json_delta") {
+									const b = blocks.get(idx);
+									if (b) {
+										const fragment = delta.partial_json ?? "";
+										if (b.json.length + fragment.length > toolArgumentLimit) {
+											throw new Error(
+												`tool arguments exceeded ${toolArgumentLimit} characters ` +
+												`for ${b.toolName || "unknown tool"}`,
+											);
+										}
+										b.json += fragment;
+										// Throttled args-growth ping (same contract as the
+										// OpenAI path) so a big Edit/Write shows progress
+										// instead of dead air until the block seals.
+										const now = performance.now();
+										if (b.type === "tool_use" && b.json.length > 0 && now - lastToolProgressAt >= 150) {
+											lastToolProgressAt = now;
+											yield {
+												type: "tool_progress",
+												toolProgress: { name: b.toolName ?? "", chars: b.json.length, index: idx },
+											};
+										}
+									}
+								}
+								break;
+							}
+							case "content_block_stop": {
+								const idx = ev.index as number;
+								const b = blocks.get(idx);
+								if (b && b.type === "thinking" && b.signature) {
+									// Seal signal: engine stores this on the assistant message
+									// so the thinking block round-trips on the next call.
+									yield { type: "thinking", thinkingSignature: b.signature };
+								} else if (b && b.type === "tool_use") {
+									yield {
+										type: "tool_call",
+										toolCall: finalizeToolCall(b),
+									};
+								}
+								break;
+							}
+							case "message_delta": {
+								const d = ev.delta as { stop_reason?: string };
+								if (d?.stop_reason) stopReason = normalizeStopReason(d.stop_reason);
+								const u = ev.usage as { output_tokens?: number };
+								if (typeof u?.output_tokens === "number") usageOut = u.output_tokens;
+								break;
+							}
+							case "message_stop":
+								sawDone = true;
+								break;
+							case "error": {
+								const e = ev.error as { message?: string; type?: string };
+								timing.finish(request.signal?.aborted ? "cancelled" : "error");
+								yield {
+									type: "error",
+									error: e?.message ?? "anthropic stream error",
+									retryable: !PERMANENT_STREAM_ERRORS.has(e?.type ?? ""),
+								};
+								return;
+							}
 						}
 					}
 				}
+			} catch (err: unknown) {
+				timing.finish(request.signal?.aborted ? "cancelled" : "error");
+				yield {
+					type: "error",
+					error: err instanceof Error ? err.message : String(err),
+					retryable: !isAbortError(err),
+				};
+				return;
+			} finally {
+				// Cancel the body reader so an abandoned generator (consumer breaks early,
+				// or completeSync throws on an SSE error while the socket is still live)
+				// releases the HTTP connection instead of leaking it until GC. Guard the
+				// call: a real ReadableStreamDefaultReader always has cancel(), but a test
+				// mock (or an exotic body) may not.
+				if (typeof reader.cancel === "function") {
+					void reader.cancel().catch(() => {});
+				}
 			}
-		} catch (err: unknown) {
-			yield {
-				type: "error",
-				error: err instanceof Error ? err.message : String(err),
-				retryable: !isAbortError(err),
-			};
-			return;
-		} finally {
-			// Cancel the body reader so an abandoned generator (consumer breaks early,
-			// or completeSync throws on an SSE error while the socket is still live)
-			// releases the HTTP connection instead of leaking it until GC. Guard the
-			// call: a real ReadableStreamDefaultReader always has cancel(), but a test
-			// mock (or an exotic body) may not.
-			if (typeof reader.cancel === "function") {
-				void reader.cancel().catch(() => {});
-			}
-		}
 
-		// Emit done whenever the stream signalled completion (message_stop) or simply
-		// ended cleanly, carrying the usage the agent loop meters on.
-		if (sawDone || stopReason !== undefined || usageOut > 0) {
-			yield {
-				type: "done",
-				stopReason,
-				usage: {
-					input: usageIn,
-					output: usageOut,
-					cacheHit: usageCacheRead,
-					cacheMiss: usageCacheCreate,
-				},
-			};
+			// Emit done whenever the stream signalled completion (message_stop) or simply
+			// ended cleanly, carrying the usage the agent loop meters on.
+			if (sawDone || stopReason !== undefined || usageOut > 0) {
+				timing.finish("ok", usageIn, usageOut);
+				yield {
+					type: "done",
+					stopReason,
+					usage: {
+						input: usageIn,
+						output: usageOut,
+						cacheHit: usageCacheRead,
+						cacheMiss: usageCacheCreate,
+					},
+				};
+			}
+			timing.finish("error");
+		} finally {
+			timing.finish("cancelled");
 		}
 	}
 

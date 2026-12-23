@@ -3,6 +3,7 @@ import { pickCheapestAdequate, estimateTaskProfile, modelsForProvider, type Task
 import { modelCatalog } from "../provider/index.ts";
 import type { ConversationMessage } from "../types/core.ts";
 import { estimateTokens } from "./compaction.ts";
+import { RouteHistory } from "../cost-router/adaptive.ts";
 import type { QueryOptions } from "./query.ts";
 
 const STRUCTURED_REQUEST = /\b(?:return\s+only\s+(?:valid\s+|raw\s+)?json|json\s+schema|strict\s+json|valid\s+json\s+(?:object|array)|sadece\s+(?:geçerli\s+)?json|json\s+şema\w*|json\s+olarak\s+döndür)\b/i;
@@ -56,8 +57,11 @@ export function countUserTurns(messages: readonly ConversationMessage[]): number
 	return messages.filter((message) => message.type === "user").length || 1;
 }
 
-export function autoRouteModel(opts: QueryOptions): void {
-	if (!opts.autoRoute || !opts.session || opts.modelPinned) return;
+export function autoRouteModel(opts: QueryOptions, history?: RouteHistory) {
+	if (!opts.autoRoute || !opts.session) return;
+	// A fallback chain forces each configured model and cannot honor a new slug.
+	if (history && "servingModel" in opts.provider) return;
+	if (!history && opts.modelPinned) return;
 
 	const promptType = inferTaskPromptType(opts.messages);
 	const turn = countUserTurns(opts.messages);
@@ -78,6 +82,15 @@ export function autoRouteModel(opts: QueryOptions): void {
 		modelCatalog().filter((model) => model !== opts.model),
 		opts.provider.type,
 	);
+	if (history) {
+		const provider = opts.provider.type;
+		if (!opts.modelPinned) opts.model = history.choose(provider, promptType, profile, opts.model, available);
+		const model = opts.model;
+		const start = performance.now();
+		return (result: "verified" | "failed" | "error") => {
+			history.record({ at: Date.now(), provider, task: promptType, model, ms: performance.now() - start, result });
+		};
+	}
 	const chosen = pickCheapestAdequate(profile, [opts.model, ...available]);
 	if (chosen && chosen.model !== opts.model) opts.model = chosen.model;
 }

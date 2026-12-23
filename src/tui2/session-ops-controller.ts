@@ -3,7 +3,7 @@
 // refresh, manual /compact, and /recap (live summary & offline closed digest).
 
 import { compact } from "../agent/compaction.ts";
-import { loadWorkState, saveWorkState } from "../agent/workstate.ts";
+import { loadTaskState, saveWorkState } from "../agent/workstate.ts";
 import {
 	type InspectableSession,
 	listInspectableSessions,
@@ -243,8 +243,9 @@ export function createSessionOpsController(deps: SessionOpsControllerDeps) {
 		void (async () => {
 			try {
 				const cwd = deps.getCwd();
+				const owner = deps.getSessionId();
 				const window = readSessionWindow(
-					deps.getSessionId(),
+					owner,
 					cwd,
 					undefined,
 					1200,
@@ -264,10 +265,10 @@ export function createSessionOpsController(deps: SessionOpsControllerDeps) {
 					deps.getModel(),
 					{
 						keepRecent: 6,
-						workState: loadWorkState(cwd),
+						workState: loadTaskState(cwd, owner),
 						onWorkStateUpdate: (update) => {
 							try {
-								saveWorkState(cwd, update);
+								saveWorkState(cwd, update, owner);
 							} catch {
 								/* best-effort; the compacted session is already installed */
 							}

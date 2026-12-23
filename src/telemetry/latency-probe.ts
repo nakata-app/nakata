@@ -31,6 +31,7 @@ export type LatencyStage =
 	| "stream_end";
 
 export interface LatencyMeta {
+	requestId?: string;
 	provider?: string;
 	model?: string;
 	endpoint?: string;

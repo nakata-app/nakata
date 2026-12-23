@@ -73,3 +73,14 @@ describe("latency-analyze", () => {
 		expect(dist([]).n).toBe(0);
 	});
 });
+
+test("interleaved streams retain dispatch order and independent first content", () => {
+	const a = { requestId: "a" };
+	const b = { requestId: "b" };
+	const attempts = groupAttempts([
+		m("dispatch_start", 1, a), m("dispatch_start", 2, b),
+		m("first_content", 3, b), m("first_content", 4, b),
+		m("stream_end", 5, b), m("first_content", 8, a), m("stream_end", 10, a),
+	]);
+	expect(attempts.map(x => [x.ttftMs, x.genMs])).toEqual([[7, 2], [1, 2]]);
+});

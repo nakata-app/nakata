@@ -18,7 +18,7 @@ import {
 	formatVerdictCard,
 	runVerification,
 } from "../../agent/verification.ts";
-import { loadWorkState, saveWorkState } from "../../agent/workstate.ts";
+import { loadTaskState, saveWorkState } from "../../agent/workstate.ts";
 import { promoteArtifactsInMessages } from "../../artifacts/extract.ts";
 import { expandAtMentions, extractDroppedImages } from "../../cli/at-mention.ts";
 import {
@@ -378,7 +378,7 @@ export async function runTurn(
 					trigger: footprintRequested ? "footprint" : "auto",
 				});
 			}
-			const workState = loadWorkState(deps.ctx.cwd);
+			const workState = loadTaskState(deps.ctx.cwd, handle.id);
 			const compacted = await compact(
 				prior,
 				deps.providerRef.current,
@@ -389,7 +389,7 @@ export async function runTurn(
 					workState,
 					onWorkStateUpdate: (update) => {
 						try {
-							saveWorkState(deps.ctx.cwd, update);
+							saveWorkState(deps.ctx.cwd, update, handle.id);
 						} catch {
 							/* best-effort; the compacted session is already being rewritten */
 						}
@@ -517,7 +517,8 @@ export async function runTurn(
 	const events = runQuery({
 		provider: liveProvider,
 		model: deps.model,
-		modelPinned: Boolean(process.env.SVELKA_MODEL ?? loadModelName()),
+		autoRoute: process.env.NAKATA_ADAPTIVE_ROUTER === "1",
+		modelPinned: Boolean(process.env.SVELKA_MODEL || loadModelName()),
 		systemPrompt: ultraSystemPrompt,
 		maxTokens: isUltra
 			? Math.min(deps.maxTokens * 3, 32000)

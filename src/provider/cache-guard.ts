@@ -56,6 +56,7 @@ function hashOf(data: unknown): number {
 // ── State ───────────────────────────────────────────────────────────────────
 
 export interface PromptSnapshot {
+	requestId?: string;
 	model: string;
 	/** The exact wire values that form the cached prefix. */
 	system: unknown;
@@ -109,12 +110,12 @@ export function recordPromptState(snap: PromptSnapshot): string {
 	const systemChars = snap.systemChars ?? 0;
 	const messages = snap.messages ?? [];
 	const messageCount = messages.length;
-	const messageChars = JSON.stringify(messages).length;
-	// Exclude the newest message: append-only turns should preserve the prior prefix.
-	const messageFullHash = hashOf(messages);
+	const serializedMessages = JSON.stringify(messages);
+	const messageChars = serializedMessages.length;
+	const messageFullHash = hashOf(serializedMessages);
 
 	appendTelemetry({
-		ts: new Date().toISOString(), phase: "prompt", key, model: snap.model,
+		ts: new Date().toISOString(), phase: "prompt", requestId: snap.requestId, key, model: snap.model,
 		systemHash, toolsHash, knobsHash, systemChars, messageCount, messageChars, messageFullHash,
 	});
 
@@ -173,9 +174,10 @@ export function recordPromptState(snap: PromptSnapshot): string {
 		causes.push(`tools changed (${bits.join(" ") || "reordered"})`);
 		prev.perToolHashes = newHashes;
 	}
-	const preservedPrefix = messageCount >= prev.messageCount
-		? hashOf(messages.slice(0, prev.messageCount)) === prev.messageFullHash
-		: false;
+	const preservedPrefix = messageCount === prev.messageCount
+		? messageFullHash === prev.messageFullHash
+		: messageCount > prev.messageCount &&
+			hashOf(messages.slice(0, prev.messageCount)) === prev.messageFullHash;
 	if (!preservedPrefix) {
 		causes.push(`message prefix rewritten (${prev.messageCount}→${messageCount} messages, ${messageChars - prev.messageChars >= 0 ? "+" : ""}${messageChars - prev.messageChars} chars)`);
 	}
@@ -218,10 +220,11 @@ export function checkCacheBreak(
 	cacheReadTokens: number,
 	cacheCreationTokens: number,
 	isKeepalive = false,
+	requestId?: string,
 ): string | null {
 	const state = tracked.get(key);
 	appendTelemetry({
-		ts: new Date().toISOString(), phase: "usage", key,
+		ts: new Date().toISOString(), phase: "usage", requestId, key,
 		cacheRead: cacheReadTokens, cacheMiss: cacheCreationTokens,
 		keepalive: isKeepalive || undefined,
 	});
@@ -297,6 +300,28 @@ export function notifyCompaction(model: string): void {
 /** Test/reset hook. */
 export function resetCacheGuard(): void {
 	tracked.clear();
+}
+
+/** One record per logical completion, including SDK retries and consumer pauses.
+ * Usage can arrive before any content (Anthropic) or be absent entirely. */
+export function startRequestTiming(requestId: string, provider: string, model: string, keepalive = false) {
+	const start = performance.now();
+	let ttftMs: number | null = null;
+	let ended = false;
+	return {
+		content() {
+			ttftMs ??= performance.now() - start;
+		},
+		finish(status: "ok" | "error" | "cancelled", inputTokens?: number, outputTokens?: number) {
+			if (ended) return;
+			ended = true;
+			const totalMs = performance.now() - start;
+			appendTelemetry({
+				ts: new Date().toISOString(), phase: "latency", requestId, model, provider,
+				keepalive, status, ttftMs, totalMs, inputTokens, outputTokens,
+			});
+		},
+	};
 }
 
 function appendTelemetry(entry: Record<string, unknown>): void {

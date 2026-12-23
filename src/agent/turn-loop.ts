@@ -60,6 +60,12 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 	const { pendingCalls, opts, operationManager, skipToolReason, resolveGraceMs, noteToolSampleMs, guard } = input;
 	if (pendingCalls.length > 0) yield { type: "assistant_committed" };
 	const turnResults = new Array<ToolResult>(pendingCalls.length);
+	// Only coalesce UI timer ticks for homogeneous read workloads. Each result
+	// still streams immediately. Mixed and mutating batches retain every tick.
+	const readBurst = pendingCalls.length > 1 && pendingCalls.every(call =>
+		["Read", "Glob", "Grep", "LS"].includes(call.name));
+	let lastTick = performance.now();
+	let sinceTick = 0;
 	// Detach a single safe call first. Multi-call groups keep the streaming
 	// scheduler below so a fast sibling stays visible while another is slow.
 	// Detaching a whole multi batch would hide fast results until the slow
@@ -72,10 +78,15 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 		const batchStart = Date.now();
 		const graceMs = resolveGraceMs();
 		if (startedSafe.operations.length > 0) {
-			await Promise.race([
-				Promise.all(startedSafe.operations.map(op => operationManager.wait(op.operationId))),
-				new Promise<void>(resolve => setTimeout(resolve, graceMs)),
-			]);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					Promise.all(startedSafe.operations.map(op => operationManager.wait(op.operationId))),
+					new Promise<void>(resolve => { timer = setTimeout(resolve, graceMs); }),
+				]);
+			} finally {
+				clearTimeout(timer);
+			}
 		}
 		const allSettled = startedSafe.operations.every(op => {
 			const status = operationManager.get(op.operationId)?.status;
@@ -143,7 +154,12 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 				images: result.images,
 			},
 		};
-		await yieldToUi();
+		if (!readBurst || ++sinceTick >= 8 || performance.now() - lastTick >= 8) {
+			await yieldToUi();
+			lastTick = performance.now();
+			sinceTick = 0;
+		}
 	}
+	if (sinceTick) await yieldToUi();
 	return turnResults;
 }

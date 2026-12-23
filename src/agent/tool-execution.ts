@@ -222,49 +222,54 @@ async function* executePendingCalls(
 	steeringSignal?: AbortSignal,
 ): AsyncGenerator<{ index: number; result: ToolResult }> {
 	const manager = operationManager ?? new LocalToolOperationManager();
-	const pending = new Map<number, string>();
+	let pending = 0;
 	let anyStarted = false;
 	const shouldSkipForSteering = (): boolean => Boolean(anyStarted && steeringSignal?.aborted);
 	const gate = (call: ToolCall): Promise<GateOutcome> =>
 		shouldSkipForSteering()
 			? Promise.resolve({ approved: false, result: cancelledResult(STEERED_SKIP_MESSAGE) })
 			: gateCall(runner, call, signal, skipReason);
+	// One waiter per operation. A manager may be shared across concurrent
+	// turns, so never consume the global settlement stream for a local batch.
+	type Completion = { index: number; result: ToolResult };
+	const ready: Completion[] = [];
+	let wake: (() => void) | undefined;
+	const waitForChange = () => new Promise<void>(resolve => { wake = resolve; });
+	const notify = () => {
+		const resolve = wake;
+		wake = undefined;
+		resolve?.();
+	};
+	const watch = (index: number, id: string) => {
+		pending++;
+		const publish = (result: ToolResult) => {
+			ready.push({ index, result });
+			notify();
+		};
+		void manager.wait(id).then(publish, error => publish({
+			content: error instanceof Error ? error.message : String(error), isError: true,
+		}));
+	};
 	const finishNext = async () => {
-		for (;;) {
-			const operation = await manager.waitForSettled();
-			const entry = [...pending.entries()].find(([, operationId]) => operationId === operation.id);
-			// The manager may outlive this batch. Ignore terminal events owned by a
-			// different batch instead of misattributing their result.
-			if (!entry) continue;
-			const [index] = entry;
-			pending.delete(index);
-			return { index, result: operation.result ?? { content: "Tool operation settled without a result.", isError: true } };
-		}
+		while (!ready.length) await waitForChange();
+		pending--;
+		return ready.shift()!;
 	};
 	let i = 0;
 	while (i < calls.length) {
 		if (concurrencySafe(runner, calls[i].name)) {
 			while (i < calls.length && concurrencySafe(runner, calls[i].name)) {
-				if (pending.size >= MAX_TOOL_CONCURRENCY) yield await finishNext();
+				if (pending >= MAX_TOOL_CONCURRENCY) yield await finishNext();
 				const index = i++;
-				const approval = gate(calls[index]).then(outcome => ({ kind: "gate" as const, outcome }));
-				let outcome: GateOutcome;
-				// One permission prompt at a time, without blocking already-running
-				// siblings from publishing their results while that prompt is open.
-				for (;;) {
-					const event = await Promise.race([
-						approval,
-						...Array.from(
-							pending.entries(),
-							([pendingIndex, operationId]) => manager.wait(operationId).then(result => ({
-								kind: "result" as const,
-								item: { index: pendingIndex, result },
-							})),
-						),
-					]);
-					if (event.kind === "gate") { outcome = event.outcome; break; }
-					pending.delete(event.item.index);
-					yield event.item;
+				// Serialize prompts, but stream any completed sibling during a prompt.
+				let outcome: GateOutcome | undefined;
+				void gate(calls[index]).then(value => {
+					outcome = value;
+					notify();
+				});
+				while (!outcome) {
+					if (ready.length) yield await finishNext();
+					else await waitForChange();
 				}
 				if (!outcome.approved) { yield { index, result: outcome.result }; continue; }
 				if (signal?.aborted) {
@@ -280,9 +285,9 @@ async function* executePendingCalls(
 					calls[index],
 					() => runToolGuarded(runner.exec, calls[index]),
 				);
-				pending.set(index, operation.id);
+				watch(index, operation.id);
 			}
-			while (pending.size) yield await finishNext();
+			while (pending) yield await finishNext();
 		} else {
 			const index = i++;
 			if (shouldSkipForSteering()) {

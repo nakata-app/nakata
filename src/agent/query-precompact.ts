@@ -8,7 +8,7 @@ import { loadPreviousSummary, savePreviousSummary } from "../session/summary.ts"
 import { compact, fitContextBudget, shouldCompact } from "./compaction.ts";
 import { compactAnchored } from "./compaction-enhanced.ts";
 import type { QueryOptions } from "./query.ts";
-import { loadWorkState, saveWorkState } from "./workstate.ts";
+import { loadTaskState, saveWorkState } from "./workstate.ts";
 
 export type PrecompactResult =
 	| { ok: true; messages: ConversationMessage[] }
@@ -49,7 +49,7 @@ export async function precompactMessages(
 				// Use anchored summary if session handle available
 				if (opts.session) {
 					const prevSummary = loadPreviousSummary(opts.session.handle.path);
-					const workState = loadWorkState(opts.session.cwd);
+					const workState = loadTaskState(opts.session.cwd, opts.session.handle.id);
 					const {
 						messages: compacted,
 						summary,
@@ -70,7 +70,7 @@ export async function precompactMessages(
 					if (summary) savePreviousSummary(opts.session.handle.path, summary);
 					if (workStateUpdate) {
 						try {
-							saveWorkState(opts.session.cwd, workStateUpdate);
+							saveWorkState(opts.session.cwd, workStateUpdate, opts.session.handle.id);
 						} catch {
 							/* best-effort; session history is the source of truth */
 						}

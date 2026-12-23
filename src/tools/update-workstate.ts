@@ -15,7 +15,7 @@
 
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 import {
-	loadWorkState,
+	loadTaskState,
 	renderWorkState,
 	saveWorkState,
 	type WorkState,
@@ -31,7 +31,7 @@ async function executeUpdateWorkState(
 	input: Record<string, unknown>,
 	ctx: ToolContext,
 ): Promise<ToolResultData> {
-	const current = loadWorkState(ctx.cwd);
+	const current = loadTaskState(ctx.cwd, ctx.taskSessionId);
 	const rawWorkState = input["workState"];
 	if (rawWorkState !== undefined && (rawWorkState === null || typeof rawWorkState !== "object" || Array.isArray(rawWorkState))) {
 		return {
@@ -67,7 +67,7 @@ async function executeUpdateWorkState(
 		...(current.createdAt ? { createdAt: current.createdAt } : {}),
 	};
 
-	const saved = saveWorkState(ctx.cwd, merged);
+	const saved = saveWorkState(ctx.cwd, merged, ctx.taskSessionId);
 	return { content: `Work state updated.\n\n${renderWorkState(saved)}` };
 }
 
@@ -94,7 +94,7 @@ export const updateWorkStateTool: Tool = {
 				type: "array",
 				items: { type: "string" },
 				description:
-					"Decisions, non-obvious findings, and verified facts worth remembering. Keep to a handful of lines.",
+					"Current user decisions, prohibitions and verified findings. Replace obsolete decisions after corrections. Keep to a handful of lines.",
 			},
 			workState: {
 				type: "object",

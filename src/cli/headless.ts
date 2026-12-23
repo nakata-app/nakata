@@ -824,7 +824,8 @@ async function main(): Promise<void> {
 		: runQuery({
 			provider,
 			model: providerConfig.model,
-		modelPinned: Boolean(modelOverride ?? loadModelName()),
+		autoRoute: process.env.NAKATA_ADAPTIVE_ROUTER === "1",
+		modelPinned: Boolean(modelOverride || process.env.SVELKA_MODEL || loadModelName()),
 		systemPrompt,
 		maxTokens: providerConfig.maxTokens ?? 8192,
 		reasoningEffort: runtimeEffort() ?? providerConfig.reasoningEffort,

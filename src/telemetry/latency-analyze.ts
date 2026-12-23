@@ -26,21 +26,23 @@ export interface AttemptDecomp {
 	genMs: number | null;
 }
 
-/** Split a flat marker list into attempts. A new attempt begins at each
- *  dispatch_start; markers before the first dispatch_start are ignored. */
+/** Keep concurrent streams separate. Older probes have no ID and are sequential. */
 export function groupAttempts(marks: LatencyMark[]): AttemptDecomp[] {
 	const attempts: AttemptDecomp[] = [];
-	let cur: AttemptDecomp | null = null;
+	const active = new Map<string | undefined, AttemptDecomp>();
 	for (const m of marks) {
+		const id = m.meta?.requestId;
 		if (m.stage === "dispatch_start") {
-			if (cur) attempts.push(cur);
-			cur = { meta: { ...m.meta }, at: {}, segments: [], ttftMs: null, genMs: null };
+			const attempt: AttemptDecomp = { meta: { ...m.meta }, at: {}, segments: [], ttftMs: null, genMs: null };
+			attempts.push(attempt);
+			active.set(id, attempt);
 		}
+		const cur = active.get(id);
 		if (!cur) continue;
-		cur.at[m.stage] = m.at;
+		cur.at[m.stage] ??= m.at;
 		if (m.meta) cur.meta = { ...cur.meta, ...m.meta };
+		if (m.stage === "stream_end") active.delete(id);
 	}
-	if (cur) attempts.push(cur);
 	for (const a of attempts) finalize(a);
 	return attempts;
 }

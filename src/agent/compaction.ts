@@ -110,6 +110,21 @@ const DEFAULT_KEEP_RECENT = 6;
 const DEFAULT_MAX_TOOL_CHARS = 60_000;
 const COMPACT_MAX_OUTPUT_TOKENS = 4_096;
 
+/** Keep a bounded suffix of user turns in their original role and order.
+ * Count turns already retained in the tail so repeated summaries cannot grow it. */
+export function recentUserTurns(messages: ConversationMessage[], budget = 3200): Set<ConversationMessage> {
+	const keep = new Set<ConversationMessage>();
+	for (let i = messages.length - 1; i >= 0 && keep.size < 3; i--) {
+		const m = messages[i]!;
+		if (m.type !== "user") continue;
+		if (m.images?.length) break;
+		budget -= Math.ceil(m.content.length / CHARS_PER_TOKEN) + 16;
+		if (budget < 0) break;
+		keep.add(m);
+	}
+	return keep;
+}
+
 /** Bound one request without another model call. Keep instructions and the
  * newest assistant/tool group; older groups are evicted only as whole units.
  * This changes the provider working set, never the persisted transcript. */
@@ -176,6 +191,7 @@ export function fitContextBudget(
 		? (Math.floor(overshoot / hysteresisBand) + 1) * hysteresisBand
 		: Math.max(0, total - targetTokens);
 	let evicted = 0;
+	const protectedTurns = recentUserTurns(bounded, Math.min(3200, Math.floor(budgetTokens / 4)));
 	const firstAssistant = bounded.findIndex(m => m.type === "assistant");
 	const groups: Array<[number, number]> = [];
 	for (let cur = firstAssistant; cur >= 0 && cur < last; ) {
@@ -184,7 +200,8 @@ export function fitContextBudget(
 		// The leading user block carries the task and the rules; it is never
 		// evicted, so a group may only reclaim the user turn that introduced it
 		// past that block.
-		const start = cur > firstAssistant && bounded[cur - 1]?.type === "user" ? cur - 1 : cur;
+		const start = cur > firstAssistant && bounded[cur - 1]?.type === "user" &&
+			!protectedTurns.has(bounded[cur - 1]!) ? cur - 1 : cur;
 		groups.push([start, end]);
 		let next = end;
 		while (next < last && bounded[next]?.type !== "assistant") next++;
@@ -312,7 +329,7 @@ export function fitContextBudget(
 		let longest = 1000;
 		for (let i = 0; i < li; i++) {
 			const m = bounded[i]!;
-			if (m.content === marker.content) continue;
+			if (m.content === marker.content || protectedTurns.has(m)) continue;
 			if (m.content.length > longest) { longest = m.content.length; idx = i; }
 		}
 		if (idx < 0) {
@@ -623,9 +640,11 @@ export async function compact(
 			(stateBlock ? `\n\n[Work state, refreshed]\n${stateBlock}` : ""),
 	};
 
-	return sanitizeToolPairs(
-		preserved
-			? [preserved, summaryMessage, ...trimmedRecent]
-			: [summaryMessage, ...trimmedRecent],
-	);
+	const keep = recentUserTurns(messages);
+	return sanitizeToolPairs([
+		...(preserved ? [preserved] : []),
+		...oldMessages.filter(m => keep.has(m) && (preserveFirst || m !== messages[firstUserIndex])),
+		summaryMessage,
+		...trimmedRecent,
+	]);
 }

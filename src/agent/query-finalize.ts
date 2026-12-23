@@ -23,7 +23,7 @@ import { gitDiffStatDelta } from "./git-diff-stat.ts";
 import { StreamGuard } from "./output-guard.ts";
 import type { QueryOptions } from "./query.ts";
 import { redactSecrets } from "./secret-guard.ts";
-import { isWorkStateEmpty, loadWorkState, reliableActionFromTerminalEvidence, saveWorkState } from "./workstate.ts";
+import { isWorkStateEmpty, loadTaskState, reliableActionFromTerminalEvidence, saveWorkState } from "./workstate.ts";
 
 /** Derive the home root from a session path (<home>/.svelka|.nakata/projects/<enc>/<id>.jsonl)
  *  so isolated-home sessions and tests never leak usage files into real ~/.nakata/projects. */
@@ -244,12 +244,12 @@ export async function* handleQueryDone(input: QueryDoneInput): AsyncGenerator<En
 		});
 		if (reliableAction) {
 			try {
-				const currentWorkState = loadWorkState(opts.session.cwd);
+				const currentWorkState = loadTaskState(opts.session.cwd, opts.session.handle.id);
 				if (!isWorkStateEmpty(currentWorkState)) {
 					saveWorkState(opts.session.cwd, {
 						...currentWorkState,
 						lastReliableAction: reliableAction,
-					});
+					}, opts.session.handle.id);
 				}
 			} catch {
 				/* advisory checkpoint; stale revisions fail rather than clobber newer state */

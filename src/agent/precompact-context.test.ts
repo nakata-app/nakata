@@ -59,3 +59,28 @@ for (const summarize of [compact, compactAnchored]) {
 		expect(f.summaries[0]).toContain(instruction);
 	});
 }
+
+test("later user constraints survive group eviction and repeated lossy summaries", async () => {
+	const { fitContextBudget } = await import("./compaction.ts");
+	const history: ConversationMessage[] = [
+		{ type: "user", content: "Prepare release" },
+		{ type: "assistant", content: "a".repeat(4000) },
+		{ type: "user", content: "Do not deploy" },
+		{ type: "assistant", content: "b".repeat(4000) },
+		{ type: "user", content: "Continue" },
+		{ type: "assistant", content: "checking" },
+		{ type: "assistant", content: "working" },
+	];
+	const check = (rows: ConversationMessage[]) =>
+		expect(rows.filter(m => m.type === "user").map(m => m.content))
+			.toEqual(["Prepare release", "Do not deploy", "Continue"]);
+	check(fitContextBudget(history, 1000).messages);
+	for (const summarize of [compact, compactAnchored]) {
+		let rows = history;
+		for (let i = 0; i < 2; i++) {
+			const result = await summarize(rows, fixture().provider, "test", { keepRecent: 1 });
+			rows = Array.isArray(result) ? result : result.messages;
+			check(rows);
+		}
+	}
+});
