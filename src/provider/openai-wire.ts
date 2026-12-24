@@ -536,6 +536,9 @@ export function prepareOpenAIWire(
 			// OpenAI/DeepSeek only stream usage when this is set; it arrives on a
 			// trailing choices-less chunk after finish_reason.
 			stream_options: { include_usage: true },
+			// Pass through OpenRouter provider routing rules (e.g. only/order/allow_fallbacks)
+			// configured on a custom-providers.json entry.
+			...(customMatch?.config.provider ? { provider: customMatch.config.provider } : {}),
 		};
 	};
 

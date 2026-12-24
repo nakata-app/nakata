@@ -7,6 +7,7 @@ export interface CustomProviderEntry {
 	apiKeyEnv?: string;
 	apiKey?: string;
 	stripPrefix?: boolean;
+	provider?: Record<string, unknown>;
 	models: string[];
 }
 
@@ -64,6 +65,9 @@ function parseEntry(raw: unknown): CustomProviderEntry | null {
 	}
 	if (typeof obj.stripPrefix === "boolean") {
 		entry.stripPrefix = obj.stripPrefix;
+	}
+	if (obj.provider && typeof obj.provider === "object" && !Array.isArray(obj.provider)) {
+		entry.provider = obj.provider as Record<string, unknown>;
 	}
 	return entry;
 }

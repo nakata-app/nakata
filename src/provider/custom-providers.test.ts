@@ -140,4 +140,62 @@ describe("custom-providers", () => {
 			"sk-from-keystore",
 		]);
 	});
+
+	test("passes provider routing rules from custom-providers.json onto OpenAI wire body", () => {
+		const home = makeTempHome();
+		const routing = {
+			only: ["fireworks/spot/flex", "modelrun/fp4"],
+			order: ["fireworks/spot/flex", "modelrun/fp4"],
+			allow_fallbacks: false,
+		};
+		writeFileSync(
+			join(home, "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					orcache: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						provider: routing,
+						models: ["deepseek/deepseek-v4.1-flash-1214"],
+					},
+					plain: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						models: ["deepseek/deepseek-v4.1-flash-1214"],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_CUSTOM_GW_KEY = "sk-test-or";
+		resetCustomProvidersCacheForTest();
+
+		const routedWire = prepareOpenAIWire(
+			{
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "custom", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		expect(routedWire.wireModel).toBe("deepseek/deepseek-v4.1-flash-1214");
+		expect((routedWire.buildBody(undefined) as unknown as Record<string, unknown>).provider).toEqual(routing);
+
+		const plainWire = prepareOpenAIWire(
+			{
+				model: "plain/deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "custom", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		expect("provider" in (plainWire.buildBody(undefined) as unknown as Record<string, unknown>)).toBe(false);
+	});
 });
