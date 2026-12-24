@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
+cd "$here/../../.."
+case "${1:-all}" in
+ doctor)
+  for exe in bun uv python3 nakata skill-install nakata-skill-check; do command -v "$exe"; done
+  nakata --version
+  uv run --offline --no-project --with pyte python -c 'import pyte'
+  nakata-skill-check verify "$here"
+  exit ;;
+ context|panel|install|all) ;;
+ *) echo 'usage: drive doctor|context|panel|install|all' >&2; exit 2 ;;
+esac
+umask 077
+proof="$HOME/.nakata/evals/results/verify-nakata"
+mkdir -p "$proof"
+out=$(mktemp -d "$proof/run.XXXXXXXX")
+echo "$out"
+unset PYTHONOPTIMIZE
+export PYTHONDONTWRITEBYTECODE=1
+"$here/drive" doctor | tee "$out/doctor.log"
+for f in install context panel; do
+ [[ ${1:-all} == all || ${1:-all} == "$f" ]] || continue
+ if [[ $f == install ]]; then
+  python3 "$here/install.py" "$(dirname "$(command -v skill-install)")" | tee "$out/install.log"
+ else
+  uv run --offline --no-project --with pyte python "$here/$f.py" nakata | tee "$out/$f.log"
+ fi
+ grep -q '^PASS ' "$out/$f.log"
+done
+if [[ ${1:-all} == all ]]; then
+ bun test src/skills/defense.test.ts src/agent/precompact-context.test.ts src/tui2/report-panel.test.ts 2>&1 | tee "$out/source.log"
+fi
