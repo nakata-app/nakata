@@ -35,18 +35,29 @@ export class ToolRegistry {
 	 * a capability or blind a safety check.
 	 */
 	private _visible: Set<string> | null = null;
+	/**
+	 * Append-only wire ordering for visible tools. Initial setVisible() sorts
+	 * deterministically by name so fresh sessions share a KV prefix; mid-session
+	 * attachVisible() appends newly revealed tools at the tail instead of
+	 * re-sorting, so previously sent tool schemas never shift indices and break
+	 * the provider prompt cache (observed: 54.4K-token wipe in cache-breaks.jsonl).
+	 */
+	private _visibleOrder: string[] = [];
 
 	/** Restrict model-visible schemas to these names. Unknown names are ignored. */
 	setVisible(names: Iterable<string>): void {
 		const known = new Set(this._tools.keys());
-		this._visible = new Set(
-			Array.from(names).filter((n) => known.has(n)),
-		);
+		const ordered = Array.from(
+			new Set(Array.from(names).filter((n) => known.has(n))),
+		).sort((a, b) => a.localeCompare(b));
+		this._visible = new Set(ordered);
+		this._visibleOrder = ordered;
 	}
 
 	/** Remove the restriction: all registered tools visible again. */
 	clearVisible(): void {
 		this._visible = null;
+		this._visibleOrder = [];
 	}
 
 	/** True when tiering is off, or the name is in the visible set. */
@@ -57,12 +68,22 @@ export class ToolRegistry {
 	/**
 	 * Union names into the visible set. No-op when unrestricted (everything is
 	 * already visible). Called after ToolSearch matches so discovered tools are
-	 * offered as full schemas starting with the next provider turn.
+	 * offered as full schemas starting with the next provider turn. Newly added
+	 * names are sorted among themselves and appended to preserve the KV prefix.
 	 */
 	attachVisible(names: Iterable<string>): void {
 		if (this._visible === null) return;
+		const added = new Set<string>();
 		for (const n of names) {
-			if (this._tools.has(n)) this._visible.add(n);
+			if (this._tools.has(n) && !this._visible.has(n)) {
+				added.add(n);
+			}
+		}
+		if (added.size === 0) return;
+		const sortedAdded = Array.from(added).sort((a, b) => a.localeCompare(b));
+		for (const n of sortedAdded) {
+			this._visible.add(n);
+			this._visibleOrder.push(n);
 		}
 	}
 
@@ -126,16 +147,17 @@ export class ToolRegistry {
 	toVisibleDefinitions(): ToolDefinition[] {
 		if (this._visible === null) return this.toDefinitions();
 		const out: ToolDefinition[] = [];
-		for (const tool of this._tools.values()) {
-			if (this._visible.has(tool.name)) {
-				out.push({
-					name: tool.name,
-					description: tool.description,
-					parametersJsonSchema: tool.inputSchema,
-				});
-			}
+		for (const name of this._visibleOrder) {
+			if (!this._visible.has(name)) continue;
+			const tool = this._tools.get(name);
+			if (!tool) continue;
+			out.push({
+				name: tool.name,
+				description: tool.description,
+				parametersJsonSchema: tool.inputSchema,
+			});
 		}
-		return out.sort((a, b) => a.name.localeCompare(b.name));
+		return out;
 	}
 }
 

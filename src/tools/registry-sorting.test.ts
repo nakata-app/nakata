@@ -37,3 +37,55 @@ test("getSystemPrompt produces 100% byte-identical tool inventory regardless of 
 
 	expect(promptA).toBe(promptB);
 });
+
+test("attachVisible appends newly revealed tools in deterministic order without shifting existing prefix", () => {
+	const registry = new ToolRegistry();
+	for (const name of ["Zebra", "Apple", "Banana", "Avocado", "Date", "Cherry"]) {
+		registry.register(fakeTool(name));
+	}
+
+	registry.setVisible(["Zebra", "Apple", "Banana", "Apple"]);
+	expect(registry.toVisibleDefinitions().map((d) => d.name)).toEqual([
+		"Apple",
+		"Banana",
+		"Zebra",
+	]);
+
+	// Mid-session ToolSearch/EnableMcp reveals tools that sort BEFORE "Zebra".
+	// Previously visible indices 0..2 must remain byte-identical to preserve KV cache.
+	registry.attachVisible(["Date", "Avocado", "Apple", "Unknown"]);
+	expect(registry.toVisibleDefinitions().map((d) => d.name)).toEqual([
+		"Apple",
+		"Banana",
+		"Zebra",
+		"Avocado",
+		"Date",
+	]);
+
+	// Second attach appends after the first batch, leaving 0..4 untouched.
+	registry.attachVisible(["Cherry", "Avocado"]);
+	expect(registry.toVisibleDefinitions().map((d) => d.name)).toEqual([
+		"Apple",
+		"Banana",
+		"Zebra",
+		"Avocado",
+		"Date",
+		"Cherry",
+	]);
+
+	// Resetting visibility restores sorted initial order; clearing shows full sorted list.
+	registry.setVisible(["Cherry", "Avocado"]);
+	expect(registry.toVisibleDefinitions().map((d) => d.name)).toEqual([
+		"Avocado",
+		"Cherry",
+	]);
+	registry.clearVisible();
+	expect(registry.toVisibleDefinitions().map((d) => d.name)).toEqual([
+		"Apple",
+		"Avocado",
+		"Banana",
+		"Cherry",
+		"Date",
+		"Zebra",
+	]);
+});
