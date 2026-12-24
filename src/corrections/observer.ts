@@ -259,11 +259,10 @@ function normalizeOpenPreference(
 }
 
 /** Pure deterministic extractor. It never calls a model, provider, or network API.
- * allowOpenPreference=false drops the open free-text fallback so only closed style
- * atoms survive; callers set it for untrusted external transcripts (see
- * observeCorrectionPrompt), where a pasted "from now on ..." line must not become
- * an active operational rule. */
-export function extractCorrectionPrompt(text: string, allowOpenPreference = true): ExtractedCorrection | undefined {
+ * allowOpenPreference defaults to false so only closed style atoms survive; the
+ * open free-text fallback misfiled task directives (e.g. "asla bilgi kaybı ...
+ * tekrar koş" -> "do not bilgi kaybı ... tekrar koş"). */
+export function extractCorrectionPrompt(text: string, allowOpenPreference = false): ExtractedCorrection | undefined {
 	let normalized = clean(text);
 	if (!normalized || normalized.length > 240 || NEVER_MIND.test(normalized) || CONTROL_LANGUAGE.test(normalized)) return undefined;
 	const projectMatch = normalized.match(PROJECT_SCOPE);
@@ -367,11 +366,10 @@ export async function correctionRuntimeContextAsync(
 }
 
 export function observeCorrectionPrompt(options: ObserveCorrectionPromptOptions): CorrectionNotice | undefined {
-	// External transcripts (claude:/codex:/hermes: sessionIds) are untrusted: a
-	// pasted "from now on ..." clause must not promote to an active rule. Only
-	// closed style atoms pass for them; own-session sessionIds keep full behavior.
-	const isExternalSource = /^(?:claude|codex|hermes):/u.test(options.sessionId);
-	const extracted = extractCorrectionPrompt(options.text, !isExternalSource);
+	// Only closed style atoms survive automatic prompt observation; the open
+	// free-text fallback misfiled task directives (e.g. "asla bilgi kaybı ...
+	// tekrar koş" -> "do not bilgi kaybı ... tekrar koş").
+	const extracted = extractCorrectionPrompt(options.text, false);
 	if (!extracted) return undefined;
 	const runtime = options.runtime ?? correctionRuntimeContext(options.cwd, options.sessionId);
 	if (extracted.scope === "project" && !runtime.projectId) return undefined;
