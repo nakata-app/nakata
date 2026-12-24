@@ -57,12 +57,14 @@ const FAMILIES: FamilyRule[] = [
 		},
 	},
 	{
-		// GLM-5.3/5.3-flash accept low|high|max only (live 2026-08-30: medium →
-		// 400 code 1210) and keep "max" natively. "none" does not stop reasoning
-		// on ollama.com, it only closes the reasoning channel and the thinking
-		// then streams INLINE in content (live 2026-11-03, glm-5.3-flash), so the
-		// family opts out of the host downgrade.
-		test: (t) => t.startsWith("glm-5.3"),
+		// GLM-5.3/5.3-flash (and ~z-ai/glm-latest aliases, which redirect to
+		// the latest GLM flagship — currently glm-5.3) accept low|high|max only
+		// (live 2026-08-30: medium → 400 code 1210) and keep "max" natively.
+		// "none" does not stop reasoning on ollama.com, it only closes the
+		// reasoning channel and the thinking then streams INLINE in content
+		// (live 2026-11-03, glm-5.3-flash), so the family opts out of the host
+		// downgrade.
+		test: (t) => t.startsWith("glm-5.3") || t.startsWith("glm-latest"),
 		caps: {
 			effort: true,
 			retainedReasoning: false,

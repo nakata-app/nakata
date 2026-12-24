@@ -75,6 +75,10 @@ describe("GLM reasoning_effort on the wire", () => {
 	test("GLM-5.3 family maps medium to low (z.ai rejects medium with 400)", async () => {
 		expect(await wireEffort("medium", "glm-5.3-flash")).toBe("low");
 		expect(await wireEffort("medium", "glm-5.3")).toBe("low");
+		expect(await wireEffort("medium", "~z-ai/glm-latest:free")).toBe("low");
+		expect(await wireEffort("medium", "orfree/~z-ai/glm-latest:free")).toBe("low");
+		expect(await wireEffort("max", "~z-ai/glm-latest:free")).toBe("max");
+		expect(await wireEffort("low", "~z-ai/glm-latest:free", "https://ollama.com/v1")).toBe("low");
 	});
 
 	test("GLM preserves max natively instead of flattening to high", async () => {
