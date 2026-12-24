@@ -116,25 +116,22 @@ function freshHome(): string {
 	rmSync(home, { recursive: true, force: true });
 }
 
-// ── Repeat-complaint marker (deterministic fast path, no model needed) ───────
+// ── Repeat-complaint marker (open fallback disabled by default) ──────────────
 {
 	const { extractCorrectionPrompt } = await import("../src/corrections/observer.ts");
 	const repeat = extractCorrectionPrompt("girişlerde bana ne var ne yok dememeni söylemiştim");
 	check(
-		"repeat complaint without 'artık' is captured as two-session evidence",
-		repeat?.source === "verified_behavior" && repeat.statement === "girişlerde bana ne var ne yok dememeni",
+		"open repeat-complaint free text is rejected by default",
+		repeat === undefined,
 		JSON.stringify(repeat),
 	);
-	// Regression guard for 9bf6d47: the interrogative/topic filter must NOT reject
-	// an explicit repeat-marker clause. "ne var ne yok" contains "ne var" (a
-	// question stem) yet, marked with "söylemiştim", it is a behavioral rule.
 	{
 		const q = extractCorrectionPrompt(
 			"ne var ne yok diye söylememeni demiştim",
 		);
 		check(
-			"explicit repeat-marker survives the question filter",
-			q?.source === "verified_behavior",
+			"open repeat-marker free text is rejected by default",
+			q === undefined,
 			JSON.stringify(q),
 		);
 	}
