@@ -1,3 +1,4 @@
+import { restrictedSkillCommand, unverifiedSkillScript } from "../skills/defense.ts";
 // Bash tool, Svelka Tool contract implementation.
 //
 // Preserves the reference runner contract:
@@ -355,6 +356,9 @@ export const bashTool: Tool = {
 	): Promise<ToolResultData> {
 		const command =
 			typeof input.command === "string" ? input.command.trim() : "";
+		if (restrictedSkillCommand(command)) {
+			return { content: "Skill safety policy: blocked unreviewed installation, integrity change or campaign indicator.", isError: true };
+		}
 		if (!command) {
 			return { content: "No command provided.", isError: true };
 		}
@@ -366,6 +370,9 @@ export const bashTool: Tool = {
 		}
 		const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
 		const targetCwd = rawCwd ? resolve(ctx.cwd, rawCwd) : ctx.cwd;
+		if (unverifiedSkillScript(command, targetCwd)) {
+			return { content: "Skill script blocked: missing pin or integrity mismatch.", isError: true };
+		}
 		if (rawCwd) {
 			try {
 				if (!statSync(targetCwd).isDirectory()) {

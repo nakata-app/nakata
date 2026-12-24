@@ -1,3 +1,5 @@
+import { unsafeSkillText, pinnedSkill } from "../skills/defense.ts";
+import { lstatSync } from "node:fs";
 // SkillManage tool — lets the MODEL author and maintain its own user skills.
 //
 // Until now svelka's /skills was a user-only slash command and the Skill tool
@@ -200,6 +202,13 @@ export const skillManageTool: Tool = {
     }
 
     const file = skillFile(name);
+    if (pinnedSkill(dirname(file)) || lstatSync(dirname(file), { throwIfNoEntry: false })?.isSymbolicLink() ||
+        lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return { content: "SkillManage: protected skill, use a reviewed local update.", isError: true };
+    }
+    if ([input.description, input.body, input.file_content, input.new_string].some(x => typeof x === "string" && unsafeSkillText(x))) {
+      return { content: "SkillManage: unsafe skill instructions.", isError: true };
+    }
 
     if (action === "create") {
       if (!input.description || !input.body) {
@@ -258,6 +267,7 @@ export const skillManageTool: Tool = {
           isError: true,
         };
       }
+      if (unsafeSkillText(body)) return { content: "SkillManage: unsafe patch.", isError: true };
       writeSkill(file, name, describe(file), body);
       return {
         content: `SkillManage: patched skill "${name}" (replaced ${oldString.length} chars with ${newString.length}).`,
@@ -292,6 +302,9 @@ export const skillManageTool: Tool = {
         };
       }
       const skillDir = dirname(file);
+      if (parts.some((part, i) => part === ".." || lstatSync(join(skillDir, ...parts.slice(0, i + 1)), { throwIfNoEntry: false })?.isSymbolicLink())) {
+        return { content: "SkillManage: file_path must stay within the skill directory.", isError: true };
+      }
       const target = join(skillDir, ...parts);
       if (isAbsolute(filePath) || normalize(relative(skillDir, target)).startsWith("..")) {
         return {

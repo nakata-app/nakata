@@ -1,7 +1,8 @@
+import { checkedSkill, pinnedSkill, unsafeSkillText } from "../../skills/defense.ts";
 import type { LocalCommand } from "../types.ts";
 import { loadSkills } from "../../skills/loader.ts";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runtimeHome } from "../../profile/runtime.ts";
 import { nakataStateHome } from "../../compat/nakata-storage.ts";
 
@@ -32,7 +33,7 @@ function skillBody(meta: {
 }): string {
 	if (meta.embeddedBody !== undefined) return meta.embeddedBody || "";
 	try {
-		const text = readFileSync(meta.path, "utf8");
+		const text = checkedSkill(meta.path);
 		const m = /^---[ 	]*\r?\n[\s\S]*?\r?\n---[ 	]*\r?\n?([\s\S]*)$/.exec(text);
 		return m ? m[1] : text;
 	} catch {
@@ -42,6 +43,7 @@ function skillBody(meta: {
 
 /** Rewrite a user/project skill file with given frontmatter fields + body. Returns error or null. */
 function writeSkillFile(file: string, name: string, description: string, body: string): string | null {
+	if (unsafeSkillText(description + "\n" + body) || pinnedSkill(dirname(file))) return "Skill blocked by integrity policy";
 	try {
 		mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
 		writeFileSync(
@@ -141,7 +143,7 @@ export const skillsCommand: LocalCommand = {
 				content = `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n${body}`;
 			} else {
 				try {
-					content = readFileSync(skill.path, "utf8");
+					content = checkedSkill(skill.path);
 				} catch {
 					return {
 						content: `Failed to read skill source: ${skill.path}`,
@@ -175,7 +177,8 @@ export const skillsCommand: LocalCommand = {
 				};
 			}
 			try {
-				writeFileSync(targetFile, content, "utf8");
+				if (unsafeSkillText(content) || pinnedSkill(targetDir)) throw new Error("Skill blocked by integrity policy");
+				writeFileSync(targetFile, content, { encoding: "utf8", flag: "wx" });
 			} catch {
 				return {
 					content: `Failed to write skill file: ${targetFile}`,

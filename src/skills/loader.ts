@@ -9,6 +9,7 @@ import type { SkillMeta, SkillSource } from "./types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { legacySvelkaStateHome, nakataStateHome } from "../compat/nakata-storage.ts";
+import { checkedSkill } from "./defense.ts";
 import { embeddedBuiltinSkills } from "./builtin.ts";
 
 // This module's own directory locates builtin source files for development.
@@ -129,7 +130,10 @@ function scanRoot(root: string, source: SkillSource): SkillMeta[] {
 			}
 		}
 		const file = join(dir, "SKILL.md");
-		const fields = readFrontmatterFields(file);
+		let fields;
+		try {
+			fields = source === "builtin" ? readFrontmatterFields(file) : parseFrontmatter(checkedSkill(file, true)).fields;
+		} catch { continue; }
 		if (!fields) continue;
 		// name falls back to the directory name; a malformed/description-less skill
 		// still surfaces (a silent drop would confuse the user more than a stub line).

@@ -4,7 +4,7 @@
 // injected as additionalContext and the user's args become the user message.
 // Built-in commands win on name collisions (same rule as user-loader.ts).
 
-import { readFileSync } from "node:fs";
+import { checkedSkill } from "../skills/defense.ts";
 import { loadSkills, parseFrontmatter } from "../skills/loader.ts";
 import type { SkillMeta } from "../skills/types.ts";
 import type { CommandRegistry } from "./registry.ts";
@@ -27,7 +27,7 @@ export function loadSkillCommands(
 		async execute(input) {
 			let body: string;
 			try {
-				body = parseFrontmatter(readFileSync(meta.path, "utf8")).body.trim();
+				body = meta.embeddedBody?.trim() ?? parseFrontmatter(checkedSkill(meta.path)).body.trim();
 			} catch {
 				return { prompt: `Skill "${meta.name}" could not be loaded.` };
 			}

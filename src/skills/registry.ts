@@ -4,7 +4,7 @@
 // before registration, so register() OVERRIDES on name collision (it does not
 // throw, unlike the tool/command registries where a duplicate is a wiring bug).
 
-import { readFileSync } from "node:fs";
+import { checkedSkill } from "./defense.ts";
 import { parseFrontmatter } from "./loader.ts";
 import type { Skill, SkillMeta } from "./types.ts";
 
@@ -45,7 +45,7 @@ export class SkillRegistry {
 		}
 		let text: string;
 		try {
-			text = readFileSync(meta.path, "utf8");
+			text = checkedSkill(meta.path);
 		} catch {
 			return undefined;
 		}
