@@ -2,6 +2,7 @@
 // extracted from src/agent/engine.ts.
 
 import { DEFAULT_MAX_TURNS } from "../constants/common.ts";
+import { latestRevision, projectRevision, revisionTokens } from "./task-intent.ts";
 import { projectRepeatedReads } from "./read-context.ts";
 import { notifyCompaction } from "../provider/cache-guard.ts";
 import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
@@ -181,7 +182,8 @@ export async function prepareProviderWorkingSet(deps: {
 		Math.ceil((opts.systemPrompt.length + JSON.stringify(toolsForTurn).length) / 2.5) +
 		opts.maxTokens +
 		1024;
-	const budget = contextWindow - fixedTokens;
+	const revisionIndex = latestRevision(messages);
+	const budget = contextWindow - fixedTokens - (revisionIndex >= 0 ? revisionTokens : 0);
 	let outgoing = projectRepeatedReads(messages);
 	const fitted = fitContextBudget(outgoing, budget);
 	if (fitted.changed) {
@@ -227,7 +229,7 @@ export async function prepareProviderWorkingSet(deps: {
 		toolsForTurn,
 		suppressTools,
 		toolChoiceForTurn,
-		providerMessages,
+		providerMessages: projectRevision(providerMessages, !fitted.changed && providerMessages === messages ? revisionIndex : undefined),
 		workingSetSummaryPending,
 		workingSetSummaryDisabled,
 	};

@@ -20,6 +20,8 @@
 // reports real input tokens, callers pass that count into shouldCompact() so the
 // gate follows the actual context size instead of the char estimate.
 
+import { recentUserTurns } from "./task-intent.ts";
+export { recentUserTurns } from "./task-intent.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type { ConversationMessage } from "../types/core.ts";
 import {
@@ -109,27 +111,6 @@ export const DEFAULT_THRESHOLD_TOKENS = 110_000;
 const DEFAULT_KEEP_RECENT = 6;
 const DEFAULT_MAX_TOOL_CHARS = 60_000;
 const COMPACT_MAX_OUTPUT_TOKENS = 4_096;
-
-/** Keep bounded recent user instructions in their original role and order.
- * Count turns already retained in the tail so repeated summaries cannot grow it. */
-export function recentUserTurns(messages: ConversationMessage[], budget = 3200): Set<ConversationMessage> {
-	const keep = new Set<ConversationMessage>();
-	let continued = false;
-	for (let i = messages.length - 1; i >= 0 && keep.size < 3; i--) {
-		const m = messages[i]!;
-		if (m.type !== "user") continue;
-		// A continuation must not displace the instructions it refers to.
-		if (m.images?.length) continue;
-		const continuation = /^(?:devam(?: et)?|go|continue|keep going)[.!…]*$/iu.test(m.content.trim());
-		if (continued && continuation) continue;
-		const cost = Math.ceil(m.content.length / CHARS_PER_TOKEN) + 16;
-		if (cost > budget) continue;
-		budget -= cost;
-		continued ||= continuation;
-		keep.add(m);
-	}
-	return keep;
-}
 
 /** Bound one request without another model call. Keep instructions and the
  * newest assistant/tool group; older groups are evicted only as whole units.

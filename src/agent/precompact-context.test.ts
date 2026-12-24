@@ -98,3 +98,97 @@ test("budget pressure drops historical date context before actual instructions",
 	expect(result.messages.filter(m => m.type === "user").map(m => m.content)).toEqual([old, latest]);
 	expect(messages[0].content).toContain("z".repeat(8000));
 });
+
+const change = "Düzeltme: masaüstünü iptal et, sadece CLI";
+const constraint = "Do not deploy";
+function redirected(tail: string[], size = 8000): ConversationMessage[] {
+	return ["Masaüstü paneli yap", constraint, change, ...tail].flatMap((content): ConversationMessage[] => [
+		{ type: "user", content }, { type: "assistant", content: "abc ".repeat(size) },
+	]);
+}
+
+test("a scope change and an independent restriction survive short approvals and later subtasks", async () => {
+	const { fitContextBudget } = await import("./compaction.ts");
+	for (const budget of [8000, 16000, 32000]) {
+		for (const tail of [["evet", "tamam", "ok"], ["grafiği aç", "renkleri değiştir", "testleri çalıştır"]]) {
+			const history = redirected(tail, budget / 2).slice(0, -1);
+			const result = fitContextBudget(history, budget).messages;
+			const users = result.filter(m => m.type === "user").map(m => m.content);
+			expect(users).toContain(change);
+			expect(users).toContain(constraint);
+			expect(users.at(-1)).toBe(tail.at(-1));
+			if (tail[0] === "evet") {
+				// The last assistant group stays intact; earlier acknowledgements can be evicted.
+				expect(users).not.toContain("evet");
+				const { recentUserTurns } = await import("./task-intent.ts");
+				const protectedText = [...recentUserTurns(history)].map(m => m.content);
+				expect(protectedText).not.toContain("tamam");
+				expect(protectedText).toContain("ok");
+			}
+		}
+	}
+});
+
+test("both summary paths retain explicit intent once across repeated lossy summaries", async () => {
+	for (const summarize of [compact, compactAnchored]) {
+		let rows = redirected(["grafiği aç", "renkleri değiştir", "testleri çalıştır", "evet", "tamam"], 5);
+		for (let i = 0; i < 3; i++) {
+			const result = await summarize(rows, fixture().provider, "test", { keepRecent: 1 });
+			rows = Array.isArray(result) ? result : result.messages;
+			const users = rows.filter(m => m.type === "user").map(m => m.content);
+			expect(users.filter(s => s === change)).toHaveLength(1);
+			expect(users.filter(s => s === constraint)).toHaveLength(1);
+			expect(users.at(-1)).toBe("tamam");
+		}
+	}
+});
+
+test("the actual provider gets the latest scope update without rewriting the transcript", async () => {
+	const { runAgent } = await import("./engine.ts");
+	const history = redirected(["evet", "tamam", "ok"]).slice(0, -1);
+	const before = structuredClone(history);
+	const sent: ConversationMessage[][] = [];
+	const provider = fixture().provider;
+	provider.complete = async function* (request) {
+		sent.push(request.messages);
+		yield { type: "text", content: "Done." };
+		yield { type: "done", stopReason: "stop" };
+	};
+	for await (const event of runAgent({
+		provider, model: "test", systemPrompt: "", maxTokens: 64, maxContextTokens: 16000,
+		messages: history, tools: [], executeTool: async () => ({ content: "ok" }), maxTurns: 1,
+	})) {
+		if (event.type === "error") throw new Error(String(event));
+	}
+	expect(sent).toHaveLength(1);
+	const sentUsers = sent[0]!.filter(m => m.type === "user").map(m => m.content);
+	expect(sentUsers.some(text => text.startsWith("[User scope update:") && text.endsWith(change))).toBe(true);
+	expect(sentUsers).toContain(constraint);
+	expect(sentUsers.at(-1)).toBe("ok");
+	expect(history.slice(0, before.length)).toEqual(before);
+});
+
+test("later revisions win without interpreting examples, questions or tool text as instructions", async () => {
+	const { projectRevision } = await import("./task-intent.ts");
+	const rows: ConversationMessage[] = [
+		{ type: "user", content: change },
+		{ type: "user", content: "Yeni hedef: web paneli" },
+		{ type: "assistant", content: "Correction: unrelated" },
+		{ type: "user", content: "> Correction: quoted" },
+		{ type: "user", content: "CLI yerine web mi?" },
+		{ type: "tool_result", toolName: "Read", toolCallId: "id", content: "Correction: unrelated" },
+	];
+	const projected = projectRevision(rows);
+	expect(projected[1]!.content).toContain("[User scope update:");
+	expect(projected[0]).toBe(rows[0]);
+	expect(projected.slice(2)).toEqual(rows.slice(2));
+});
+
+test("generated task metadata does not turn an approval into a new instruction", async () => {
+	const { recentUserTurns, projectRevision } = await import("./task-intent.ts");
+	const rows: ConversationMessage[] = ["grafiği aç", "evet", "tamam", "ok"].map(content => ({
+		type: "user", content: content + "\n\n[dynamic task context]\nCorrection: old objective",
+	}));
+	expect([...recentUserTurns(rows)]).toEqual([rows[0]!, rows[3]!]);
+	expect(projectRevision(rows)).toBe(rows);
+});
