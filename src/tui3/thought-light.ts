@@ -27,13 +27,28 @@ interface ScannerPalette {
 
 const DEFAULT_IDLE: RgbTuple = [75, 75, 85];
 
+function mixTuple(from: RgbTuple, to: RgbTuple, t: number): RgbTuple {
+	const k = Math.max(0, Math.min(1, t));
+	return [
+		Math.round(from[0] + (to[0] - from[0]) * k),
+		Math.round(from[1] + (to[1] - from[1]) * k),
+		Math.round(from[2] + (to[2] - from[2]) * k),
+	];
+}
+
 function paletteForMode(mode: ThoughtMode, theme: Tui3Theme): ScannerPalette {
 	const idle = parseRgb(theme.textDim) ?? DEFAULT_IDLE;
 	const textBase = parseRgb(theme.textSecondary) ?? [194, 194, 194];
 	switch (mode) {
 		case "thinking": {
-			const mid = parseRgb(theme.accentPrimary) ?? [250, 178, 131];
-			return { idle, mid, peak: [255, 236, 214], textBase, textGlow: [255, 244, 232] };
+			const mid = parseRgb(theme.accentThinking) ?? parseRgb(theme.accentPrimary) ?? [229, 192, 123];
+			return {
+				idle,
+				mid,
+				peak: mixTuple(mid, [255, 255, 255], 0.3),
+				textBase: mixTuple(idle, mid, 0.72),
+				textGlow: mixTuple(mid, [255, 255, 255], 0.22),
+			};
 		}
 		case "edit": {
 			const mid = parseRgb(theme.accentSuccess) ?? [127, 216, 143];
@@ -120,11 +135,14 @@ export function renderShimmerLabel(
 }
 
 function styleReasoningLine(line: string, theme: Tui3Theme): string {
-	const parts = line.split(/(`[^`]+`)/g);
+	const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
 	return parts
 		.map((part) => {
 			if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-				return paintFg(part.slice(1, -1), theme.inlineCodeFg);
+				return paintFg(part.slice(1, -1), theme.accentThinking);
+			}
+			if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+				return paintFgBold(part.slice(2, -2), theme.accentThinking);
 			}
 			return paintFgItalic(part, theme.textMuted);
 		})
@@ -172,7 +190,7 @@ export function renderTui3Thinking(
 				? `${elapsedMs}ms`
 				: "";
 
-	const rail = { char: "▎", fg: live ? theme.accentThinking : theme.hairline, padLeft: 2 };
+	const rail = { char: "▎", fg: live || expanded ? theme.accentThinking : theme.hairline, padLeft: 2 };
 	const contentW = Math.max(1, width - 8);
 	const out: string[] = [];
 
@@ -186,7 +204,7 @@ export function renderTui3Thinking(
 		if (!live && !hasBody) return out;
 		const summary = live
 			? `${liveBeacon} ${renderShimmerLabel("Thinking…", animationTimeMs, "thinking", theme)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${paintFg(" ▸", theme.textDim)}`
-			: `+ ${paintFgBold(settledLabel, theme.textSecondary)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${hasBody ? paintFg(" ▸", theme.textDim) : ""}`;
+			: `${paintFg("+", theme.accentThinking)} ${paintFgBold(settledLabel, theme.accentThinking)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${hasBody ? paintFg(" ▸", theme.textDim) : ""}`;
 		out.push(paintCardRow(summary, width, theme.canvasBg, theme.canvasBg, 2, rail));
 		return out;
 	}
@@ -206,14 +224,14 @@ export function renderTui3Thinking(
 	if (visible.length === 0) {
 		const liveHead = live
 			? `${liveBeacon} ${renderShimmerLabel("Thinking…", animationTimeMs, "thinking", theme)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${paintFg(" ▾", theme.textDim)}`
-			: `+ ${paintFgBold(settledLabel, theme.textPrimary)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}`;
+			: `${paintFg("+", theme.accentThinking)} ${paintFgBold(settledLabel, theme.accentThinking)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}`;
 		out.push(paintCardRow(liveHead, width, theme.canvasBg, theme.canvasBg, 2, rail));
 		return out;
 	}
 
 	const head = live
 		? `${liveBeacon} ${renderShimmerLabel("Thinking", animationTimeMs, "thinking", theme)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${paintFg(" ▾", theme.textDim)}`
-		: `+ ${paintFgBold(settledLabel, theme.textPrimary)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${paintFg(" ▾", theme.textDim)}`;
+		: `${paintFg("+", theme.accentThinking)} ${paintFgBold(settledLabel, theme.accentThinking)}${duration ? paintFg(` · ${duration}`, theme.textDim) : ""}${paintFg(" ▾", theme.textDim)}`;
 	out.push(paintCardRow(head, width, theme.canvasBg, theme.canvasBg, 2, rail));
 	for (const ln of visible) {
 		const styled = styleReasoningLine(ln, theme);

@@ -298,6 +298,30 @@ describe("TUI3 Thought Light & Live Reasoning", () => {
 		expect(settled).not.toContain("⠋");
 	});
 
+	test("eva thinking shimmer, header, and inline highlights use pastel yellow accentThinking instead of white", () => {
+		const eva = getTui3Theme("eva");
+		expect(eva.accentThinking).toBe("#e5c07b");
+
+		const shimmer = renderShimmerLabel("Thinking…", 600, "thinking", eva);
+		expect(shimmer).not.toContain("38;2;255;244;232m");
+		expect(shimmer).not.toContain("38;2;232;232;232m");
+		expect(shimmer).toMatch(/38;2;2\d\d;1\d\d;1\d\dm|38;2;189;162;113m/);
+
+		const row = makeRow({
+			id: "eva-think",
+			kind: "thinking",
+			status: "complete",
+			durationMs: 1400,
+			collapsed: false,
+			content: "**Checking files** with `thought-light.ts`",
+		});
+		const expanded = renderTui3Thinking(row, 80, eva, 5000).join("\n");
+		expect(expanded).toContain("38;2;229;192;123m");
+		expect(expanded).not.toContain("38;2;240;240;240m");
+		expect(expanded).not.toContain("38;2;232;232;232m");
+		expect(stripVTControlCharacters(expanded)).toContain("Checking files with thought-light.ts");
+	});
+
 	test("activity status bar renders knight-rider scanner, target, and esc interrupt hint", () => {
 		const theme = getTui3Theme("nocturne");
 		const lines = renderTui3ActivityStatus({

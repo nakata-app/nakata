@@ -617,7 +617,10 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 			// message lines in crisp white while preserving syntax colors on code/diff bodies.
 			let brightFg: string | undefined;
 			let boldGlow = true;
-			if ((kind === "tool" || kind === "thinking") && !seenHeaderForBlock) {
+			if (kind === "thinking" && !seenHeaderForBlock) {
+				brightFg = theme.accentThinking;
+				boldGlow = true;
+			} else if (kind === "tool" && !seenHeaderForBlock) {
 				brightFg = glowFg;
 				boldGlow = true;
 			} else if (kind === "user" && !isBlank) {
