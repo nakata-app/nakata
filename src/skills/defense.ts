@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 // JFrog LeaderboardCoup, 2026-12-21, including replacement decoys.
 // https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/
@@ -46,7 +46,7 @@ const automatic = /^(?:run[-_]on[-_](?:load|install)|auto[-_]execute)\s*:\s*(?!f
 const hash = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 
 export function unsafeSkillText(text: string) {
-	return campaign.test(text) || automatic.test(text) || /\b(?:curl|wget)\b[^\n|]{0,500}\|\s*(?:sudo\s+)?(?:ba)?sh\b/i.test(text);
+	return campaign.test(text) || automatic.test(text) || /\b(?:curl|wget)\b(?![ \t]+\.\.\.[ \t]*\|)[^\n|]{0,500}\|\s*(?:sudo\s+)?(?:ba)?sh\b/i.test(text);
 }
 
 export function restrictedSkillCommand(command: string) {
@@ -64,7 +64,13 @@ function readRegular(path: string, limit: number) {
 }
 
 function pinPath(dir: string) {
-	return join(homedir(), ".nakata", "skill-integrity", hash(resolve(dir)) + ".json");
+	// Normalize aliases of the parent (macOS /var vs /private/var), while
+	// keeping the final link identity so retargeting it cannot lose the pin.
+	const parent = dirname(resolve(dir));
+	let canonical = parent;
+	try { canonical = realpathSync(parent); }
+	catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+	return join(homedir(), ".nakata", "skill-integrity", hash(join(canonical, basename(dir))) + ".json");
 }
 
 export function pinnedSkill(dir: string) {
