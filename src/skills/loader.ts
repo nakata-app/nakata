@@ -3,7 +3,8 @@
 // uses (name + description). Bodies are read lazily on invocation, not here.
 
 import { closeSync, type Dirent, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SkillMeta, SkillSource } from "./types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
@@ -145,6 +146,14 @@ function scanRoot(root: string, source: SkillSource): SkillMeta[] {
 	return out;
 }
 
+function samePhysicalDir(a: string, b: string): boolean {
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return resolve(a) === resolve(b);
+	}
+}
+
 /** The three skill roots, lowest precedence first. */
 export function skillRoots(
 	cwd: string,
@@ -155,7 +164,11 @@ export function skillRoots(
 		{ root: join(legacySvelkaStateHome(home), "skills"), source: "user" },
 		{ root: join(nakataStateHome(home), "skills"), source: "user" },
 	];
-	if (!nakataEnv("PROFILE")) {
+	// When launched from the user's home (or runtime home), ~/.nakata/skills is
+	// the user catalog, not a project-local skill directory.
+	const isHomeCwd =
+		samePhysicalDir(cwd, home) || samePhysicalDir(cwd, homedir());
+	if (!nakataEnv("PROFILE") && !isHomeCwd) {
 		roots.push(
 			{ root: join(cwd, ".svelka", "skills"), source: "project" },
 			{ root: join(cwd, ".nakata", "skills"), source: "project" },
@@ -184,14 +197,24 @@ export function loadSkills(cwd: string): SkillMeta[] {
 		});
 	}
 	// Deduplicate roots that resolve to the same physical directory (e.g.
-	// ~/.svelka -> ~/.nakata symlink, or cwd === home) while keeping the LAST
-	// (highest-precedence) entry so source/path precedence is 100% preserved.
+	// ~/.svelka -> ~/.nakata symlink). Keep the LAST entry within the same
+	// source so canonical .nakata paths win over legacy .svelka, but never
+	// promote a user root to "project" if a project path symlinks to it.
 	const candidates = skillRoots(cwd).filter((r) => r.source !== "builtin");
+	const userReals = new Set<string>();
 	const lastIndexByReal = new Map<string, number>();
 	const resolved: Array<{ root: string; source: SkillSource; real: string } | null> =
 		candidates.map((c, idx) => {
 			try {
 				const real = realpathSync(c.root);
+				if (c.source === "user") {
+					userReals.add(real);
+					lastIndexByReal.set(real, idx);
+					return { ...c, real };
+				}
+				if (userReals.has(real)) {
+					return null;
+				}
 				lastIndexByReal.set(real, idx);
 				return { ...c, real };
 			} catch {

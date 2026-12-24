@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadSkills, parseFrontmatter } from "./loader.ts";
+import { loadSkills, parseFrontmatter, skillRoots } from "./loader.ts";
 
 describe("skills loader deduplication and head-read", () => {
-	test("deduplicates symlinked .svelka/.nakata roots while preserving highest precedence", () => {
+	test("keeps source=user and canonical .nakata path when cwd equals runtime home", () => {
 		const root = mkdtempSync(join(tmpdir(), "nakata-skills-loader-"));
-		const prevHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
 		try {
 			const nakataDir = join(root, ".nakata");
 			const skillsDir = join(nakataDir, "skills", "demo-skill");
@@ -18,37 +19,122 @@ describe("skills loader deduplication and head-read", () => {
 				`---\nname: demo-skill\ndescription: Fast head-read test\n---\n\n${"body-line\n".repeat(4000)}`,
 				"utf8",
 			);
+			delete process.env.NAKATA_RUNTIME_HOME;
 			process.env.SVELKA_RUNTIME_HOME = root;
 			const skills = loadSkills(root);
 			const demo = skills.find((s) => s.name === "demo-skill");
 			expect(demo).toBeDefined();
 			expect(demo?.description).toBe("Fast head-read test");
-			expect(demo?.source).toBe("project");
+			expect(demo?.source).toBe("user");
 			expect(demo?.path).toBe(join(root, ".nakata", "skills", "demo-skill", "SKILL.md"));
 		} finally {
-			if (prevHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
-			else process.env.SVELKA_RUNTIME_HOME = prevHome;
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps source=project for symlinked .svelka/.nakata inside a real project dir", () => {
+		const home = mkdtempSync(join(tmpdir(), "nakata-skills-home-"));
+		const project = mkdtempSync(join(tmpdir(), "nakata-skills-proj-"));
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+		try {
+			const skillsDir = join(project, ".nakata", "skills", "proj-skill");
+			mkdirSync(skillsDir, { recursive: true });
+			symlinkSync(".nakata", join(project, ".svelka"));
+			writeFileSync(
+				join(skillsDir, "SKILL.md"),
+				"---\nname: proj-skill\ndescription: Project-local skill\n---\n\nBody\n",
+				"utf8",
+			);
+			delete process.env.NAKATA_RUNTIME_HOME;
+			process.env.SVELKA_RUNTIME_HOME = home;
+			const skills = loadSkills(project);
+			const proj = skills.find((s) => s.name === "proj-skill");
+			expect(proj?.source).toBe("project");
+			expect(proj?.path).toBe(join(project, ".nakata", "skills", "proj-skill", "SKILL.md"));
+		} finally {
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+			rmSync(home, { recursive: true, force: true });
+			rmSync(project, { recursive: true, force: true });
+		}
+	});
+
+	test("does not add project roots when cwd equals OS homedir even with custom runtime home", () => {
+		const customHome = mkdtempSync(join(tmpdir(), "nakata-custom-home-"));
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+		try {
+			delete process.env.SVELKA_RUNTIME_HOME;
+			process.env.NAKATA_RUNTIME_HOME = customHome;
+			const roots = skillRoots(homedir());
+			expect(roots.some((r) => r.source === "project")).toBe(false);
+		} finally {
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+			rmSync(customHome, { recursive: true, force: true });
+		}
+	});
+
+	test("does not promote a project-symlinked user skills dir to source=project", () => {
+		const home = mkdtempSync(join(tmpdir(), "nakata-skills-home-link-"));
+		const project = mkdtempSync(join(tmpdir(), "nakata-skills-proj-link-"));
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+		try {
+			const userSkillsDir = join(home, ".nakata", "skills");
+			mkdirSync(join(userSkillsDir, "shared-skill"), { recursive: true });
+			writeFileSync(
+				join(userSkillsDir, "shared-skill", "SKILL.md"),
+				"---\nname: shared-skill\ndescription: User skill\n---\n\nBody\n",
+				"utf8",
+			);
+			mkdirSync(join(project, ".nakata"), { recursive: true });
+			symlinkSync(userSkillsDir, join(project, ".nakata", "skills"));
+			delete process.env.NAKATA_RUNTIME_HOME;
+			process.env.SVELKA_RUNTIME_HOME = home;
+			const skills = loadSkills(project);
+			const shared = skills.find((s) => s.name === "shared-skill");
+			expect(shared?.source).toBe("user");
+		} finally {
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+			rmSync(home, { recursive: true, force: true });
+			rmSync(project, { recursive: true, force: true });
 		}
 	});
 
 	test("falls back to full file read when frontmatter exceeds 4KB head buffer", () => {
 		const root = mkdtempSync(join(tmpdir(), "nakata-skills-large-fm-"));
-		const prevHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
 		try {
 			const skillDir = join(root, ".nakata", "skills", "big-fm");
 			mkdirSync(skillDir, { recursive: true });
 			const padding = `# ${"x".repeat(5000)}\n`;
 			const content = `---\n${padding}name: big-fm\ndescription: Past 4KB frontmatter\n---\n\nBody text\n`;
 			writeFileSync(join(skillDir, "SKILL.md"), content, "utf8");
+			delete process.env.NAKATA_RUNTIME_HOME;
 			process.env.SVELKA_RUNTIME_HOME = root;
 			const skills = loadSkills(root);
 			const found = skills.find((s) => s.name === "big-fm");
 			expect(found?.description).toBe("Past 4KB frontmatter");
 			expect(parseFrontmatter(content).body.trim()).toBe("Body text");
 		} finally {
-			if (prevHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
-			else process.env.SVELKA_RUNTIME_HOME = prevHome;
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
