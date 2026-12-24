@@ -860,7 +860,7 @@ export function renderTui3AttachmentBar(
 	return out;
 }
 
-/** TUI3 theme picker with live color swatch previews and label search. */
+/** TUI3 theme picker with live color swatch previews. */
 export function renderTui3ThemePicker(
 	picker: ThemePickerView,
 	width: number,
@@ -868,17 +868,13 @@ export function renderTui3ThemePicker(
 ): string[] {
 	const out: string[] = [];
 	const innerW = Math.max(20, width - 4);
-	const rawQuery = (picker.query ?? "").trim().toLowerCase();
-	const filtered = rawQuery
-		? picker.names.filter((name) => {
-			if (name.toLowerCase().includes(rawQuery)) return true;
-			return getTui3Theme(name).label.toLowerCase().includes(rawQuery);
-		})
-		: filteredThemeNames(picker);
+	// Use the same name filter as handleThemePickerKey/Enter so rendered rows and
+	// selection stay in sync and "(elevated)" labels never hijack "eva" searches.
+	const filtered = filteredThemeNames(picker);
 	const header = `  ${paintFgBold("Themes", theme.accentPrimary)} ${paintFg(`(${filtered.length}/${picker.names.length})`, theme.textMuted)}`;
 	out.push(paintSurfaceBand(header, width, theme.panelBg));
 	if (picker.query !== undefined) {
-		out.push(paintSurfaceBand(paintFg(`  ${picker.query || "Search by name or mood…"}`, theme.textMuted), width, theme.panelBg));
+		out.push(paintSurfaceBand(paintFg(`  ${picker.query || "Search by name…"}`, theme.textMuted), width, theme.panelBg));
 	}
 	const clampedSel = Math.max(0, Math.min(picker.selected, Math.max(0, filtered.length - 1)));
 	const start = Math.max(0, Math.min(clampedSel - 5, Math.max(0, filtered.length - 12)));

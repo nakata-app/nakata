@@ -553,6 +553,23 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(rendered).not.toContain("daylight");
 	});
 
+	test("theme picker search for eva matches only eva themes, not '(elevated)' labels", () => {
+		const theme = getTui3Theme("nocturne");
+		const names = tui3ThemeNames();
+		const picker = {
+			names,
+			current: "nocturne",
+			selected: 0,
+			query: "eva",
+		};
+		const rendered = stripVTControlCharacters(renderTui3ThemePicker(picker, 80, theme).join("\n"));
+		expect(rendered).toContain(`(3/${names.length})`);
+		expect(rendered).toContain("eva-v2");
+		expect(rendered).toContain("eva-op");
+		expect(rendered).not.toContain("ledger");
+		expect(rendered).not.toContain("graphite");
+	});
+
 	test("welcome canvas keeps Nakata Braille logo without block-text wordmark, drops Nocturne Studio, and avoids diamonds", () => {
 		const theme = getTui3Theme("nocturne");
 		const welcomeLines = renderTui3Welcome(undefined, 90, theme, "claude-opus-4-6", "/repo");
