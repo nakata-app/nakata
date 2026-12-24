@@ -487,6 +487,19 @@ export function handleMouseEvent(
 		}
 		return { state: next, effects };
 	}
+	// Live TUI3 activity status bar above the composer ("   +✦✦─···· Thinking…  1:19  esc interrupt"):
+	// clicking left of "esc interrupt" toggles thinking so it matches user intuition.
+	if (
+		/[✦+─·]{4,}/.test(plainLine) &&
+		/\bThinking…?(?:\s|$)/i.test(plainLine) &&
+		/\besc\s+interrupt\b/i.test(plainLine)
+	) {
+		const escIdx = plainLine.search(/\besc\s+interrupt\b/i);
+		if (escIdx < 0 || mouse.col < escIdx + 1) {
+			effects.push({ type: "toggle-thinking" });
+			return { state: next, effects };
+		}
+	}
 	if (isMessageTimestampClick(mouse, deps.plainLines)) {
 		effects.push({ type: "timestamp-cycle" });
 		return { state: next, effects };

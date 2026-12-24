@@ -397,6 +397,17 @@ describe("click interactions", () => {
 		expect(effectsOf(r)).not.toContain("toggle-thinking");
 	});
 
+	test("clicking Thinking on the live TUI3 activity status bar above composer toggles thinking", () => {
+		const bar = "   +✦✦─···· Thinking…                                  1:19  esc interrupt  ";
+		const escCol = bar.indexOf("esc interrupt") + 1;
+		// Clicking on scanner/Thinking… toggles thinking
+		let st = handleMouseEvent(initialMouseDragState(), press(1, 15), depsWithLines([bar])).state;
+		expect(effectsOf(handleMouseEvent(st, release(1, 15), depsWithLines([bar])))).toContain("toggle-thinking");
+		// Clicking on "esc interrupt" must not toggle thinking
+		st = handleMouseEvent(initialMouseDragState(), press(1, escCol + 2), depsWithLines([bar])).state;
+		expect(effectsOf(handleMouseEvent(st, release(1, escCol + 2), depsWithLines([bar])))).not.toContain("toggle-thinking");
+	});
+
 	test("bare click on Thinking still folds without coupling to copy mode", () => {
 		const lines = ["✻ Thinking… ▸"];
 		let state = initialMouseDragState();
