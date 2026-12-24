@@ -505,7 +505,29 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		process.stderr.write(`[core] vimEnabled=${vimEnabled} env=${process.env.SVELKA_VIM}\n`);
 	}
 	editState.vimMode = vimEnabled ? "normal" : "insert";
-	const commandNames = [...runtime.commandRegistry.infos().map((c) => c.name), "peer", "preview"];
+	// Hide retired/legacy/low-signal commands from `/` autocomplete without
+	// breaking direct invocation or existing tests.
+	const hiddenAutocomplete = new Set([
+		"import-claude",
+		"listen",
+		"wake",
+		"install-github",
+		"bug",
+		"output-style",
+		"release-notes",
+		"sycophancy",
+		"coach",
+		"mesh",
+		"upgrade",
+	]);
+	const commandNames = [
+		...runtime.commandRegistry
+			.infos()
+			.map((c) => c.name)
+			.filter((name) => !hiddenAutocomplete.has(name)),
+		"peer",
+		"preview",
+	];
 	const commandDescriptions = new Map(
 		[
 			...runtime.commandRegistry.infos().map((c) => [c.name, c.description] as const),
