@@ -177,23 +177,28 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 			}
 		} finally { polling = false; }
 	}
-	async function show(input: string, clicked = false) {
+	async function show(input: string, clicked = false, mode?: Tab["mode"]): Promise<string | undefined> {
 		const ticket = ++serial;
 		try {
 			const path = await previewPath(input === "benchmark" ? await latestReport() : input, cwd(), clicked);
 			const data = await readDocument(path);
-			if (ticket !== serial) return;
+			if (ticket !== serial) return undefined;
 			let index = tabs.findIndex(t => t.path === path);
+			const nextMode: Tab["mode"] = mode ?? "preview";
 			if (index < 0) {
 				if (tabs.length >= 6) tabs.shift();
-				index = tabs.push({ path, ...data, offset: 0, mode: "preview", column: 0 }) - 1;
-			} else Object.assign(tabs[index], data, { cache: undefined });
+				index = tabs.push({ path, ...data, offset: 0, mode: nextMode, column: 0 }) - 1;
+			} else Object.assign(tabs[index], data, { mode: mode ?? tabs[index].mode, cache: undefined });
 			active = index;
 			focused = expanded = narrowHidden = false;
 			timer ??= setInterval(() => void update(), 1200);
 			timer.unref();
 			refresh();
-		} catch (err) { if (ticket === serial) fail(err); }
+			return path;
+		} catch (err) {
+			if (ticket === serial) fail(err);
+			throw err;
+		}
 	}
 	function command(text: string) {
 		if (!/^\/preview(?:\s|$)/i.test(text.trim())) return false;
@@ -205,7 +210,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 			if (!tab || extname(target) !== extname(tab.path)) notice("Açık dosyayla aynı uzantıyı kullan");
 			else void copyFile(tab.path, target, constants.COPYFILE_EXCL).then(() => notice("Kaydedildi · " + clean(basename(target))), fail);
 		} else if (!arg && current()) { narrowHidden = false; refresh(); }
-		else void show(arg || "benchmark");
+		else void show(arg || "benchmark").catch(() => {});
 		return true;
 	}
 	function key(k: ParsedKey) {
@@ -386,7 +391,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 					const pos = ansiVisibleWidth(raw.slice(0, span.index));
 					if (m.col <= pos || m.col > pos + ansiVisibleWidth(label)) continue;
 					const path = matches.filter(other => other[1] === label)[ordinal]?.[2];
-					if (path && local(path)) void show(path, true);
+					if (path && local(path)) void show(path, true).catch(() => {});
 					if (path) return false;
 				}
 			}
@@ -398,7 +403,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 			for (let at = line.indexOf(token); at >= 0; at = line.indexOf(token, at + token.length)) {
 				const pos = ansiVisibleWidth(line.slice(0, at));
 				if (m.col > pos && m.col <= pos + ansiVisibleWidth(token)) {
-					void show(path, true);
+					void show(path, true).catch(() => {});
 					return false;
 				}
 			}

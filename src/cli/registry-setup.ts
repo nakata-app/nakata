@@ -39,6 +39,7 @@ import { setPermissionModeTool } from "../tools/set-permission-mode.ts";
 import { enterWorktreeTool } from "../tools/enter-worktree.ts";
 import { exitWorktreeTool } from "../tools/exit-worktree.ts";
 import { askUserQuestionTool } from "../tools/ask-user-question.ts";
+import { previewTool } from "../tools/preview.ts";
 import { suggestionsTool } from "../tools/suggestions.ts";
 import { slashCommandTool } from "../tools/slash-command.ts";
 import { skillTool } from "../tools/skill.ts";
@@ -255,6 +256,7 @@ export function buildRegistry(): ToolRegistry {
   registry.register(enterWorktreeTool);
   registry.register(exitWorktreeTool);
   registry.register(askUserQuestionTool);
+  registry.register(previewTool);
   registry.register(suggestionsTool);
   registry.register(slashCommandTool);
   registry.register(skillTool);

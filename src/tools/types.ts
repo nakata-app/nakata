@@ -174,6 +174,16 @@ export interface ToolContext {
 	/** Active session permission mode (e.g. bypassPermissions, dontAsk, plan). */
 	permissionMode?: PermissionMode;
 	/**
+	 * Optional side preview panel capability, wired by the TUI entrypoint.
+	 * The Preview tool uses it to open, update, or close the live right panel
+	 * for reports, markdown, HTML, PDF, CSV, or images.
+	 */
+	preview?: (req: {
+		action: "open" | "close";
+		path?: string;
+		mode?: "preview" | "chart" | "source";
+	}) => Promise<string>;
+	/**
 	 * Optional follow-up suggestion capability, wired by the entrypoint.
 	 * The Suggestions tool uses it to present clickable follow-up
 	 * prompts to the user. When the user selects one, it is injected as

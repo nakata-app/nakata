@@ -633,6 +633,16 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		() => requestRender(),
 		(message) => showCopyHint(message, 4500),
 	);
+	runtime.ctx.preview = async (req) => {
+		if (req.action === "close") {
+			reportPanel.dispose();
+			requestRender();
+			return "Preview panel closed.";
+		}
+		const opened = await reportPanel.show(req.path ?? "benchmark", false, req.mode);
+		if (!opened) return "Preview request superseded.";
+		return `Preview opened: ${opened} (${req.mode ?? "preview"})`;
+	};
 	const frameCtl = createFrameController({
 		activeRenderView: (state, view) => reportPanel.draw(
 			state, view, activeRenderView, overlays.hasAnyOpen(), runtime.session.id,
@@ -1639,6 +1649,9 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 				return;
 			}
 		}
+		// Slash commands: handle /preview before slash-dispatch so every submit
+		// path opens the live report panel instead of returning "Unknown command".
+		if (!internalSystem && reportPanel.command(text)) return;
 		// Slash commands: dispatch locally first; prompt commands expand to a
 		// model turn, local commands print their result directly.
 		if (!internalSystem && text.startsWith("/")) {
@@ -2308,6 +2321,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		} catch {
 			process.stderr.write(exitSeq + PASTE_MODE_EXIT);
 		}
+		runtime.ctx.preview = undefined;
 		reportPanel.dispose();
 		frameCtl.dispose();
 	};
