@@ -287,9 +287,12 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		return true;
 	}
 
+	const assistantLines = new Map<number, { content: string; rendered?: { lines: string[]; index: number } }>();
 	function draw(state: ViewState, view: Viewport, render: (state: ViewState, v: Viewport) => string[], overlay: boolean, id: string) {
 		if (session !== undefined && id !== session) dispose();
 		session = id;
+		assistantLines.clear();
+		view = { ...view, onAssistantLine: (row, content, rendered) => { assistantLines.set(row, { content, rendered }); } };
 		const { width, height, theme } = view;
 		const tab = current();
 		const narrow = width < 80;
@@ -338,7 +341,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		return panel.map((line, i) => fitAnsi(chat[i] ?? "", left) + RESET + divider + " " + truncateAnsi(line, w) + RESET);
 	}
 
-	function mouse(m: ParsedMouse, lines: string[], rows: () => ViewState["rows"], range: {first: number; last: number} | null) {
+	function mouse(m: ParsedMouse, lines: string[], range: {first: number; last: number} | null) {
 		if (m.col > boundary && current()) {
 			press = undefined;
 			if (m.action === "press" && (m.button === 0 || (m.button & 64))) {
@@ -365,20 +368,38 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		if (!start || start.row !== m.row || start.col !== m.col || !range || m.row < range.first || m.row > range.last) return false;
 		const line = stripAnsi(lines[m.row - 1] ?? "");
 		if (!line.trim()) return false;
-		for (const row of rows().slice(-150).reverse()) {
-			if (row.kind !== "assistant") continue;
-			for (const match of row.content.slice(-16000).matchAll(/\[([^\]\n]+)\]\(([^)\n]+)\)|(?:file:\/\/|\/|\.\/)[^\s)]+/g)) {
-				const path = match[2] ?? match[0];
-				if (!allowed.test(path) || /^[a-z]+:\/\//i.test(path) && !path.startsWith("file://")) continue;
-				for (const token of [match[1], path, basename(path)]) {
-					if (!token) continue;
-					const at = line.indexOf(token);
-					if (at < 0) continue;
-					const pos = ansiVisibleWidth(line.slice(0, at));
-					if (m.col > pos && m.col <= pos + ansiVisibleWidth(token)) {
-						void show(path, true);
-						return false;
-					}
+		const hit = assistantLines.get(m.row);
+		if (!hit) return false;
+		const { content: source, rendered } = hit;
+		const matches = Array.from(source.matchAll(/\[([^\]\n]+)\]\(([^)\n]+)\)|(?:file:\/\/|\/|\.\/)[^\s)]+/g));
+		const local = (path: string) => allowed.test(path) && (!/^[a-z]+:\/\//i.test(path) || path.startsWith("file://"));
+		// TUI3 hides URLs. Resolve the clicked underline once, including off-screen occurrences.
+		if (rendered) {
+			const counts = new Map<string, number>();
+			for (let i = 0; i <= rendered.index; i++) {
+				const raw = rendered.lines[i] ?? "";
+				for (const span of raw.matchAll(/\x1b\[4m(.*?)\x1b\[24m/g)) {
+					const label = stripAnsi(span[1]!);
+					const ordinal = counts.get(label) ?? 0;
+					counts.set(label, ordinal + 1);
+					if (i !== rendered.index) continue;
+					const pos = ansiVisibleWidth(raw.slice(0, span.index));
+					if (m.col <= pos || m.col > pos + ansiVisibleWidth(label)) continue;
+					const path = matches.filter(other => other[1] === label)[ordinal]?.[2];
+					if (path && local(path)) void show(path, true);
+					if (path) return false;
+				}
+			}
+		}
+		for (const match of matches) {
+			const path = match[2] ?? match[0];
+			if (!local(path) || (rendered && match[1])) continue;
+			const token = match[1] ? match[1] + " (" + path + ")" : path;
+			for (let at = line.indexOf(token); at >= 0; at = line.indexOf(token, at + token.length)) {
+				const pos = ansiVisibleWidth(line.slice(0, at));
+				if (m.col > pos && m.col <= pos + ansiVisibleWidth(token)) {
+					void show(path, true);
+					return false;
 				}
 			}
 		}

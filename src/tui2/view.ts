@@ -589,6 +589,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 	const wirePresenceSpacer =
 		wirePresenceLines.length > 0 && welcomeLines.length > 0 ? [""] : [];
 	const transcriptChunks: string[][] = [];
+	const assistantSources = new Map<string[], string>();
 	const transcriptChunkIsTool: boolean[] = [];
 	const transcriptChunkGroupSize: number[] = [];
 	const hoveredOutputRow = state.hoveredOutputRow ?? null;
@@ -709,6 +710,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 					: renderTranscriptRow(row, width, theme, state.timestampStage, state.animationTimeMs, hoveredOutputRow);
 				const visible = lines.slice(from, to);
 				transcriptChunks.push(visible);
+				if (row.kind === "assistant") assistantSources.set(visible, row.content);
 				transcriptChunkIsTool.push(false);
 				transcriptChunkGroupSize.push(0);
 				transcriptLineCount += visible.length;
@@ -764,6 +766,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 				? [lines[0], ...lines.slice(-(Math.max(0, transcriptRowsLeft - 1)))]
 				: lines.slice(-transcriptRowsLeft);
 		transcriptChunks.push(visible);
+		if (row.kind === "assistant") assistantSources.set(visible, row.content);
 		transcriptChunkIsTool.push(row.kind === "tool");
 		transcriptChunkGroupSize.push(row.group?.length ?? 0);
 		if (view.onLayout) transcriptRowGeometry.push({ id: row.id, start: 0, height: visible.length });
@@ -887,6 +890,8 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 			chunkIndex += 1;
 			chunkEnd += orderedChunks[chunkIndex]?.length ?? 0;
 		}
+		const source = assistantSources.get(orderedChunks[chunkIndex]!);
+		if (source) view.onAssistantLine?.(topPad + i + 1, source);
 		const rowIndex = toolRowCount - 1 - (chunkIndex - 3);
 		if (chunkIndex < 3 || rowIndex < 0 || !transcriptChunkIsTool[rowIndex]) {
 			blockOfClipped.push(-1);

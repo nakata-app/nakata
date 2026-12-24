@@ -495,6 +495,9 @@ describe("resolveRecentToolOutputCap (Adaptive B4 Guard)", () => {
 	});
 });
 
+const budgetCost = (messages: ConversationMessage[]) => estimateTokens(messages)
+	+ messages.reduce((n, m) => n + 16 + (m.type === "user" ? (m.images?.length ?? 0) * 4096 : 0), 0);
+
 describe("GEN-006 dependency reference index and exact path boundaries", () => {
 	const artifact = "src/a.ts\n" + "R".repeat(10_000);
 	const opts = { keepRecent: 1, maxToolOutputChars: 1_000, dependencyMaxToolOutputChars: 4_000 };
@@ -595,9 +598,6 @@ describe("GEN-006 dependency reference index and exact path boundaries", () => {
 });
 
 describe("GEN-006 exact tiny truncation ceilings and multi-stage budget", () => {
-	const budgetCost = (messages: ConversationMessage[]) => estimateTokens(messages)
-		+ messages.reduce((n, m) => n + 16 + (m.type === "user" ? (m.images?.length ?? 0) * 4096 : 0), 0);
-
 	it("bounds every tiny tool-output cap including the marker and preserves UTF-16", () => {
 		for (const limit of [0, 1, 8, 16, 32, 64, 128]) {
 			const content = "😀".repeat(2_000) + "\n" + "text".repeat(1_000);
@@ -664,4 +664,28 @@ describe("GEN-006 exact tiny truncation ceilings and multi-stage budget", () => 
 		expect(fitted.messages.some((m) => m.type === "assistant" && m.toolCalls?.[0]?.id === "y")).toBe(true);
 		expect(fitted.messages.some((m) => m.type === "tool_result" && m.toolCallId === "y")).toBe(true);
 	});
+});
+
+describe("working set under pressure", () => {
+	for (const kind of ["continue", "log", "image"]) {
+		it("retains the correction before " + kind, () => {
+			const turns = ["panel yap", "sadece CLI", "devam"];
+			if (kind === "continue") turns.push("go");
+			const history = turns.flatMap(content => [
+				msg({ type: "user", content }),
+				msg({ type: "assistant", content: "abc ".repeat(8000) }),
+			]);
+			const last = msg({ type: "user", content: kind === "log" ? "log ".repeat(4000) : kind === "image" ? "resme bak" : "devam",
+				...(kind === "image" ? { images: [{ url: "data:image/png;base64,a" }] } : {}) } as any);
+			const result = fitContextBudget([...history, last], 16000).messages;
+			expect(result.some(m => m.content === "sadece CLI")).toBe(true);
+			expect(result.at(-1)).toEqual(last);
+			expect(budgetCost(result)).toBeLessThanOrEqual(16000);
+		});
+	}
+});
+
+it("fails explicitly when an unanswered image cannot fit", () => {
+	const photo = msg({ type: "user", content: "inspect", images: [{ url: "data:image/png;base64,a" }] } as any);
+	expect(() => fitContextBudget([photo], 512)).toThrow("context budget exceeded");
 });

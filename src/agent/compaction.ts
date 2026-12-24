@@ -110,16 +110,22 @@ const DEFAULT_KEEP_RECENT = 6;
 const DEFAULT_MAX_TOOL_CHARS = 60_000;
 const COMPACT_MAX_OUTPUT_TOKENS = 4_096;
 
-/** Keep a bounded suffix of user turns in their original role and order.
+/** Keep bounded recent user instructions in their original role and order.
  * Count turns already retained in the tail so repeated summaries cannot grow it. */
 export function recentUserTurns(messages: ConversationMessage[], budget = 3200): Set<ConversationMessage> {
 	const keep = new Set<ConversationMessage>();
+	let continued = false;
 	for (let i = messages.length - 1; i >= 0 && keep.size < 3; i--) {
 		const m = messages[i]!;
 		if (m.type !== "user") continue;
-		if (m.images?.length) break;
-		budget -= Math.ceil(m.content.length / CHARS_PER_TOKEN) + 16;
-		if (budget < 0) break;
+		// A continuation must not displace the instructions it refers to.
+		if (m.images?.length) continue;
+		const continuation = /^(?:devam(?: et)?|go|continue|keep going)[.!…]*$/iu.test(m.content.trim());
+		if (continued && continuation) continue;
+		const cost = Math.ceil(m.content.length / CHARS_PER_TOKEN) + 16;
+		if (cost > budget) continue;
+		budget -= cost;
+		continued ||= continuation;
 		keep.add(m);
 	}
 	return keep;
@@ -252,8 +258,7 @@ export function fitContextBudget(
 		}
 		return value;
 	};
-	// 1. Images cost 4096 tokens each. Drop them from older turns first; only
-	// drop the latest turn's images if the prefix alone cannot fit.
+	// 1. Only answered turns can lose their images under budget pressure.
 	// Only message payloads change from here on; the last assistant index is
 	// invariant. Incremental cost updates avoid rescoring untouched toolCalls.
 	const lastRetainedAssistant = bounded.findLastIndex((m) => m.type === "assistant");
@@ -282,11 +287,6 @@ export function fitContextBudget(
 	if (total <= budgetTokens) return { messages: bounded, changed: true };
 	update((m, i) => {
 		if (m.type === "user" && m.images?.length && i < lastRetainedAssistant) { return { ...m, images: undefined }; }
-		return m;
-	});
-	if (total <= budgetTokens) return { messages: bounded, changed: true };
-	update((m) => {
-		if (m.type === "user" && m.images?.length) { return { ...m, images: undefined }; }
 		return m;
 	});
 	if (total <= budgetTokens) return { messages: bounded, changed: true };
@@ -347,10 +347,11 @@ export function fitContextBudget(
 		if (idx < 0) {
 			for (let i = 0; i < bounded.length; i++) {
 				const m = bounded[i]!;
-				if (m.content === marker.content) continue;
+				if (m.content === marker.content || i === latestUser || protectedTurns.has(m)) continue;
 				if (m.content.length > longest) { longest = m.content.length; idx = i; }
 			}
 		}
+		if (idx < 0 && latestUser >= 0 && bounded[latestUser]!.content.length > 2000) idx = latestUser;
 		if (idx < 0) break;
 		const target = bounded[idx]!;
 		const floor = idx >= li ? 2000 : 256;

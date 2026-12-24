@@ -931,7 +931,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			return;
 		}
 		if (!overlays.hasAnyOpen() && reportPanel.mouse(
-			mouse, lastRenderedPlainLines, () => turnState.snapshot().rows, lastTranscriptRows,
+			mouse, lastRenderedPlainLines, lastTranscriptRows,
 		)) return;
 		const result = handleMouseEvent(mouseDrag, mouse, {
 			width: process.stdout.columns ?? 80,

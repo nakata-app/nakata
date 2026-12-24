@@ -432,6 +432,7 @@ export interface Viewport {
 	/** 1-based screen rows holding transcript text this frame (scroll banner,
 	 *  presence band, composer and footer excluded), or null when none are on
 	 *  screen. Selection hit-testing, copy and edge auto-scroll use it. */
+	onAssistantLine?: (screenRow: number, content: string, rendered?: { lines: string[]; index: number }) => void;
 	onTranscriptRows?: (rows: TranscriptScreenRows | null) => void;
 	/** 1-based screen hit-map for the open wire session panel or wire picker,
 	 *  or null when neither is rendered on screen. */

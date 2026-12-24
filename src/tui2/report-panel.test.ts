@@ -75,9 +75,12 @@ test("local Markdown link click, file URL and workspace boundary", async () => {
 	const t = setup();
 	const file = t.write("my report.md", "# Local result");
 	const url = pathToFileURL(join(t.dir, file)).href;
-	const rows = [{ kind: "assistant", content: "[Rapor](" + url + ")" }] as ViewState["rows"];
+	t.panel.draw({} as ViewState, { width: 130, height: 16, theme: getTheme("eva") }, (_, v) => {
+		v.onAssistantLine?.(1, "[Rapor](" + url + ")");
+		return [];
+	}, false, "a");
 	for (const action of ["press", "release"]) {
-		t.panel.mouse({ button: 0, action, row: 1, col: 2 } as ParsedMouse, ["Rapor"], () => rows, {first: 1, last: 1});
+		t.panel.mouse({ button: 0, action, row: 1, col: 2 } as ParsedMouse, ["Rapor (" + url + ")"], {first: 1, last: 1});
 	}
 	for (let i = 0; i < 50 && !t.draw().includes("Local result"); i++) await Bun.sleep(10);
 	expect(t.draw()).toContain("Local result");
@@ -108,7 +111,7 @@ test("mouse controls never take the composer keyboard", async () => {
 		expect(row).toBeGreaterThanOrEqual(0);
 		const col = ansiVisibleWidth(lines[row].split(text)[0]) + 1;
 		for (const action of ["press", "release"])
-			t.panel.mouse({ button: 0, action, col, row: row + 1 } as ParsedMouse, lines, () => [], null);
+			t.panel.mouse({ button: 0, action, col, row: row + 1 } as ParsedMouse, lines, null);
 	};
 	click("[Grafik]");
 	expect(t.draw()).toContain("GRAFİK");
@@ -131,4 +134,44 @@ test("SGR wheel follows the pointer without a focus change", async () => {
 	expect(wheel(106)).toBe(true);
 	expect(t.draw()).not.toContain("Top line");
 	expect(t.key("g")).toBe(false);
+});
+
+test("clicks resolve only against the displayed assistant row", async () => {
+	const t = setup();
+	t.write("a.md", "first result");
+	t.write("b.md", "second result");
+	const lines = ["Rapor (./a.md)", "Rapor (./b.md)", "Rapor hazır mı?"];
+	t.panel.draw({} as ViewState, { width: 130, height: 16, theme: getTheme("eva") }, (_, v) => {
+		v.onAssistantLine?.(1, "[Rapor](./a.md)");
+		v.onAssistantLine?.(2, "[Rapor](./b.md)");
+		return lines;
+	}, false, "a");
+	for (const row of [3, 1]) {
+		for (const action of ["press", "release"]) {
+			t.panel.mouse({ button: 0, action, row, col: 2 } as ParsedMouse, lines, {first: 1, last: 3});
+		}
+		await Bun.sleep(50);
+		if (row === 3) expect(t.notes).toEqual([]);
+	}
+	const screen = t.draw();
+	expect(screen).toContain("first result");
+	expect(screen).not.toContain("2/2");
+});
+
+test("identical link captions in one assistant answer use the clicked span", async () => {
+	const t = setup();
+	t.write("a.md", "first result");
+	t.write("b.md", "second result");
+	const lines = ["Rapor", "Rapor ve Rapor"];
+	t.panel.draw({} as ViewState, { width: 130, height: 16, theme: getTheme("eva") }, (_, v) => {
+		v.onAssistantLine?.(2, "[Rapor](./a.md)\nRapor ve [Rapor](./b.md)", {
+			lines: ["\x1b[4mRapor\x1b[24m", "Rapor ve \x1b[4mRapor\x1b[24m"], index: 1,
+		});
+		return lines;
+	}, false, "a");
+	for (const action of ["press", "release"]) {
+		t.panel.mouse({ button: 0, action, row: 2, col: 11 } as ParsedMouse, lines, {first: 1, last: 2});
+	}
+	await Bun.sleep(60);
+	expect(t.draw()).toContain("second result");
 });

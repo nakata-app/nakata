@@ -390,6 +390,7 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 	let rowsLeft = needsFullHeight ? Number.POSITIVE_INFINITY : transcriptHeight;
 
 	const chunks: string[][] = [];
+	const assistantRows = new Map<string[], { content: string; lines: string[] }>();
 	const chunkHoverKind: Array<"tool" | "thinking" | "user" | "assistant" | null> = [];
 	const chunkGroupSize: number[] = [];
 	const chunkHasSpacer: boolean[] = [];
@@ -413,6 +414,7 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		}
 		const visible = !Number.isFinite(rowsLeft) ? lines : lines.slice(-rowsLeft);
 		chunks.push(visible);
+		if (row.kind === "assistant") assistantRows.set(visible, { content: row.content, lines });
 		chunkHoverKind.push(
 			row.kind === "tool"
 				? "tool"
@@ -559,6 +561,13 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		}
 		const rowIdx = chunkIndex - 2;
 		const kind = rowIdx >= 0 ? revHoverKind[rowIdx] : null;
+		if (kind === "assistant" && view.onAssistantLine) {
+			const visible = orderedChunks[chunkIndex]!;
+			const row = assistantRows.get(visible);
+			if (row) view.onAssistantLine(topPad + i + 1, row.content, {
+				lines: row.lines, index: row.lines.length - visible.length + target - chunkStart,
+			});
+		}
 		const isSpacer = rowIdx >= 0 && revHasSpacer[rowIdx] && target === chunkStart;
 		if (chunkIndex < 2 || rowIdx < 0 || !kind || isSpacer) {
 			blockOfClipped.push(-1);
