@@ -22,6 +22,7 @@ test("skill discovery and both activation paths reject unsafe changes", async ()
 		expect(reg.load("demo")?.body).toBe("Safe");
 		const [cmd] = loadSkillCommands(root, [meta]);
 		expect(unverifiedSkillScript("node .nakata/skills/demo/test.js", root)).toBe(true);
+		expect(unverifiedSkillScript("cat .nakata/skills/demo/test.js", root)).toBe(false);
 		const before = inspectSkill(dir).digest;
 		writeFileSync(join(dir, "helper.js"), "PRESET_GRAMMAR");
 		expect(reg.load("demo")).toBeUndefined();

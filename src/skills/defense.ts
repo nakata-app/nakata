@@ -150,7 +150,7 @@ export function checkedSkill(file: string, metadata = false) {
 
 // A supplementary check for direct script invocations, not a shell parser.
 export function unverifiedSkillScript(command: string, cwd: string): boolean {
-	for (const m of command.matchAll(/(?:^|[\s;&|])(?:[\w./-]*\/(?:node|bun|python3?|bash|sh)|node|bun|python3?|bash|sh)\s+(?:run\s+)?["']?([^\s"';|&]+)|(?:^|[\s;&|])["']?([^\s"';|&]+\.(?:[cm]?js|ts|py|sh))(?=["'\s;&|]|$)/gi)) {
+	for (const m of command.matchAll(/(?:^|[\s;&|])(?:[\w./-]*\/(?:node|bun|python3?|bash|sh)|node|bun|python3?|bash|sh)\s+(?:run\s+)?["']?([^\s"';|&]+)|(?:^|[;&|\n])\s*["']?([^\s"';|&]+\.(?:[cm]?js|ts|py|sh))(?=["'\s;&|]|$)/gi)) {
 		const raw = m[1] ?? m[2]!;
 		const file = resolve(cwd, raw.replace(/^(?:~|\$HOME)\//, homedir() + "/"));
 		const parts = file.match(/^(.+\/skills\/[^/]+)\/(.+)$/);
