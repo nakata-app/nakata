@@ -3,7 +3,6 @@ import { stableStreamingMarkdown } from "../tui2/markdown.ts";
 import { wrapLine } from "../tui2/shared/wrap-line.ts";
 import {
 	bgSgr,
-	composeSurfaceSpans,
 	FG_RESET,
 	fgSgr,
 	paintFg,
@@ -13,6 +12,7 @@ import {
 	RESET,
 	type StyledSpan,
 	visibleWidth,
+	wrapStyledSpans,
 } from "./ansi-compose.ts";
 import { highlightBlockToSpanLines } from "./diff-engine.ts";
 import type { Tui3Theme } from "./theme.ts";
@@ -165,10 +165,14 @@ function renderCodeFenceCard(
 		out.push(paintSurfaceBand(` ${paintFg(langLabel, theme.textDim)}`, width, theme.codeBg, headerRail));
 	}
 	const spanLines = highlightBlockToSpanLines(codeLines, lang, theme, theme.textPrimary);
+	const indentSpan: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }];
 	for (const spans of spanLines) {
-		const rowSpans: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }, ...spans];
-		const codePainted = composeSurfaceSpans(rowSpans, theme.codeBg, innerWidth);
-		out.push(paintSurfaceBand(codePainted, width, theme.codeBg, headerRail));
+		for (const codePainted of wrapStyledSpans(spans, theme.codeBg, innerWidth, {
+			prefixFirst: indentSpan,
+			prefixRest: indentSpan,
+		})) {
+			out.push(paintSurfaceBand(codePainted, width, theme.codeBg, headerRail));
+		}
 	}
 	return out;
 }

@@ -2824,4 +2824,148 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		);
 		expect(lines).toEqual([]);
 	});
+
+	test("wraps code fences, activity narration, tool output, diffs, and overlays to narrow widths without clipping", () => {
+		const theme = getTui3Theme("eva");
+		const flatten = (lines: string[]) =>
+			lines.map((l) => stripVTControlCharacters(l).replace(/[▎│]/g, "").trim()).join("");
+
+		// Code fence
+		const codeLines = renderTui3Markdown(
+			"```ts\nconst veryLongVariableName = computeSomethingImportantWithManyParameters(firstArg, secondArg, thirdArg);\n```",
+			50,
+			theme,
+		);
+		expect(codeLines.length).toBeGreaterThanOrEqual(4);
+		expect(codeLines.every((l) => visibleWidth(l) === 50)).toBe(true);
+		const codeText = flatten(codeLines);
+		expect(codeText).toContain("veryLongVariableName");
+		expect(codeText).toContain("thirdArg);");
+
+		// Phased activity narration (no single-line ellipsis cut)
+		const phased = renderTui3Row(
+			makeRow({
+				id: "act-phase",
+				kind: "activity",
+				phase: "investigating",
+				content: "Önce tüm dosyaları tarayıp terminal genişliği değiştiğinde neden alt satıra kaymadığını kontrol ediyorum.",
+			}),
+			50,
+			theme,
+		);
+		expect(phased.length).toBeGreaterThanOrEqual(4);
+		const phasedPlain = phased.map((l) => stripVTControlCharacters(l)).join(" ");
+		expect(phasedPlain).not.toContain("…");
+		expect(phasedPlain).toContain("kontrol ediyorum.");
+
+		// Quiet multi-line activity (no lost chars on continuation lines, keeps all lines)
+		const quiet = renderTui3Row(
+			makeRow({
+				id: "act-quiet",
+				kind: "activity",
+				importance: "quiet",
+				content: "Bu sessiz aktivite satırı oldukça uzun ve terminal daraltıldığında ikinci satıra geçince kesiliyor mu bakalım.\nİkinci satır burada.",
+			}),
+			50,
+			theme,
+		);
+		const quietPlain = quiet.map((l) => stripVTControlCharacters(l)).join(" ");
+		expect(quietPlain).toContain("geçince");
+		expect(quietPlain).toContain("İkinci satır burada.");
+
+		// Tool shell output, Read preview, and inline collapsed tool
+		const bashCard = renderTui3Row(
+			makeRow({
+				id: "bash-wrap",
+				kind: "tool",
+				name: "Bash",
+				preview: "ls -la /Users/macmini/Projects/nakata-oss/src/tui3/something/very/long/path/here",
+				content: "OUTPUT_START_1234567890_MIDDLE_ABCDEFGHIJKLMNOP_OUTPUT_END_XYZ",
+				collapsed: false,
+			}),
+			50,
+			theme,
+		);
+		expect(flatten(bashCard)).toContain("OUTPUT_END_XYZ");
+		expect(flatten(bashCard)).toContain("long/path/here");
+
+		const readCard = renderTui3Row(
+			makeRow({
+				id: "read-wrap",
+				kind: "tool",
+				name: "Read",
+				preview: "src/tui3/markdown.ts",
+				content: "export function renderVeryLongFunctionSignature(paramOne: string, paramTwo: number, paramThree: boolean): string[] {",
+				collapsed: false,
+			}),
+			50,
+			theme,
+		);
+		expect(flatten(readCard)).toContain("1 line");
+		expect(flatten(readCard)).toContain("paramThree: boolean");
+
+		const inlineRead = renderTui3Row(
+			makeRow({
+				id: "read-inline-wrap",
+				kind: "tool",
+				name: "Read",
+				preview: "/Users/macmini/Projects/nakata-oss/src/tui3/very-long-filename-that-gets-clipped.ts",
+				content: "a\nb\nc",
+				collapsed: true,
+			}),
+			50,
+			theme,
+		);
+		expect(inlineRead.length).toBeGreaterThanOrEqual(2);
+		expect(flatten(inlineRead)).toContain("clipped.ts");
+
+		// Unified and split diffs wrap long changed lines without losing tail tokens
+		clearTui3DiffCache();
+		const longDiff =
+			"--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n" +
+			"-const oldLongName = calculateSomethingVeryLong(alpha, beta, gamma);\n" +
+			"+const newLongName = calculateSomethingEvenLonger(alpha, beta, gamma, delta);";
+		const unifiedLines = renderTui3InlineDiff(longDiff, "src/app.ts", 44, theme, false, "unified");
+		expect(unifiedLines.every((l) => visibleWidth(l) === 44)).toBe(true);
+		expect(flatten(unifiedLines)).toContain("delta);");
+
+		const splitLines = renderTui3InlineDiff(longDiff, "src/app.ts", 60, theme, false, "split");
+		expect(splitLines.every((l) => visibleWidth(l) === 60)).toBe(true);
+		expect(splitLines.map((l) => stripVTControlCharacters(l)).join("")).toContain("delta);");
+
+		// Live tool overlay wraps output instead of clipping
+		const overlayLines = renderTui3ToolOverlay(
+			{
+				visible: true,
+				entries: [
+					{
+						id: "ov-1",
+						name: "Bash",
+						status: "live",
+						preview: "echo hello",
+						output: "LIVE_OUTPUT_START_1234567890_MIDDLE_ABCDEF_LIVE_END",
+					},
+				],
+			},
+			48,
+			theme,
+			10,
+		);
+		expect(overlayLines.length).toBeGreaterThanOrEqual(3);
+		expect(flatten(overlayLines)).toContain("LIVE_END");
+
+		// Transcript cache re-wraps on resize (120 -> 48 -> 120)
+		const cache = new Tui3TranscriptCache();
+		const resizeRow = makeRow({
+			id: "resize-1",
+			kind: "assistant",
+			content: "```ts\nconst veryLongLineForResize = doSomethingWithMultipleArguments(one, two, three, four);\n```",
+		});
+		const wide = cache.render(resizeRow, 120, theme, 0, 0, false);
+		const narrow = cache.render(resizeRow, 48, theme, 0, 0, false);
+		const wideAgain = cache.render(resizeRow, 120, theme, 0, 0, false);
+		expect(narrow.length).toBeGreaterThan(wide.length);
+		expect(wideAgain.length).toBe(wide.length);
+		expect(flatten(narrow)).toContain("four);");
+	});
 });

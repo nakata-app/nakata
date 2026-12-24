@@ -15,6 +15,7 @@ import {
 	RESET,
 	type StyledSpan,
 	visibleWidth,
+	wrapStyledSpans,
 } from "./ansi-compose.ts";
 import {
 	buildContextToolDiff,
@@ -972,18 +973,18 @@ export function renderTui3ToolOverlay(
 
 		for (const entry of group) {
 			const outputLines = overlayOutputTail(entry.output);
+			const pipePrefix: StyledSpan[] = [{ text: " │ ", fg: theme.hairline, bg: theme.codeBg }];
 			for (const line of outputLines) {
 				if (!line && outputLines.length === 1) continue;
 				const fg = outputLineFg(line, theme);
-				const outRow = composeSurfaceSpans(
-					[
-						{ text: " │ ", fg: theme.hairline, bg: theme.codeBg },
-						{ text: line, fg, bg: theme.codeBg },
-					],
+				for (const outRow of wrapStyledSpans(
+					[{ text: line, fg, bg: theme.codeBg }],
 					theme.codeBg,
 					innerW,
-				);
-				rows.push(paintCardRow(outRow, width, theme.canvasBg, theme.panelBg, 2, quietRail));
+					{ prefixFirst: pipePrefix, prefixRest: pipePrefix },
+				)) {
+					rows.push(paintCardRow(outRow, width, theme.canvasBg, theme.panelBg, 2, quietRail));
+				}
 			}
 		}
 	}

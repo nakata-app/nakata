@@ -1,5 +1,6 @@
 import { stringWidth } from "../termio/stringWidth.ts";
 import { colorToAnsi } from "../tui2/shared/theme.ts";
+import { getGraphemeSegmenter } from "../utils/intl.ts";
 
 export const RESET = "\x1b[0m";
 export const FG_RESET = "\x1b[39m";
@@ -234,6 +235,146 @@ function clipPlain(text: string, maxCols: number): string {
 		if (col + cw > maxCols) break;
 		out += ch;
 		col += cw;
+	}
+	return out;
+}
+
+interface SpanCell {
+	text: string;
+	w: number;
+	fg?: string;
+	bg?: string;
+	bold?: boolean;
+	italic?: boolean;
+	dim?: boolean;
+}
+
+function sameCellStyle(a: SpanCell, b: StyledSpan): boolean {
+	return a.fg === b.fg && a.bg === b.bg && a.bold === b.bold && a.italic === b.italic && a.dim === b.dim;
+}
+
+function coalesceCells(cells: readonly SpanCell[]): StyledSpan[] {
+	const out: StyledSpan[] = [];
+	for (const c of cells) {
+		const prev = out[out.length - 1];
+		if (prev && sameCellStyle(c, prev)) {
+			prev.text += c.text;
+		} else {
+			out.push({ text: c.text, fg: c.fg, bg: c.bg, bold: c.bold, italic: c.italic, dim: c.dim });
+		}
+	}
+	return out;
+}
+
+function segmentSpanText(text: string): string[] {
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) >= 127) {
+			const out: string[] = [];
+			for (const { segment } of getGraphemeSegmenter().segment(text)) {
+				out.push(segment);
+			}
+			return out;
+		}
+	}
+	return [...text];
+}
+
+/**
+ * Wrap styled spans to display `width` without dropping characters, preserving
+ * per-span syntax fg, word-pill bg, and bold/italic/dim styles across lines.
+ */
+export function wrapStyledSpans(
+	spans: readonly StyledSpan[],
+	baseBg: string | undefined,
+	width: number,
+	options?: {
+		prefixFirst?: readonly StyledSpan[];
+		prefixRest?: readonly StyledSpan[];
+	},
+): string[] {
+	if (width <= 0) return [];
+	const prefixFirst = options?.prefixFirst ?? [];
+	const prefixRest = options?.prefixRest ?? [];
+	const prefixFirstW = prefixFirst.reduce((sum, s) => sum + stringWidth(s.text), 0);
+	const prefixRestW = prefixRest.reduce((sum, s) => sum + stringWidth(s.text), 0);
+
+	const cells: SpanCell[] = [];
+	for (const span of spans) {
+		if (!span.text) continue;
+		for (const g of segmentSpanText(span.text)) {
+			cells.push({
+				text: g,
+				w: stringWidth(g),
+				fg: span.fg,
+				bg: span.bg,
+				bold: span.bold,
+				italic: span.italic,
+				dim: span.dim,
+			});
+		}
+	}
+	if (cells.length === 0) {
+		return [composeSurfaceSpans(prefixFirst, baseBg, width)];
+	}
+
+	const out: string[] = [];
+	let current: SpanCell[] = [];
+	let col = 0;
+	let breakIdx = -1;
+	let breakCol = -1;
+
+	const currentPrefix = () => (out.length === 0 ? prefixFirst : prefixRest);
+	const currentBodyW = () => Math.max(1, width - (out.length === 0 ? prefixFirstW : prefixRestW));
+
+	const flush = (slice: SpanCell[]): void => {
+		const prefix = currentPrefix();
+		out.push(composeSurfaceSpans([...prefix, ...coalesceCells(slice)], baseBg, width));
+	};
+
+	for (const cell of cells) {
+		const bodyW = currentBodyW();
+		if (col > 0 && col + cell.w > bodyW) {
+			if (cell.text === " ") {
+				flush(current);
+				current = [];
+				col = 0;
+				breakIdx = -1;
+				breakCol = -1;
+				continue;
+			}
+			const useWordBreak = breakIdx > 0 && breakCol >= Math.floor((bodyW + 1) / 2);
+			if (useWordBreak) {
+				flush(current.slice(0, breakIdx));
+				let start = breakIdx;
+				while (start < current.length && current[start]!.text === " ") start += 1;
+				current = current.slice(start);
+				col = current.reduce((sum, c) => sum + c.w, 0);
+				breakIdx = -1;
+				breakCol = -1;
+				for (let i = 0; i < current.length; i += 1) {
+					if (current[i]!.text === " ") {
+						breakIdx = i;
+						breakCol = current.slice(0, i).reduce((sum, c) => sum + c.w, 0);
+					}
+				}
+			} else {
+				flush(current);
+				current = [];
+				col = 0;
+				breakIdx = -1;
+				breakCol = -1;
+			}
+		}
+		if (cell.text === " ") {
+			breakIdx = current.length;
+			breakCol = col;
+		}
+		current.push(cell);
+		col += cell.w;
+	}
+
+	if (current.length > 0 || out.length === 0) {
+		flush(current);
 	}
 	return out;
 }

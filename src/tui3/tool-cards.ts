@@ -3,13 +3,12 @@ import { wrapLine } from "../tui2/shared/wrap-line.ts";
 import { humanArgHint, parseDiffCounts } from "../tui2/view.ts";
 import type { FleetGroupView } from "../tui2/view-state.ts";
 import {
-	clipAnsi,
-	composeSurfaceSpans,
 	paintCardRow,
 	paintFg,
 	paintFgBold,
 	paintSurfaceBand,
 	visibleWidth,
+	wrapStyledSpans,
 } from "./ansi-compose.ts";
 import {
 	detectDiffLanguage,
@@ -119,8 +118,11 @@ function renderTier1InlineTool(
 					: theme.textMuted;
 	const target = formatToolTarget(row.preview);
 	const countMeta = summarizeDiscoveryResult(row);
-	const line = `     ${paintFg(glyph, glyphColor)} ${paintFg(verb, fgMain)}${target ? ` ${paintFg(target, hovered ? theme.accentSecondary : fgMain)}` : ""}${countMeta ? ` ${paintFg(countMeta, theme.textDim)}` : ""}`;
-	return [paintSurfaceBand(clipAnsi(line, Math.max(1, width - 2)), width, theme.canvasBg)];
+	const body = `${paintFg(verb, fgMain)}${target ? ` ${paintFg(target, hovered ? theme.accentSecondary : fgMain)}` : ""}${countMeta ? ` ${paintFg(countMeta, theme.textDim)}` : ""}`;
+	const wrapped = wrapLine(body, Math.max(1, width - 9));
+	return wrapped.map((w, idx) =>
+		paintSurfaceBand(`${idx === 0 ? `     ${paintFg(glyph, glyphColor)} ` : "       "}${w}`, width, theme.canvasBg),
+	);
 }
 
 function formatToolStatsBadge(
@@ -145,10 +147,21 @@ function formatToolStatsBadge(
 	return parts.join(" · ");
 }
 
-function alignTitleRow(left: string, right: string, maxWidth: number): string {
-	if (!right) return clipAnsi(left, maxWidth);
-	const gap = maxWidth - visibleWidth(left) - visibleWidth(right);
-	return gap >= 2 ? `${left}${" ".repeat(gap)}${right}` : clipAnsi(`${left}  ${right}`, maxWidth);
+function alignTitleRows(left: string, right: string, maxWidth: number): string[] {
+	if (!right) return wrapLine(left, maxWidth);
+	const rightW = visibleWidth(right);
+	const gap = maxWidth - visibleWidth(left) - rightW;
+	if (gap >= 2) return [`${left}${" ".repeat(gap)}${right}`];
+	const wrappedLeft = wrapLine(left, maxWidth);
+	const lastIdx = wrappedLeft.length - 1;
+	const last = wrappedLeft[lastIdx] ?? "";
+	const lastGap = maxWidth - visibleWidth(last) - rightW;
+	if (lastGap >= 2) {
+		wrappedLeft[lastIdx] = `${last}${" ".repeat(lastGap)}${right}`;
+		return wrappedLeft;
+	}
+	const rightPad = " ".repeat(Math.max(0, maxWidth - rightW));
+	return [...wrappedLeft, `${rightPad}${right}`];
 }
 
 type GroupMember = NonNullable<TranscriptRow["group"]>[number];
@@ -261,15 +274,12 @@ function renderGroupedActivityRow(
 		if (items.length === 1 && items[0]!.member.name === "Bash") {
 			const item = items[0]!;
 			const badge = formatGroupMemberBadge(item, theme);
-			const badgeW = badge ? visibleWidth(badge) + 2 : 0;
-			const lead = `     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ${paintFg("$", theme.accentSecondary)} `;
-			const cmdBudget = Math.max(8, width - 2 - visibleWidth(lead) - badgeW - 2);
-			const cmd = item.target
-				? clipAnsi(item.target, cmdBudget)
-				: stripRepeatedHeaderTarget(title, item.target);
-			const cmdStyled = paintFg(cmd, hovered ? theme.textPrimary : theme.textSecondary);
-			const line = `${lead}${cmdStyled}${badge ? `  ${badge}` : ""} ${paintFg("▸", theme.textDim)}`;
-			return [paintSurfaceBand(clipAnsi(line, Math.max(1, width - 2)), width, theme.canvasBg)];
+			const cmdText = item.target || stripRepeatedHeaderTarget(title, item.target);
+			const body = `${paintFg("$", theme.accentSecondary)} ${paintFg(cmdText, hovered ? theme.textPrimary : theme.textSecondary)}${badge ? `  ${badge}` : ""} ${paintFg("▸", theme.textDim)}`;
+			const wrapped = wrapLine(body, Math.max(1, width - 9));
+			return wrapped.map((w, idx) =>
+				paintSurfaceBand(`${idx === 0 ? `     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ` : "       "}${w}`, width, theme.canvasBg),
+			);
 		}
 		let collapsedMeta = "";
 		if (row.activityPhase === "wait") {
@@ -287,8 +297,11 @@ function renderGroupedActivityRow(
 		} else if (group.length > 1 && items.length === 1) {
 			collapsedMeta = ` ${paintFg(`×${group.length}`, theme.textDim)}`;
 		}
-		const text = `     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ${paintFg(title, hovered ? theme.textPrimary : theme.textMuted)}${collapsedMeta} ${paintFg("▸", theme.textDim)}`;
-		return [paintSurfaceBand(clipAnsi(text, Math.max(1, width - 2)), width, theme.canvasBg)];
+		const body = `${paintFg(title, hovered ? theme.textPrimary : theme.textMuted)}${collapsedMeta} ${paintFg("▸", theme.textDim)}`;
+		const wrapped = wrapLine(body, Math.max(1, width - 9));
+		return wrapped.map((w, idx) =>
+			paintSurfaceBand(`${idx === 0 ? `     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ` : "       "}${w}`, width, theme.canvasBg),
+		);
 	}
 
 	const rail = { char: "▎", fg: row.status === "error" ? theme.accentError : row.status === "live" ? theme.accentSecondary : theme.hairline, padLeft: 2 };
@@ -301,18 +314,16 @@ function renderGroupedActivityRow(
 		const headerRight = formatGroupMemberBadge(item, theme);
 		const out: string[] = [
 			paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-			paintCardRow(alignTitleRow(headerLeft, headerRight, cardInnerW), width, theme.canvasBg, cardBg, 2, rail),
+			...alignTitleRows(headerLeft, headerRight, cardInnerW).map((tl) =>
+				paintCardRow(tl, width, theme.canvasBg, cardBg, 2, rail),
+			),
 		];
 		if (item.target) {
 			const cmdWrapped = wrapLine(
 				`${paintFg("$", theme.accentSecondary)} ${paintFg(item.target, theme.textPrimary)}`,
 				cardInnerW,
 			);
-			const shownCmd = cmdWrapped.slice(0, 2);
-			if (cmdWrapped.length > 2 && shownCmd[1]) {
-				shownCmd[1] = `${clipAnsi(shownCmd[1], Math.max(1, cardInnerW - 1))}…`;
-			}
-			for (const cl of shownCmd) {
+			for (const cl of cmdWrapped) {
 				out.push(paintCardRow(cl, width, theme.canvasBg, cardBg, 2, rail));
 			}
 		}
@@ -347,7 +358,9 @@ function renderGroupedActivityRow(
 						return `${paintFg(branch, theme.textDim)} ${paintFg(verb, theme.textPrimary)}${item.target ? ` ${paintFg(item.target, theme.accentSecondary)}` : ""}`;
 					})();
 		const right = formatGroupMemberBadge(item, theme);
-		out.push(paintCardRow(alignTitleRow(left, right, cardInnerW), width, theme.canvasBg, cardBg, 2, rail));
+		for (const tl of alignTitleRows(left, right, cardInnerW)) {
+			out.push(paintCardRow(tl, width, theme.canvasBg, cardBg, 2, rail));
+		}
 		if (m.name === "Bash" && item.status === "error" && item.output?.trim()) {
 			for (const line of renderShellOutputLines(item.output, cardInnerW, theme, cardBg, false, true, 3)) {
 				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
@@ -393,7 +406,9 @@ function renderShellOutputLines(
 		? visible.map((text) => [{ text, fg: fallbackFg }])
 		: highlightBlockToSpanLines(visible, "bash", theme, fallbackFg);
 	for (const spans of highlighted) {
-		out.push(composeSurfaceSpans(spans, cardBg, innerWidth));
+		for (const wrapped of wrapStyledSpans(spans, cardBg, innerWidth)) {
+			out.push(wrapped);
+		}
 	}
 	return out;
 }
@@ -413,7 +428,9 @@ function renderPlanCard(
 	const headRight = paintFg(`${doneCount}/${items.length} done`, doneCount === items.length ? theme.accentSuccess : theme.textMuted);
 	const out: string[] = [
 		paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-		paintCardRow(alignTitleRow(headLeft, headRight, cardInnerW), width, theme.canvasBg, cardBg, 2, rail),
+		...alignTitleRows(headLeft, headRight, cardInnerW).map((tl) =>
+			paintCardRow(tl, width, theme.canvasBg, cardBg, 2, rail),
+		),
 	];
 	for (const item of items) {
 		const isDone = item.status === "completed";
@@ -445,11 +462,11 @@ function renderCodePreviewLines(
 	const highlighted = highlightBlockToSpanLines(visible, lang, theme, theme.textPrimary);
 	highlighted.forEach((spans, idx) => {
 		const lineNo = String(idx + 1).padStart(gutterW - 1);
-		const numbered = [
-			{ text: `${lineNo}  `, fg: theme.diffLineNumber, bg: cardBg },
-			...spans,
-		];
-		out.push(composeSurfaceSpans(numbered, cardBg, innerWidth));
+		const prefixFirst = [{ text: `${lineNo}  `, fg: theme.diffLineNumber, bg: cardBg }];
+		const prefixRest = [{ text: " ".repeat(gutterW + 1), fg: theme.diffLineNumber, bg: cardBg }];
+		for (const wrapped of wrapStyledSpans(spans, cardBg, innerWidth, { prefixFirst, prefixRest })) {
+			out.push(wrapped);
+		}
 	});
 	if (raw.length > cap) {
 		out.push(paintFg(`… ${raw.length - cap} more lines (click or Ctrl+O)`, theme.textMuted));
@@ -504,7 +521,9 @@ export function renderTui3ToolRow(
 				: durationLabel(liveElapsedMs);
 		const out: string[] = [
 			paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-			paintCardRow(alignTitleRow(title, dur ? paintFg(dur, theme.textDim) : "", cardInnerW), width, theme.canvasBg, cardBg, 2, rail),
+			...alignTitleRows(title, dur ? paintFg(dur, theme.textDim) : "", cardInnerW).map((tl) =>
+				paintCardRow(tl, width, theme.canvasBg, cardBg, 2, rail),
+			),
 		];
 		if (!isLive && row.content.trim()) {
 			for (const w of wrapLine(paintFg(row.content.trim(), isErr ? theme.accentError : theme.textMuted), cardInnerW)) {
@@ -525,11 +544,12 @@ export function renderTui3ToolRow(
 			: row.name === "AskUserQuestion"
 				? `${paintFg("●", theme.accentSecondary)} ${paintFg("Question", theme.textSecondary)}${target ? ` ${paintFg(target, theme.textPrimary)}` : ""}`
 				: `${paintFg(glyph, isErr ? theme.accentError : theme.textMuted)} ${paintFg(verb, theme.textMuted)}${target ? ` ${paintFg(target, theme.textMuted)}` : ""}`;
-	const titleLine = alignTitleRow(titleLeft, right, cardInnerW);
 
 	const out: string[] = [
 		paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-		paintCardRow(titleLine, width, theme.canvasBg, cardBg, 2, rail),
+		...alignTitleRows(titleLeft, right, cardInnerW).map((tl) =>
+			paintCardRow(tl, width, theme.canvasBg, cardBg, 2, rail),
+		),
 	];
 
 	if (isEdit && row.diff && row.collapsed !== true) {
@@ -553,11 +573,7 @@ export function renderTui3ToolRow(
 		}
 	} else if (row.name === "Bash" && target) {
 		const cmdWrapped = wrapLine(paintFg(`$ ${target}`, theme.textPrimary), cardInnerW);
-		const shownCmd = cmdWrapped.slice(0, 2);
-		if (cmdWrapped.length > 2 && shownCmd[1]) {
-			shownCmd[1] = `${clipAnsi(shownCmd[1], Math.max(1, cardInnerW - 1))}…`;
-		}
-		for (const cl of shownCmd) {
+		for (const cl of cmdWrapped) {
 			out.push(paintCardRow(cl, width, theme.canvasBg, cardBg, 2, rail));
 		}
 	}
@@ -706,7 +722,9 @@ export function renderTui3FleetGroup(
 	const headerRight = rightParts.join(paintFg(" · ", theme.textDim));
 
 	out.push(paintCardRow("", width, theme.canvasBg, theme.panelBg, 2, rail));
-	out.push(paintCardRow(alignTitleRow(headerLeft, headerRight, cardInnerW), width, theme.canvasBg, theme.panelBg, 2, rail));
+	for (const tl of alignTitleRows(headerLeft, headerRight, cardInnerW)) {
+		out.push(paintCardRow(tl, width, theme.canvasBg, theme.panelBg, 2, rail));
+	}
 
 	const roleColW = Math.min(
 		16,

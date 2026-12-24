@@ -9,6 +9,7 @@ import {
 	paintSurfaceBand,
 	type StyledSpan,
 	visibleWidth,
+	wrapStyledSpans,
 } from "./ansi-compose.ts";
 import type { Tui3Theme } from "./theme.ts";
 
@@ -776,19 +777,21 @@ function buildStyledDiffFile(
 	return { unified, split, hasDeletions, hasContext };
 }
 
-function renderUnifiedDiffRow(
+function renderUnifiedDiffRows(
 	item: StyledDiffRow,
 	width: number,
 	theme: Tui3Theme,
-): string {
+): string[] {
 	const { row, spans } = item;
 	if (row.kind === "hunk") {
 		const hunkText = ` ${row.text}`;
-		return paintSurfaceBand(
-			paintFg(hunkText, theme.diffHunkHeader),
-			width,
-			theme.panelBg,
-		);
+		return [
+			paintSurfaceBand(
+				paintFg(hunkText, theme.diffHunkHeader),
+				width,
+				theme.panelBg,
+			),
+		];
 	}
 	const oldStr = row.oldNo !== undefined ? String(row.oldNo).padStart(4) : "    ";
 	const newStr = row.newNo !== undefined ? String(row.newNo).padStart(4) : "    ";
@@ -812,30 +815,33 @@ function renderUnifiedDiffRow(
 				? theme.diffDelSign
 				: theme.textDim;
 
-	const gutterSpans: StyledSpan[] = [
-		{
-			text: row.kind === "add" ? `     ${newStr} ` : row.kind === "del" ? ` ${oldStr}     ` : ` ${oldStr} ${newStr} `,
-			fg: theme.diffLineNumber,
-			bg: gutterBg,
-		},
+	const numText = row.kind === "add" ? `     ${newStr} ` : row.kind === "del" ? ` ${oldStr}     ` : ` ${oldStr} ${newStr} `;
+	const prefixFirst: StyledSpan[] = [
+		{ text: numText, fg: theme.diffLineNumber, bg: gutterBg },
 		{ text: `${sign} `, fg: signColor, bg: lineBg, bold: row.kind !== "context" },
 	];
-	return composeSurfaceSpans([...gutterSpans, ...spans], lineBg, width);
+	const prefixRest: StyledSpan[] = [
+		{ text: " ".repeat(numText.length), fg: theme.diffLineNumber, bg: gutterBg },
+		{ text: "  ", fg: signColor, bg: lineBg },
+	];
+	return wrapStyledSpans(spans, lineBg, width, { prefixFirst, prefixRest });
 }
 
-function renderSplitCell(
+function renderSplitCellRows(
 	cell: { row: ParsedDiffRow; spans: StyledSpan[] } | undefined,
 	side: "left" | "right",
 	colWidth: number,
 	theme: Tui3Theme,
-): string {
+): string[] {
 	const compact = colWidth < 38;
 	if (!cell) {
-		return composeSurfaceSpans(
-			[{ text: compact ? " ··" : "  ··", fg: theme.textDim, bg: theme.panelBg }],
-			theme.panelBg,
-			colWidth,
-		);
+		return [
+			composeSurfaceSpans(
+				[{ text: compact ? " ··" : "  ··", fg: theme.textDim, bg: theme.panelBg }],
+				theme.panelBg,
+				colWidth,
+			),
+		];
 	}
 	const { row, spans } = cell;
 	const no = side === "left" ? row.oldNo : row.newNo;
@@ -861,31 +867,44 @@ function renderSplitCell(
 				? theme.diffDelSign
 				: theme.textDim;
 
-	const prefix: StyledSpan[] = [
+	const prefixFirst: StyledSpan[] = [
 		{ text: `${noStr} `, fg: theme.diffLineNumber, bg: gutterBg },
 		{ text: `${sign} `, fg: signColor, bg: lineBg, bold: row.kind !== "context" },
 	];
-	return composeSurfaceSpans([...prefix, ...spans], lineBg, colWidth);
+	const prefixRest: StyledSpan[] = [
+		{ text: " ".repeat(noStr.length + 1), fg: theme.diffLineNumber, bg: gutterBg },
+		{ text: "  ", fg: signColor, bg: lineBg },
+	];
+	return wrapStyledSpans(spans, lineBg, colWidth, { prefixFirst, prefixRest });
 }
 
-function renderSplitDiffRow(
+function renderSplitDiffRows(
 	pair: PairedSplitRow,
 	width: number,
 	theme: Tui3Theme,
-): string {
+): string[] {
 	if (pair.hunkHeader) {
-		return paintSurfaceBand(
-			paintFg(` ${pair.hunkHeader}`, theme.diffHunkHeader),
-			width,
-			theme.panelBg,
-		);
+		return [
+			paintSurfaceBand(
+				paintFg(` ${pair.hunkHeader}`, theme.diffHunkHeader),
+				width,
+				theme.panelBg,
+			),
+		];
 	}
 	const leftW = Math.floor((width - 1) / 2);
 	const rightW = Math.max(1, width - 1 - leftW);
-	const left = renderSplitCell(pair.left, "left", leftW, theme);
+	const leftLines = renderSplitCellRows(pair.left, "left", leftW, theme);
+	const rightLines = renderSplitCellRows(pair.right, "right", rightW, theme);
 	const divider = composeSurfaceSpans([{ text: "│", fg: theme.hairline, bg: theme.panelBg }], theme.panelBg, 1);
-	const right = renderSplitCell(pair.right, "right", rightW, theme);
-	return `${left}${divider}${right}`;
+	const emptyLeft = composeSurfaceSpans([], pair.left ? theme.diffContextBg : theme.panelBg, leftW);
+	const emptyRight = composeSurfaceSpans([], pair.right ? theme.diffContextBg : theme.panelBg, rightW);
+	const rowCount = Math.max(leftLines.length, rightLines.length);
+	const out: string[] = [];
+	for (let i = 0; i < rowCount; i += 1) {
+		out.push(`${leftLines[i] ?? emptyLeft}${divider}${rightLines[i] ?? emptyRight}`);
+	}
+	return out;
 }
 
 const inlineDiffCache = new Map<string, string[]>();
@@ -960,11 +979,11 @@ export function renderTui3InlineDiff(
 		const useSplit = mode !== "unified" && width >= minSplitWidth && canSplit;
 		if (useSplit) {
 			for (const pair of split) {
-				out.push(renderSplitDiffRow(pair, width, theme));
+				out.push(...renderSplitDiffRows(pair, width, theme));
 			}
 		} else {
 			for (const item of unified) {
-				out.push(renderUnifiedDiffRow(item, width, theme));
+				out.push(...renderUnifiedDiffRows(item, width, theme));
 			}
 		}
 	}
@@ -1030,9 +1049,9 @@ export function renderTui3DiffViewer(
 		const { unified, split, hasDeletions, hasContext } = buildStyledDiffFile(file, theme);
 		const useSplit = activeMode === "split" && (hasDeletions || hasContext);
 		if (useSplit) {
-			for (const pair of split) body.push(renderSplitDiffRow(pair, safeW, theme));
+			for (const pair of split) body.push(...renderSplitDiffRows(pair, safeW, theme));
 		} else {
-			for (const item of unified) body.push(renderUnifiedDiffRow(item, safeW, theme));
+			for (const item of unified) body.push(...renderUnifiedDiffRows(item, safeW, theme));
 		}
 		body.push(paintSurfaceBand("", safeW, theme.canvasBg));
 	}

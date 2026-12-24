@@ -6,7 +6,6 @@ import { describeAttachment } from "../tui2/view.ts";
 import { parseWireSystemMessage, wireMessageColors } from "../tui2/view-wire-dock.ts";
 import type { ActivityPhase } from "../types/core.ts";
 import {
-	clipAnsi,
 	paintCardRow,
 	paintFg,
 	paintFgBold,
@@ -69,9 +68,13 @@ function renderUserRow(
 			const metaParts = summary.titleParts.slice(1, -1);
 			const meta = metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : "";
 			const chip = `${paintFgBold(summary.label, theme.accentSecondary)}${meta ? paintFg(meta, theme.textMuted) : ""} ${paintFg(`· ${summary.name}`, theme.textPrimary)}`;
-			out.push(paintCardRow(clipAnsi(chip, cardInnerW), width, theme.canvasBg, cardBg, 2, rail));
+			for (const w of wrapLine(chip, cardInnerW)) {
+				out.push(paintCardRow(w, width, theme.canvasBg, cardBg, 2, rail));
+			}
 			if (summary.compactPath) {
-				out.push(paintCardRow(clipAnsi(paintFg(`Path: ${summary.compactPath}`, theme.textMuted), cardInnerW), width, theme.canvasBg, cardBg, 2, rail));
+				for (const w of wrapLine(paintFg(`Path: ${summary.compactPath}`, theme.textMuted), cardInnerW)) {
+					out.push(paintCardRow(w, width, theme.canvasBg, cardBg, 2, rail));
+				}
 			}
 		}
 	}
@@ -145,26 +148,27 @@ function renderActivityRow(
 	const phase = row.phase;
 	const quiet = row.importance === "quiet" || !phase;
 	if (quiet) {
-		const first = `     ${paintFg("•", theme.accentSecondary)} ${renderTui3InlineMarkdown(lines[0]!, theme, theme.textSecondary)}`;
-		return wrapLine(first, width).map((l, i) =>
-			paintSurfaceBand(i === 0 ? l : `       ${l}`, width, theme.canvasBg),
-		);
+		const bodyWidth = Math.max(1, width - 7);
+		const out: string[] = [];
+		lines.forEach((ln, lineIdx) => {
+			const wrapped = wrapLine(renderTui3InlineMarkdown(ln, theme, theme.textSecondary), bodyWidth);
+			wrapped.forEach((w, wrapIdx) => {
+				const lead = lineIdx === 0 && wrapIdx === 0 ? `     ${paintFg("•", theme.accentSecondary)} ` : "       ";
+				out.push(paintSurfaceBand(`${lead}${w}`, width, theme.canvasBg));
+			});
+		});
+		return out;
 	}
-	// One work phase owns ONE compact narration line. The header carries the
-	// shared display verb (never the internal ActivityPhase enum) and the body
-	// is a single ellipsized sentence instead of a permanent paragraph.
 	const accent = activityPhaseAccent(phase, theme);
 	const header = `     ${paintFgBold("●", accent)} ${paintFgBold(activityPhaseVerb(phase), theme.textPrimary)}`;
 	const narration = lines.join(" ").replace(/\s+/g, " ").trim();
-	const bodyWidth = Math.max(8, width - 9);
+	const bodyWidth = Math.max(8, width - 7);
 	const wrapped = wrapLine(renderTui3InlineMarkdown(narration, theme, theme.textSecondary), bodyWidth);
-	const truncated = wrapped.length > 1;
-	const body = truncated
-		? `${clipAnsi(wrapped[0] ?? "", Math.max(1, bodyWidth - 2))}${paintFg(" …", theme.textDim)}`
-		: (wrapped[0] ?? "");
 	return [
 		paintSurfaceBand(header, width, theme.canvasBg),
-		paintSurfaceBand(`     └ ${body}`, width, theme.canvasBg),
+		...wrapped.map((w, idx) =>
+			paintSurfaceBand(`${idx === 0 ? "     └ " : "       "}${w}`, width, theme.canvasBg),
+		),
 	];
 }
 
@@ -194,13 +198,8 @@ function renderWireSystemCard(
 	};
 	const out: string[] = [
 		paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-		paintCardRow(
-			clipAnsi(`${paintFgBold("⚠ wire", colors.accent)} ${paintFg(`· ${parsed.headerTag}`, colors.accent)}`, innerW),
-			width,
-			theme.canvasBg,
-			cardBg,
-			2,
-			rail,
+		...wrapLine(`${paintFgBold("⚠ wire", colors.accent)} ${paintFg(`· ${parsed.headerTag}`, colors.accent)}`, innerW).map((w) =>
+			paintCardRow(w, width, theme.canvasBg, cardBg, 2, rail),
 		),
 	];
 
