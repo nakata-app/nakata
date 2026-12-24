@@ -207,7 +207,7 @@ export function findUrlInLine(line: string, col?: number): string | null {
 }
 
 const HEADER_PATTERN =
-	/^(?:(?:[•◇✻✦+◍◌●✓✗⠿▎◆←→]|[\u2800-\u28FF])\s*)*(?:Thinking|Thought|Inner Voice|Lab Notes|Shadow Notes|Inspecting|Inspected|Checking|Checked|Reading|Read|Searching|Searched|Researching|Researched|Exploring|Editing|Edited|Explored|Running|Ran|Verifying|Verified|Waiting|Waited|Reviewing|Reviewed|Compact|Recap|AskUserQuestion|Tool|Bash|Shell|\$)/i;
+	/^(?:(?:[•◇✻✦+◍◌●✓✗⠿▎◆←→◐◓◑◒⚡ϟ✧]|[\u2800-\u28FF])\s*)*(?:Thinking|Thought|Inner Voice|Lab Notes|Shadow Notes|Inspecting|Inspected|Checking|Checked|Reading|Read|Searching|Searched|Researching|Researched|Exploring|Editing|Edited|Explored|Running|Ran|Verifying|Verified|Waiting|Waited|Reviewing|Reviewed|Compact|Recap|AskUserQuestion|Tool|Bash|Shell|\$)/i;
 
 const WIRE_FOOTER_PILL_RE =
 	/(?:[●•○⚠]\s+wire(?:\s+·\s+\d+)?(?:\s+\(\d+\))?(?:\s+[▾▴])?|wire\s+[●○⚠](?:\s+\d+)?)/;

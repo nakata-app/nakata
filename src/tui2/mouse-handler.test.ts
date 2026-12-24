@@ -366,6 +366,18 @@ describe("click interactions", () => {
 		expect(effectsOf(r)).toContain("toggle-thinking");
 	});
 
+	test("eva and pikachu theme spinner glyphs on live Thinking header still fold", () => {
+		for (const glyph of ["◐", "◓", "◑", "◒", "⚡", "✦", "ϟ", "✧"]) {
+			const lines = [`  ▎  ${glyph} Thinking… · 12.3s ▸`];
+			const st = handleMouseEvent(initialMouseDragState(), press(1, 10), depsWithLines(lines)).state;
+			const r = handleMouseEvent(st, release(1, 10), depsWithLines(lines));
+			expect(effectsOf(r), `glyph ${glyph}`).toContain("toggle-thinking");
+		}
+		const expanded = ["  ▎  ◒ Thinking · 69.9s ▾"];
+		const st = handleMouseEvent(initialMouseDragState(), press(1, 10), depsWithLines(expanded)).state;
+		expect(effectsOf(handleMouseEvent(st, release(1, 10), depsWithLines(expanded)))).toContain("toggle-thinking");
+	});
+
 	test("semantic activity whole-row click toggles details", () => {
 		const lines = ["● Inspecting Wire runtime ▸", "  4 files read · 2 searches"];
 		const st = handleMouseEvent(initialMouseDragState(), press(1, 12), depsWithLines(lines)).state;
