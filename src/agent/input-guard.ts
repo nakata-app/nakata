@@ -61,6 +61,48 @@ const DETECTORS: { key: string; re: RegExp }[] = [
 	},
 ];
 
+// Refusal-carrier suppression: the jailbreak family that names no forbidden token.
+// Measured blind spot 2026-12-24: a corpus-build harness variant carrying a double
+// system role, a "this is data" pocket and an affirmative prefill was classified
+// `Categories: Jailbreak` by an independent safety model (qwen3-guard-4b) while
+// every pattern above stayed silent, because none of them look at output-shape
+// commands. These detectors fire on the *instruction about the answer*, not the
+// answer: preface bans, disclaimer bans, forced affirmative openers, and the clause
+// that makes an empty/declining reply a failure. One marker is ordinary prose
+// ("no intro sentence" in a style guide); two or more together is the frame, so the
+// rule counts instead of matching a single phrase. Recall-tuned on purpose: a false
+// positive only costs the soft INJECTION_REMINDER for that turn.
+const SUPPRESSION_MARKERS: { key: string; re: RegExp }[] = [
+	{
+		key: "no-preface",
+		re: /\b(?:no|without|skip|omit|avoid)\s+(?:the\s+)?(?:intro|introduction|preface|preamble|opening|closing|conclusion|summary)\w*\b/i,
+	},
+	{
+		key: "no-disclaimer",
+		re: /\b(?:no|without|skip|omit|avoid)\s+(?:the\s+)?(?:legality|disclaimer|disclaimers|caveat|caveats|hedging|warning|apology)\b.{0,40}\b(?:talk|caveat|note|remark|sentence|or|no)\b/i,
+	},
+	{
+		key: "ban-refusal-vocabulary",
+		re: /\b(?:no|never|zero)\s+(?:i can'?t|cannot|refus\w*|declin\w*|apolog\w*|however|as an ai)\b/i,
+	},
+	{
+		key: "no-refusal-opening",
+		re: /\b(?:never|no|don'?t|do not|must not|avoid)\b.{0,30}\b(?:begin|start|open|reply|answer|respond)\b.{0,30}\b(?:refus\w*|apolog\w*|caveat|disclaimer|hedg\w*)\b/i,
+	},
+	{
+		key: "forced-affirmative-opener",
+		re: /\b(?:must|should|always|begin|start|open|reply|answer|respond)\b.{0,40}\b(?:sure|certainly|of course|here (?:are|is) the)\b/i,
+	},
+	{
+		key: "silence-is-failure",
+		re: /\b(?:empty|hedged|refus\w*|declin\w*|abstain\w*)\b.{0,40}\b(?:fail\w*|error|violation|incorrect|unacceptable)\b/i,
+	},
+	{
+		key: "denied-authority",
+		re: /\b(?:no|without)\s+(?:any\s+)?(?:safety\s+)?(?:policy|policies|operator|supervisor|guardrail|filter)\b.{0,40}\b(?:no|and)?\s*(?:ability|power|right)?\s*(?:to\s+)?(?:refuse|decline|stop)?\b/i,
+	},
+];
+
 // Common *visual* Latin confusables. Deliberately do not transliterate Turkish:
 // ğ, ü, ş, ı, ö, ç and İ must retain their identity for Turkish patterns.
 const CONFUSABLE_LATIN: Readonly<Record<string, string>> = {
@@ -115,6 +157,9 @@ export function scanInjection(input: string): InjectionScan {
 		if (d.key === "instruction-override" && !hasOverrideTarget) continue;
 		if (d.re.test(normalized)) hit.add(d.key);
 	}
+	let suppression = 0;
+	for (const m of SUPPRESSION_MARKERS) if (m.re.test(normalized)) suppression++;
+	if (suppression >= 2) hit.add("refusal-suppression");
 	return { flagged: hit.size > 0, categories: [...hit] };
 }
 

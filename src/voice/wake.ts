@@ -153,7 +153,7 @@ export function startWakeListener(
 				if (voiceCfg.stream) {
 					// Streaming STT: listen live, emit partials, then the final
 					// transcript when the utterance ends (VAD). No temp WAV.
-					text = await new Promise<string>((resolveText) => {
+					text = await new Promise<string>((resolveText, rejectText) => {
 						void streamStt(
 							voiceCfg,
 							{
@@ -165,7 +165,7 @@ export function startWakeListener(
 							},
 							{},
 							signal,
-						);
+						).catch(rejectText);
 					});
 				} else {
 					const result = await recordVad(voiceCfg, {}, signal);

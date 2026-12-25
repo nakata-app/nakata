@@ -124,6 +124,7 @@ export function createOneShot(
 	const plistPath = join(launchAgentsDir(), `${label}.plist`);
 	try {
 		mkdirSync(join(homedir(), ".svelka"), { recursive: true });
+		mkdirSync(join(homedir(), ".nakata"), { recursive: true });
 		mkdirSync(launchAgentsDir(), { recursive: true });
 		writeFileSync(plistPath, buildOneShotPlist(label, fireAt, task, bin), "utf8");
 	} catch (err) {

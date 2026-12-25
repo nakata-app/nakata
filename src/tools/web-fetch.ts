@@ -546,6 +546,9 @@ async function executeWebFetch(
 
 		// Manual redirect: follow same-host, report cross-host
 		if (res.status >= 300 && res.status < 400) {
+			// Redirect bodies are never read; release the connection so each hop
+			// does not leak an open socket.
+			await res.body?.cancel().catch(() => {});
 			const loc = res.headers.get("location");
 			if (!loc) {
 				return {

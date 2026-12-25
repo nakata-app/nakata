@@ -118,6 +118,7 @@ function runCommand(
 		let stopping = false;
 		let settled = false;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		const outDec = new StringDecoder("utf8");
 		const errDec = new StringDecoder("utf8");
 		const outputLimit = maxOutputChars();
@@ -189,7 +190,7 @@ function runCommand(
 			}, KILL_GRACE_MS);
 		};
 
-		const timer = setTimeout(() => {
+		timer = setTimeout(() => {
 			timedOut = true;
 			stop();
 		}, timeoutMs);

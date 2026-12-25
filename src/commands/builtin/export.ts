@@ -170,6 +170,13 @@ export const exportCommand: LocalCommand = {
 					isError: true,
 				};
 			}
+			// The title is model-authored metadata: keep it a single path segment so
+			// it can never escape ctx.cwd or break the extension.
+			const titleStem =
+				meta.title
+					.replace(/[\\/]/g, "_")
+					.replace(/^\.+/, "")
+					.trim() || "artifact";
 
 			if (format === "svg") {
 				const svg = extractSvg(body);
@@ -179,14 +186,14 @@ export const exportCommand: LocalCommand = {
 						isError: true,
 					};
 				}
-				const outPath = join(ctx.cwd, `${meta.title}.svg`);
+				const outPath = join(ctx.cwd, `${titleStem}.svg`);
 				writeFileSync(outPath, svg, "utf8");
 				return { content: `Exported SVG → ${outPath}` };
 			}
 
 			if (format === "html") {
 				const html = wrapHtml(body, artifactId);
-				const outPath = join(ctx.cwd, `${meta.title}.html`);
+				const outPath = join(ctx.cwd, `${titleStem}.html`);
 				writeFileSync(outPath, html, "utf8");
 				return {
 					content: `Exported HTML → ${outPath}\n  Open in browser and Cmd+P to save as PDF.`,
@@ -194,7 +201,7 @@ export const exportCommand: LocalCommand = {
 			}
 
 			// md: just write the body.
-			const outPath = join(ctx.cwd, `${meta.title}.md`);
+			const outPath = join(ctx.cwd, `${titleStem}.md`);
 			writeFileSync(outPath, body, "utf8");
 			return { content: `Exported Markdown → ${outPath}` };
 		}

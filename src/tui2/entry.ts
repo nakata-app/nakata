@@ -2365,7 +2365,9 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 	requestRender();
 	cacheKeepalive?.arm();
 
-	process.once("SIGINT", () => {
+	// Must stay a persistent listener: aborting an in-flight turn on the first
+	// Ctrl+C must not consume the handler, or the second Ctrl+C can never exit.
+	process.on("SIGINT", () => {
 		if (busy) turnAcRef.current?.abort();
 		else {
 			cleanup();

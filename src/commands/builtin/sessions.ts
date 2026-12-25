@@ -99,7 +99,7 @@ async function executeSearch(
 		if (Number.isFinite(n) && n > 0) limit = n;
 	}
 	// Remove the --limit tokens from consideration.
-	const filtered = rest.filter((a) => a !== "--limit");
+	const filtered = rest.filter((_, i) => i !== limIdx && (limIdx === -1 || i !== limIdx + 1));
 	const query = filtered[0];
 	if (!query) {
 		return {

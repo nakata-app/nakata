@@ -132,7 +132,10 @@ export class PluginLoader {
 
   /** Unload one plugin by its configured path or registered plugin ID. */
   async unloadPlugin(pathOrId: string): Promise<void> {
-    const plugin = pluginManager.getPlugins().find(item => item.id === pathOrId || item.id.includes(pathOrId));
+    const plugins = pluginManager.getPlugins();
+    const plugin =
+      plugins.find(item => item.id === pathOrId) ??
+      plugins.find(item => item.id.includes(pathOrId));
     if (plugin) await pluginManager.unregister(plugin.id);
     this.loaded.delete(pathOrId);
   }

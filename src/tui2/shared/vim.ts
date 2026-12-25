@@ -189,14 +189,15 @@ export function vimUndo(
 	text: string,
 	cursor: number,
 ): { text: string; cursor: number; state: ComposerEditState } | null {
-	const prev = state.undoStack.pop();
+	const undoStack = [...state.undoStack];
+	const prev = undoStack.pop();
 	if (!prev) return null;
 	return {
 		text: prev.value,
 		cursor: prev.cursor,
 		state: {
 			...state,
-			undoStack: state.undoStack,
+			undoStack,
 			redoStack: [...state.redoStack, { value: text, cursor }],
 		},
 	};
@@ -208,7 +209,8 @@ export function vimRedo(
 	text: string,
 	cursor: number,
 ): { text: string; cursor: number; state: ComposerEditState } | null {
-	const next = state.redoStack.pop();
+	const redoStack = [...state.redoStack];
+	const next = redoStack.pop();
 	if (!next) return null;
 	return {
 		text: next.value,
@@ -216,7 +218,7 @@ export function vimRedo(
 		state: {
 			...state,
 			undoStack: [...state.undoStack, { value: text, cursor }],
-			redoStack: state.redoStack,
+			redoStack,
 		},
 	};
 }

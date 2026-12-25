@@ -141,7 +141,7 @@ export class TurnLatencyTrace {
 		t.totalMs = end - t.startMs;
 		t.genMs = Math.max(0, t.totalMs - t.ttftMs);
 		t.outputTokens = Math.max(0, this.runOutput - this.curUsageBaseOut);
-		t.inputTokens = this.runInput - this.curUsageBaseIn >= 0 ? this.runInput : 0;
+		t.inputTokens = Math.max(0, this.runInput - this.curUsageBaseIn);
 		t.cachedTokens = this.runCached;
 		t.kind = t.calledTool
 			? t.emittedText

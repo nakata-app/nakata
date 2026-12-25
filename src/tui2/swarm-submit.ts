@@ -57,9 +57,9 @@ export function handleSwarmSubmit(deps: SwarmSubmitDeps): boolean {
 						: undefined;
 			if (kind && kind !== "agent") {
 				const cancel = deps.cancelSession ?? cancelInspectableSession;
-				void cancel(kind, id, deps.getCwd(), deps.getOwnerId()).then(() =>
-					deps.requestRender(),
-				);
+				void cancel(kind, id, deps.getCwd(), deps.getOwnerId())
+					.catch(() => undefined)
+					.then(() => deps.requestRender());
 			}
 			deps.requestRender();
 			return true;

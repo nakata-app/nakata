@@ -113,6 +113,7 @@ export class PluginManager {
     pluginId: string;
     handler: HookHandler;
   }>>();
+  private pluginStates = new Map<string, Record<string, unknown>>();
 
   /** Register a plugin. Activation failures/timeouts roll registration back. */
   async register(
@@ -189,6 +190,7 @@ export class PluginManager {
     }
 
     this.plugins.delete(plugin.id);
+    this.pluginStates.delete(plugin.id);
   }
 
   /** Get all registered plugins */
@@ -241,10 +243,15 @@ export class PluginManager {
     sessionId: string,
     cwd: string,
   ): PluginContext {
+    let state = this.pluginStates.get(pluginId);
+    if (!state) {
+      state = {};
+      this.pluginStates.set(pluginId, state);
+    }
     return {
       sessionId,
       cwd,
-      state: {},
+      state,
       log: (message: string) => {
         ctxLog(`[${pluginId}] ${message}`);
       },
