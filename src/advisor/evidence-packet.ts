@@ -119,9 +119,10 @@ export function buildEvidencePacket(
 	const budget = { ...DEFAULTS, ...budgetIn };
 	const cp: AdvisorCheckpoint | undefined = ctx.getCheckpoint(checkpointId);
 	if (!cp) {
+		const notFoundText = `# advisor: checkpoint "${checkpointId}" not found`;
 		return {
-			text: `# advisor: checkpoint "${checkpointId}" not found`,
-			bytes: 0,
+			text: notFoundText,
+			bytes: Buffer.byteLength(notFoundText, "utf8"),
 			includedFiles: [],
 			excludedSensitive: [],
 			truncated: false,

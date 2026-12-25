@@ -128,6 +128,7 @@ export function createVoicePttController(deps: VoicePttControllerDeps) {
 
 	const dispose = (): void => {
 		cancelAc?.abort();
+		stopAc?.abort();
 		cancelAc = null;
 		stopAc = null;
 		active = false;

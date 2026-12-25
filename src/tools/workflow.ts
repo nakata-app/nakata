@@ -73,6 +73,7 @@ export const workflowTool: Tool = {
 			return workflowPromise;
 		}
 		if (ctx.backgroundSignal.aborted) {
+			void workflowPromise.catch(() => undefined);
 			return {
 				content: "Workflow detached to background. Workers continue running asynchronously.",
 				isError: false,

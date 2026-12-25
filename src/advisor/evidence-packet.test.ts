@@ -100,6 +100,6 @@ describe("buildEvidencePacket", () => {
 	test("unknown checkpoint → explicit not-found, no crash", () => {
 		const p = buildEvidencePacket(ctx, "nope");
 		expect(p.text).toContain("not found");
-		expect(p.bytes).toBe(0);
+		expect(p.bytes).toBe(Buffer.byteLength(p.text, "utf8"));
 	});
 });

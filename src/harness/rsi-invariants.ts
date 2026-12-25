@@ -228,11 +228,12 @@ export function openGaps(probes: readonly HardeningProbe[] = hardeningProbes()):
 
 /** One line per gap, for a run summary a human actually reads. */
 export function formatBacklogReport(probes: readonly HardeningProbe[] = hardeningProbes()): string {
+	let open = 0;
 	const rows = probes.map((probe) => {
 		const verdict = probe.run();
+		if (!verdict.passing) open++;
 		return `${verdict.passing ? "held" : "open"} [p${probe.severity}] ${probe.id}: ${verdict.detail}`;
 	});
-	const open = probes.filter((probe) => !probe.run().passing).length;
 	return [`rsi backlog: ${open}/${probes.length} invariants open`, ...rows].join("\n");
 }
 

@@ -76,6 +76,17 @@ describe("cache-guard", () => {
 		expect(checkCacheBreak(key, 5_000, 0)).toBeNull();
 	});
 
+	test("compaction does not swallow the next genuine break", () => {
+		let key = snap();
+		checkCacheBreak(key, 50_000, 0);
+		notifyCompaction("test-model");
+		key = snap();
+		expect(checkCacheBreak(key, 5_000, 0)).toBeNull();
+		key = snap();
+		const out = checkCacheBreak(key, 1_000, 49_000);
+		expect(out).toContain("server-side");
+	});
+
 	test("model change is named as the cause", () => {
 		let key = snap();
 		checkCacheBreak(key, 50_000, 0);

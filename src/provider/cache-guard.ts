@@ -246,7 +246,13 @@ export function checkCacheBreak(
 	const pending = state.pending;
 	state.pending = null;
 
-	if (prevRead === null) return null; // first observation, baseline only
+	if (prevRead === null) {
+		// First observation, or the baseline reset by notifyCompaction: the
+		// expected post-compaction drop was already suppressed here, so clear
+		// the flag instead of letting it swallow the next real break.
+		state.compactionPending = false;
+		return null;
+	}
 
 	// Compaction legitimately shrinks the prefix; expected drop, reset baseline.
 	if (state.compactionPending) {
