@@ -77,6 +77,14 @@ export function delegateCard(
 			}
 		}
 	}
+	const spawnedPid = child.pid;
+	// Attach before the pid check: a failed exec emits 'error' asynchronously
+	// even when pid is already undefined, and an unlistened 'error' event
+	// crashes the process. The no-pid rollback below already restored the card.
+	child.on("error", () => {
+		if (spawnedPid === undefined) return;
+		finishCard(cwd, card.id, null, null);
+	});
 	if (!child.pid) {
 		card.column = "backlog";
 		delete card.startedAt;
@@ -84,7 +92,6 @@ export function delegateCard(
 		throw new Error("failed to start agent: no pid");
 	}
 	card.pid = child.pid;
-	child.on("error", () => finishCard(cwd, card.id, null, null));
 	child.on("exit", (code, signal) => finishCard(cwd, card.id, code, signal));
 	child.unref();
 	saveBoard(cwd, board);

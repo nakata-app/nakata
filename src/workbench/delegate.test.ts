@@ -179,4 +179,21 @@ describe("delegate", () => {
 		expect(reloaded.outcome).toBe("failed");
 		expect(reloaded.pid).toBeUndefined();
 	});
+
+	test("async spawn error after the no-pid rollback does not crash with an unlistened error event", () => {
+		const cwd = makeProject();
+		const board = loadBoard(cwd);
+		const card = createCard(board, { title: "no pid then error" });
+		let child: EventEmitter | undefined;
+		const spawnFn = (() => {
+			child = new EventEmitter();
+			(child as unknown as { unref(): void }).unref = () => {};
+			return child as unknown as ChildProcess;
+		}) as unknown as typeof spawn;
+		expect(() => delegateCard(cwd, board, card.id, { spawn: spawnFn })).toThrow("failed to start agent");
+		expect(() => child!.emit("error", new Error("ENOENT"))).not.toThrow();
+		const reloaded = findCard(loadBoard(cwd), card.id)!;
+		expect(reloaded.column).toBe("backlog");
+		expect(reloaded.pid).toBeUndefined();
+	});
 });
