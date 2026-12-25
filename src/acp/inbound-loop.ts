@@ -36,6 +36,9 @@ export async function runAcpInboundLoop(
           if (promptChains.get(sessionId) === task) promptChains.delete(sessionId);
         });
       promptChains.set(sessionId, task);
+      // Mark handled now: the terminal allSettled only attaches after the input
+      // stream closes, so a rejection in between would be unhandled.
+      void task.catch(() => undefined);
       continue;
     }
 
@@ -54,6 +57,9 @@ export async function runAcpInboundLoop(
           if (promptChains.get(sessionId) === task) promptChains.delete(sessionId);
         });
       promptChains.set(sessionId, task);
+      // Mark handled now: the terminal allSettled only attaches after the input
+      // stream closes, so a rejection in between would be unhandled.
+      void task.catch(() => undefined);
       continue;
     }
 

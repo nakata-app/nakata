@@ -121,3 +121,24 @@ test("multiple steer messages remain serialized without double-running replaceme
   expect(steers).toBe(2);
   expect(prompts).toEqual(["first", "second", "third"]);
 });
+
+test("rejected prompt dispatch does not become an unhandled rejection", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    async function* slowStream(): AsyncGenerator<JsonRpcMessage> {
+      yield { jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s1" } };
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    await runAcpInboundLoop(slowStream(), () => false, async () => {
+      throw new Error("dispatch failed");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  expect(unhandled).toHaveLength(0);
+});
