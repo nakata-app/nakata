@@ -53,6 +53,7 @@ export class TurnLatencyTrace {
 	private cur: TurnLatency | null = null;
 	private curUsageBaseIn = 0;
 	private curUsageBaseOut = 0;
+	private curUsageBaseCached = 0;
 	private runInput = 0;
 	private runOutput = 0;
 	private runCached = 0;
@@ -112,6 +113,7 @@ export class TurnLatencyTrace {
 		};
 		this.curUsageBaseIn = this.runInput;
 		this.curUsageBaseOut = this.runOutput;
+		this.curUsageBaseCached = this.runCached;
 	}
 
 	private markFirstContent(): void {
@@ -142,7 +144,7 @@ export class TurnLatencyTrace {
 		t.genMs = Math.max(0, t.totalMs - t.ttftMs);
 		t.outputTokens = Math.max(0, this.runOutput - this.curUsageBaseOut);
 		t.inputTokens = Math.max(0, this.runInput - this.curUsageBaseIn);
-		t.cachedTokens = this.runCached;
+		t.cachedTokens = Math.max(0, this.runCached - this.curUsageBaseCached);
 		t.kind = t.calledTool
 			? t.emittedText
 				? "text+work"

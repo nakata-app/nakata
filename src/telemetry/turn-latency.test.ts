@@ -36,6 +36,20 @@ describe("TurnLatencyTrace", () => {
 		expect(turn.totalMs).toBeGreaterThanOrEqual(turn.ttftMs);
 	});
 
+	test("reports cached tokens per turn, not as a run cumulative", () => {
+		const t = new TurnLatencyTrace(true);
+		feed(t, [
+			ts(), txt(), usage(1000, 20, 300), done(),
+			ts(), txt(), usage(2500, 30, 500), done(),
+			{ type: "done" },
+		]);
+		const turns = t.all();
+		expect(turns[0].inputTokens).toBe(1000);
+		expect(turns[0].cachedTokens).toBe(300);
+		expect(turns[1].inputTokens).toBe(1500);
+		expect(turns[1].cachedTokens).toBe(500);
+	});
+
 	test("classifies text+work and text-only turns", () => {
 		const t = new TurnLatencyTrace(true);
 		feed(t, [
