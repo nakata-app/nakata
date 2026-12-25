@@ -1,4 +1,5 @@
 import { activityPhaseVerb } from "../agent/activity.ts";
+import { formatUserDisplayText } from "../agent/user-request.ts";
 import type { TranscriptRow } from "../interactive-core/turn-state.ts";
 import { formatMessageTimestamp } from "../tui2/shared/timestamp-format.ts";
 import { wrapLine } from "../tui2/shared/wrap-line.ts";
@@ -35,7 +36,18 @@ function renderUserRow(
 	hovered = false,
 ): string[] {
 	const safe = sanitizeTranscriptText(row.content).trimEnd();
-	const lines = safe ? safe.split("\n") : [""];
+	const display = formatUserDisplayText(safe);
+	if (display.isReminderOnly) {
+		const badge =
+			display.hiddenLines > 0
+				? ` ${paintFg(`(+${display.hiddenLines} lines)`, theme.textDim)}`
+				: "";
+		const summary = `${paintFg("↳ reminder", theme.accentSecondary)} ${paintFg(display.text, theme.textMuted)}${badge}`;
+		return wrapLine(summary, Math.max(12, width - 7)).map((w, idx) =>
+			paintSurfaceBand(`${idx === 0 ? "     " : "       "}${w}`, width, theme.canvasBg),
+		);
+	}
+	const lines = display.text ? display.text.split("\n") : [""];
 	const railFg = row.steered ? theme.accentSecondary : theme.accentPrimary;
 	const rail = { char: "▎", fg: railFg, padLeft: 2 };
 	const cardBg = hovered ? theme.hoverBg : theme.elevatedBg;

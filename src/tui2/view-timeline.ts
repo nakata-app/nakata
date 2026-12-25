@@ -5,7 +5,7 @@
  */
 
 import { activityPhaseVerb } from "../agent/activity.ts";
-import { userRequestText } from "../agent/user-request.ts";
+import { formatUserDisplayText } from "../agent/user-request.ts";
 import type { TranscriptRow } from "../interactive-core/turn-state.ts";
 import {
 	ansiVisibleWidth,
@@ -296,10 +296,18 @@ function renderUserTranscriptRow(
 	timestampLabel: string | null,
 	timestamp: string | null,
 ): string[] {
+	const display = formatUserDisplayText(row.content);
+	if (display.isReminderOnly) {
+		const suffix = display.hiddenLines > 0 ? ` (+${display.hiddenLines} lines)` : "";
+		return wrapLine(
+			`${paint("↳ reminder", theme.assistant)} ${paint(`${display.text}${suffix}`, theme.system)}`,
+			Math.max(1, width - 2),
+		).map((l) => ` ${l}`);
+	}
 	const steerLead = row.steered
 		? `${paint("↳", theme.assistant)} ${paint("•", theme.toolError)} `
 		: "";
-	const lines = userRequestText(row.content).split("\n");
+	const lines = display.text.split("\n");
 	const attachments = renderAttachmentCards(row.attachments ?? [], width, theme);
 
 	if (theme.presentation === "studio") {

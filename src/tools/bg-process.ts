@@ -104,7 +104,7 @@ function append(entry: BgEntry, stream: "stdout" | "stderr", chunk: string): voi
 
 // ── Exit notification ──────────────────────────────────────────────────────
 
-const EXIT_INLINE_STREAM_CAP = 6_000;
+const EXIT_INLINE_STREAM_CAP = 2_000;
 
 export interface BgExitInfo {
 	id: string;

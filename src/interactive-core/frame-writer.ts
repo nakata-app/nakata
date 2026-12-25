@@ -1,4 +1,4 @@
-import { cursorPosition, ERASE_LINE, ERASE_SCREEN } from "../termio/csi.ts";
+import { cursorPosition, ERASE_LINE } from "../termio/csi.ts";
 import {
 	BSU,
 	ESU,
@@ -191,33 +191,25 @@ export function createFrameWriter(options: {
 
 		const safeLines = frame.lines.map(sanitizeTerminalLine);
 		const chunks: string[] = [];
-		// Some terminals leave a border cell behind when a tall overlay collapses
-		// inside a synchronized update. A display clear plus full repaint is rare
-		// (only when a previously occupied row becomes empty) and removes that
-		// terminal-dependent stale-cell path deterministically.
+		// Erase and repaint changed/vacated rows in-place with ERASE_LINE (CSI 2K)
+		// inside a single synchronized update. Using ERASE_SCREEN (CSI 2J) on
+		// shrinking frames (e.g. collapsing long Inspected/tool cards) causes a
+		// visible full-screen blink. When a layout shrinks, also erase empty rows
+		// via ERASE_LINE so terminals without deferred-wrap cannot retain a stale
+		// top row while unchanged non-empty rows stay untouched.
 		const shrinkingLayout =
 			previousLines.length > 0 &&
 			previousLines.some(
 				(previous, row) => previous.length > 0 && (safeLines[row] ?? "").length === 0,
 			);
-		if (shrinkingLayout) {
-			chunks.push(ERASE_SCREEN);
-			for (let row = 0; row < safeLines.length; row += 1) {
-				const next = safeLines[row] ?? "";
-				if (next.length === 0) continue;
-				chunks.push(cursorPosition(row + 1, 1), next);
-			}
-		} else {
-			const rowCount = Math.max(previousLines.length, safeLines.length);
-			for (let row = 0; row < rowCount; row += 1) {
-				const previous = previousLines[row] ?? "";
-				const next = safeLines[row] ?? "";
-				if (previous === next) continue;
-				chunks.push(cursorPosition(row + 1, 1), ERASE_LINE, next);
-			}
+		const rowCount = Math.max(previousLines.length, safeLines.length);
+		for (let row = 0; row < rowCount; row += 1) {
+			const previous = previousLines[row] ?? "";
+			const next = safeLines[row] ?? "";
+			if (previous === next && !(shrinkingLayout && next.length === 0)) continue;
+			chunks.push(cursorPosition(row + 1, 1), ERASE_LINE, next);
 		}
 		if (
-			shrinkingLayout ||
 			previousCursor?.row !== frame.cursor.row ||
 			previousCursor?.col !== frame.cursor.col ||
 			previousCursor?.visible !== frame.cursor.visible
@@ -238,13 +230,9 @@ export function createFrameWriter(options: {
 		const overlay = frame.rawOverlay ?? "";
 		if (chunks.length === 0 && overlay === "") return;
 		const body = chunks.join("");
-		// Full-screen erase commands are not consistently honored when nested in
-		// DEC synchronized-update mode (notably xterm.js/VHS can retain the old
-		// top rows). A shrinking frame is already one atomic full repaint, so write
-		// that rare path directly; ordinary incremental frames stay synchronized.
 		if (chunks.length > 0) {
 			backpressured = !options.output.write(
-				options.synchronized && !shrinkingLayout ? `${BSU}${body}${ESU}` : body,
+				options.synchronized ? `${BSU}${body}${ESU}` : body,
 			);
 		}
 		// Renderer-owned raw overlay (Kitty graphics) is written verbatim, outside

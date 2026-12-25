@@ -40,7 +40,7 @@ test("an identical newer frame writes nothing", () => {
 	expect(output.writes).toHaveLength(1);
 });
 
-test("a shrinking layout clears the display before repainting the shorter frame", () => {
+test("a shrinking layout erases vacated rows in-place inside synchronized output without full-screen clear", () => {
 	const output = new FakeOutput();
 	const writer = createFrameWriter({
 		output,
@@ -62,8 +62,12 @@ test("a shrinking layout clears the display before repainting the shorter frame"
 	});
 
 	expect(output.writes).toHaveLength(2);
-	expect(output.writes[1]).toContain("\x1b[2J");
-	expect(output.writes[1]).not.toContain("\x1b[?2026h");
+	expect(output.writes[1]).not.toContain("\x1b[2J");
+	expect(output.writes[1]).toContain("\x1b[?2026h");
+	expect(output.writes[1]).toContain("\x1b[?2026l");
+	expect(output.writes[1]).toContain("\x1b[1;1H\x1b[2K");
+	expect(output.writes[1]).toContain("\x1b[2;1H\x1b[2K");
+	expect(output.writes[1]).not.toContain("footer");
 });
 
 test("frame output removes terminal-control injection but preserves renderer SGR", () => {

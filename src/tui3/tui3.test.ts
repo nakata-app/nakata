@@ -2985,4 +2985,35 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(wideAgain.length).toBe(wide.length);
 		expect(flatten(narrow)).toContain("four);");
 	});
+
+	test("collapses verbose <system-reminder> user/steered rows into a compact reminder line", () => {
+		const theme = getTui3Theme("svelka");
+		const hugeBody = Array.from({ length: 80 }, (_, i) => `stdout line ${i + 1}`).join("\n");
+		const reminderRow = makeRow({
+			id: "rem-1",
+			kind: "user",
+			steered: true,
+			content: `<system-reminder>Background process bg_0001 completed successfully after 12s. Command: go test ./...\n${hugeBody}</system-reminder>`,
+		});
+		const rendered = renderTui3Row(reminderRow, 100, theme, 0, 0, false);
+		const plain = rendered.map((l) => stripVTControlCharacters(l)).join("\n");
+		expect(rendered.length).toBeLessThanOrEqual(3);
+		expect(plain).toContain("↳ reminder");
+		expect(plain).toContain("Background process bg_0001 completed successfully");
+		expect(plain).toContain("(+80 lines)");
+		expect(plain).not.toContain("<system-reminder>");
+		expect(plain).not.toContain("stdout line 40");
+
+		const mixedRow = makeRow({
+			id: "rem-2",
+			kind: "user",
+			content: "fix the build\n<system-reminder>internal harness note\nline 2</system-reminder>",
+		});
+		const mixedPlain = renderTui3Row(mixedRow, 100, theme, 0, 0, false)
+			.map((l) => stripVTControlCharacters(l))
+			.join("\n");
+		expect(mixedPlain).toContain("fix the build");
+		expect(mixedPlain).not.toContain("<system-reminder>");
+		expect(mixedPlain).not.toContain("internal harness note");
+	});
 });
