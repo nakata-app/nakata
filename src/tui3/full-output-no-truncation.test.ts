@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import type { TranscriptRow } from "../interactive-core/turn-state.ts";
+import { buildActivityStream } from "../tui2/activity-model.ts";
 import { sealFleetGroupText } from "../tui2/fleet-store.ts";
 import { toolPreview } from "../tui2/shared/reducer.ts";
 import { getTui3Theme } from "./theme.ts";
@@ -46,7 +47,7 @@ describe("TUI3 & Wire full-output readability (no silent ellipsis clipping)", ()
 		expect(sealed).not.toContain("kategori/pa…");
 	});
 
-	test("WireSend toolPreview and expanded card preserve full multi-line sent message and tool output", () => {
+	test("WireSend through real buildActivityStream preserves full multi-line message and delivery output", () => {
 		const msg =
 			"Audit #81 düzeltmeleri commitlendi: 0395d94 (coverage parser + frontier gate)\nİkinci satır: tüm yarış testleri (go test -race) temiz geçti.";
 		const preview = toolPreview("mcp__wire__wire_send", {
@@ -56,29 +57,26 @@ describe("TUI3 & Wire full-output readability (no silent ellipsis clipping)", ()
 		expect(preview).toBe(`bea35d76 · ${msg}`);
 		expect(preview).not.toContain("…");
 
-		const rendered = stripVTControlCharacters(
-			renderTui3ToolRow(
+		const projected = buildActivityStream(
+			[
 				makeRow({
-					id: "wire-expanded",
-					name: "@activity:run",
+					id: "wire-real",
+					name: "mcp__wire__wire_send",
 					collapsed: false,
-					activityTitle: `Ran ${preview.split("\n")[0]}`,
-					group: [
-						{
-							name: "mcp__wire__wire_send",
-							preview,
-							status: "complete",
-							output: "Delivered to bea35d76 (id #42)",
-						},
-					],
+					preview,
+					content: "Delivered to bea35d76 (id #42)\nSecond confirmation line",
 				}),
-				100,
-				theme,
-			).join("\n"),
+			],
+			{ toolCollapseExplicit: true },
+		);
+		expect(projected).toHaveLength(1);
+		const rendered = stripVTControlCharacters(
+			renderTui3ToolRow(projected[0]!, 100, theme).join("\n"),
 		);
 		expect(rendered).toContain("Audit #81 düzeltmeleri commitlendi: 0395d94");
 		expect(rendered).toContain("İkinci satır: tüm yarış testleri (go test -race) temiz geçti.");
 		expect(rendered).toContain("Delivered to bea35d76 (id #42)");
+		expect(rendered).toContain("Second confirmation line");
 	});
 
 	test("expanded settled Thinking renders all lines past the old 40-line cap", () => {
@@ -102,9 +100,38 @@ describe("TUI3 & Wire full-output readability (no silent ellipsis clipping)", ()
 		expect(rendered).toContain("thought-line-65");
 	});
 
-	test("expanded Bash and Read cards render all lines without 36-line cap, while collapsed stays compact", () => {
-		const lines55 = Array.from({ length: 55 }, (_, i) => `out-line-${i + 1}`).join("\n");
+	test("tool call cards stay compact: multi-command Bash group never dumps succeeded ls stdout on trailing grep error", () => {
+		const lsListing = Array.from({ length: 40 }, (_, i) => `project-dir-${String(i + 1).padStart(2, "0")}`).join("\n");
+		const grepErr = Array.from({ length: 10 }, (_, i) => `err-line-${String(i + 1).padStart(2, "0")}`).join("\n");
+		const projected = buildActivityStream([
+			makeRow({
+				id: "bash-1",
+				name: "Bash",
+				status: "complete",
+				preview: "ls ~/Projects",
+				content: lsListing,
+			}),
+			makeRow({
+				id: "bash-2",
+				name: "Bash",
+				status: "error",
+				preview: 'grep -rl -i "refuseless" ~/Projects',
+				content: grepErr,
+			}),
+		]);
+		expect(projected).toHaveLength(1);
+		expect(projected[0]!.collapsed).toBe(false);
+		const renderedGroup = stripVTControlCharacters(
+			renderTui3ToolRow(projected[0]!, 90, theme).join("\n"),
+		);
+		expect(renderedGroup).toContain("ls ~/Projects");
+		expect(renderedGroup).toContain("grep -rl");
+		expect(renderedGroup).not.toContain("project-dir-01");
+		expect(renderedGroup).not.toContain("project-dir-40");
+		expect(renderedGroup).toContain("err-line-10");
+		expect(renderedGroup).not.toContain("err-line-01");
 
+		const lines55 = Array.from({ length: 55 }, (_, i) => `out-line-${String(i + 1).padStart(2, "0")}`).join("\n");
 		const collapsedBash = stripVTControlCharacters(
 			renderTui3ToolRow(
 				makeRow({ id: "b-col", name: "Bash", collapsed: true, preview: "echo test", content: lines55 }),
@@ -121,9 +148,9 @@ describe("TUI3 & Wire full-output readability (no silent ellipsis clipping)", ()
 				theme,
 			).join("\n"),
 		);
-		expect(expandedBash).toContain("out-line-1");
+		expect(expandedBash).toContain("earlier lines");
 		expect(expandedBash).toContain("out-line-55");
-		expect(expandedBash).not.toContain("earlier lines");
+		expect(expandedBash).not.toContain("out-line-01");
 
 		const expandedRead = stripVTControlCharacters(
 			renderTui3ToolRow(
@@ -132,8 +159,8 @@ describe("TUI3 & Wire full-output readability (no silent ellipsis clipping)", ()
 				theme,
 			).join("\n"),
 		);
-		expect(expandedRead).toContain("out-line-1");
-		expect(expandedRead).toContain("out-line-55");
-		expect(expandedRead).not.toContain("more lines");
+		expect(expandedRead).toContain("more lines");
+		expect(expandedRead).toContain("out-line-01");
+		expect(expandedRead).not.toContain("out-line-55");
 	});
 });

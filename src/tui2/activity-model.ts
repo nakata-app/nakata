@@ -110,7 +110,7 @@ function publicTarget(rows: readonly TranscriptRow[]): string | undefined {
 		})
 		.filter(Boolean);
 	if (values.length === 0) return undefined;
-	const cap = isWireSend ? Number.POSITIVE_INFINITY : 240;
+	const cap = isWireSend ? Number.POSITIVE_INFINITY : 96;
 	if (values.length === 1) return values[0]!.slice(0, cap);
 	const paths = values.filter((value) => /[/.]/.test(value) && !/\s/.test(value));
 	if (paths.length === values.length) {
@@ -203,19 +203,26 @@ function projectTools(rows: TranscriptRow[], phase: ActivityPhaseKey, close = fa
 			content: row.content.slice(-1_000),
 			diff: row.diff,
 		})),
-		group: rows.map((row) => ({
-			name: row.name ?? "tool",
-			preview: row.preview,
-			status: row.status,
-			resultLineCount: row.content.trim() ? row.content.split("\n").length : 0,
-			durationMs: row.durationMs,
-			summary: extractMemberSummary(row),
-			output: row.name === "Bash" && row.content.trim() ? row.content.slice(-1_000) : undefined,
-			// Carry each member's +/- diff so the expanded band can render the
-			// change card under its own row (edit diffs must stay visible in
-			// groups, same as standalone tool rows).
-			diff: row.diff,
-		})),
+		group: rows.map((row) => {
+			const isWireSendRow = row.name === "WireSend" || row.name === "mcp__wire__wire_send";
+			return {
+				name: row.name ?? "tool",
+				preview: row.preview,
+				status: row.status,
+				resultLineCount: row.content.trim() ? row.content.split("\n").length : 0,
+				durationMs: row.durationMs,
+				summary: extractMemberSummary(row),
+				output: isWireSendRow && row.content.trim()
+					? row.content
+					: row.name === "Bash" && row.content.trim()
+						? row.content.slice(-1_000)
+						: undefined,
+				// Carry each member's +/- diff so the expanded band can render the
+				// change card under its own row (edit diffs must stay visible in
+				// groups, same as standalone tool rows).
+				diff: row.diff,
+			};
+		}),
 	};
 }
 

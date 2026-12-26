@@ -330,8 +330,8 @@ function renderGroupedActivityRow(
 		const rawOutput = (item.output ?? row.activityDetails?.at(-1)?.content ?? "").trim();
 		if (rawOutput && rawOutput !== "(no output)") {
 			out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-			const maxLines = item.status === "live" ? 8 : undefined;
-			for (const line of renderShellOutputLines(rawOutput, cardInnerW, theme, cardBg, true, item.status === "error", maxLines)) {
+			const maxLines = item.status === "live" ? 6 : item.status === "error" ? 12 : 24;
+			for (const line of renderShellOutputLines(rawOutput, cardInnerW, theme, cardBg, false, item.status === "error", maxLines)) {
 				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 			}
 		}
@@ -374,9 +374,12 @@ function renderGroupedActivityRow(
 				}
 			}
 		}
-		if (item.output?.trim() && item.output.trim() !== "(no output)" && !m.diff?.trim()) {
-			const maxLines = item.status === "live" ? 8 : undefined;
-			for (const line of renderShellOutputLines(item.output, cardInnerW, theme, cardBg, true, item.status === "error", maxLines)) {
+		if (isWireSend && item.output?.trim() && item.output.trim() !== "(no output)") {
+			for (const line of renderShellOutputLines(item.output, cardInnerW, theme, cardBg, true, item.status === "error", Number.POSITIVE_INFINITY)) {
+				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
+			}
+		} else if (m.name === "Bash" && item.status === "error" && item.output?.trim()) {
+			for (const line of renderShellOutputLines(item.output, cardInnerW, theme, cardBg, false, true, 3)) {
 				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 			}
 		}
@@ -408,7 +411,7 @@ function renderShellOutputLines(
 	maxLines?: number,
 ): string[] {
 	const raw = resolveTerminalCarriageReturns(output, false).trimEnd().split("\n");
-	const cap = maxLines ?? (expanded ? Number.POSITIVE_INFINITY : 8);
+	const cap = maxLines ?? (expanded ? 36 : 8);
 	const truncated = raw.length > cap;
 	const visible = truncated ? raw.slice(-cap) : raw;
 	const out: string[] = [];
@@ -469,7 +472,7 @@ function renderCodePreviewLines(
 	expanded: boolean,
 ): string[] {
 	const raw = output.replace(/\r\n/g, "\n").trimEnd().split("\n");
-	const cap = expanded ? Number.POSITIVE_INFINITY : 12;
+	const cap = expanded ? 36 : 12;
 	const visible = raw.slice(0, cap);
 	const out: string[] = [];
 	const gutterW = Math.max(3, String(visible.length).length + 1);
@@ -614,8 +617,17 @@ export function renderTui3ToolRow(
 			out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 		}
 	} else if (!isEdit && row.content.trim()) {
+		const isWireSendRow = row.name === "WireSend" || row.name === "mcp__wire__wire_send";
 		out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-		for (const line of renderShellOutputLines(row.content, cardInnerW, theme, cardBg, row.collapsed === false, false)) {
+		for (const line of renderShellOutputLines(
+			row.content,
+			cardInnerW,
+			theme,
+			cardBg,
+			row.collapsed === false,
+			false,
+			isWireSendRow ? Number.POSITIVE_INFINITY : undefined,
+		)) {
 			out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 		}
 	} else if (row.collapsed === false && row.content.trim() && isEdit && row.diff) {
