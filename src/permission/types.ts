@@ -41,7 +41,16 @@ export type PermissionRuleValue = {
 export type PermissionDecision =
 	| { behavior: "allow"; reason?: string; updatedInput?: unknown }
 	| { behavior: "deny"; reason: string }
-	| { behavior: "ask"; reason: string; /** Plain-language why, for the approval prompt. */ note?: string };
+	| {
+			behavior: "ask";
+			reason: string;
+			/** Plain-language why, for the approval prompt. */
+			note?: string;
+			/** True ONLY when autoMode was active and this ask came from Step 13 default fallthrough (never explicit ask/deny/plan/dontAsk/externalWrite). */
+			autoModeEligible?: boolean;
+			/** Stage 1 deterministic classifier reason when autoModeEligible is true. */
+			autoModeStage1Reason?: string;
+	  };
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -91,7 +100,15 @@ export type PermissionConfig = {
 	 * (SVELKA_AUTO_MODE=1, --auto/--auto-mode, settings.permissions.mode =
 	 * "autoMode", TUI Shift+Tab) which all normalize into this one field.
 	 */
-	autoApprove?: { enabled?: boolean };
+	autoApprove?: {
+		enabled?: boolean;
+		/** Enable Stage 2 background LLM guardrail for ambiguous default-ask calls (default true when a classifier is wired). */
+		llmClassifier?: boolean;
+		/** Optional override model for the Stage 2 classifier. */
+		classifierModel?: string;
+		/** Optional timeout in ms for the Stage 2 classifier (default 4500ms). */
+		classifierTimeoutMs?: number;
+	};
 
 	/**
 	 * Calls that must ask even when an allow rule or mode would let them run

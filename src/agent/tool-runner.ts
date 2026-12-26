@@ -5,6 +5,11 @@ import type { ToolCall } from "../types/core.ts";
 import type { HookManager } from "../hooks/manager.ts";
 import type { PermissionConfig, PermissionContext } from "../permission/types.ts";
 import { checkPermission } from "../permission/engine.ts";
+import {
+	evaluateAutoModeStage2,
+	type AutoModeAuditEntry,
+	type AutoModeLlmClassifier,
+} from "../permission/auto-mode-llm.ts";
 import { clearModeOverride, getModeOverride } from "../permission/mode.ts";
 import { redactSecrets } from "./secret-guard.ts";
 import { isExternalToolName, wrapUntrustedContent } from "./input-guard.ts";
@@ -16,6 +21,12 @@ export interface ToolRunnerPermission {
 	ctx: PermissionContext;
 	toolIsReadOnly?: (toolName: string) => boolean;
 	onAsk?: (call: ToolCall, why?: string) => Promise<"allow" | "deny">;
+	/** Optional Stage 2 LLM guardrail classifier used only on autoModeEligible default-asks. */
+	autoModeClassifier?: AutoModeLlmClassifier;
+	/** Active user request text forwarded to the Stage 2 classifier for goal alignment. */
+	userGoal?: string;
+	/** Optional audit callback invoked whenever Stage 2 evaluates an autoModeEligible call. */
+	onAutoModeDecision?: (entry: AutoModeAuditEntry) => void;
 }
 
 function stableCallInput(input: Record<string, unknown>): string {
@@ -176,9 +187,38 @@ export function buildGatedToolRunner(
 			const decision = checkPermission(call.name, call.input, effectiveConfig, ctx);
 			if (decision.behavior === "deny") return { approved: false, result: { content: decision.reason ?? "Permission denied.", isError: true } };
 			if (decision.behavior === "ask" && !(hookApproved && effectiveConfig.hooksMayApprove !== false)) {
+				let askNote = decision.note;
+				if (
+					decision.autoModeEligible &&
+					effectiveConfig.autoApprove?.llmClassifier !== false &&
+					process.env.SVELKA_AUTO_MODE_LLM !== "0" &&
+					permission.autoModeClassifier
+				) {
+					const stage2 = await evaluateAutoModeStage2(
+						{
+							toolName: call.name,
+							input: call.input,
+							cwd: ctx.cwd,
+							userGoal: permission.userGoal,
+							stage1Reason: decision.autoModeStage1Reason,
+						},
+						permission.autoModeClassifier,
+					);
+					permission.onAutoModeDecision?.({
+						toolName: call.name,
+						stage1Reason: decision.autoModeStage1Reason ?? "",
+						decision: stage2,
+					});
+					if (stage2.risk === "safe") {
+						return { approved: true };
+					}
+					askNote = askNote
+						? `${askNote} | LLM guardrail: ${stage2.reason}`
+						: `⚠ Auto mode LLM gated: ${stage2.reason}`;
+				}
 				if (hooks) await hooks.run("Notification", { message: `Permission required to run ${call.name}.` });
 				if (!permission.onAsk) return { approved: false, result: { content: `Permission required for '${call.name}' but no interactive approval is available in headless mode. Reason: ${decision.reason}`, isError: true } };
-				if (await permission.onAsk(call, decision.note) !== "allow") return { approved: false, result: { content: `User denied permission for '${call.name}'.`, isError: true } };
+				if (await permission.onAsk(call, askNote) !== "allow") return { approved: false, result: { content: `User denied permission for '${call.name}'.`, isError: true } };
 			}
 		}
 		return { approved: true };

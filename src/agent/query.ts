@@ -11,10 +11,6 @@ import { initCostTracker } from "../cost-router/index.ts";
 import type { HookManager } from "../hooks/manager.ts";
 import type { UserTurnAuthority } from "../instruction-compiler/types.ts";
 import { getModeOverride } from "../permission/mode.ts";
-import type {
-	PermissionConfig,
-	PermissionContext,
-} from "../permission/types.ts";
 import { notifyCompaction } from "../provider/cache-guard.ts";
 import { smallFastModel } from "../provider/index.ts";
 import type { LLMProvider } from "../provider/provider.ts";
@@ -73,7 +69,8 @@ import {
 	sanitizeUntrustedModelOutput,
 	type ExecutionGuardOptions,
 } from "./execution-guard.ts";
-import { buildGatedToolRunner } from "./tool-runner.ts";
+import { buildGatedToolRunner, type ToolRunnerPermission } from "./tool-runner.ts";
+import { createProviderAutoModeClassifier } from "../permission/auto-mode-llm.ts";
 import { userRequestText } from "./user-request.ts";
 import {
 	trackVerificationRunner,
@@ -185,18 +182,7 @@ export interface QueryOptions {
 	verificationScope?: VerificationScope;
 
 	// Optional: permission gating
-	permission?: {
-		config: PermissionConfig;
-		ctx: PermissionContext;
-		/** Map a tool name to whether it is read-only (used as ctx.toolIsReadOnly). */
-		toolIsReadOnly?: (toolName: string) => boolean;
-		/**
-		 * Interactive 'ask' handler. Resolves to 'allow' or 'deny'.
-		 * When absent (headless), any 'ask' decision defaults to DENY
-		 * with a clear "headless: no interactive approval available" message.
-		 */
-		onAsk?: (call: ToolCall, why?: string) => Promise<"allow" | "deny">;
-	};
+	permission?: ToolRunnerPermission;
 
 	/**
 	 * Map a tool name to whether it is safe to execute CONCURRENTLY with other
@@ -524,6 +510,27 @@ export async function* runQuery(
 
 	// Always use the runner: even without permission/hooks it enforces tool-output
 	// trust boundaries and secret redaction before results return to the model.
+	const turnUserGoal =
+		lastUserForGoal?.type === "user" && typeof lastUserForGoal.content === "string"
+			? userRequestText(lastUserForGoal.content)
+			: "";
+	const effectivePermission = opts.permission
+		? {
+				...opts.permission,
+				userGoal: opts.permission.userGoal ?? turnUserGoal,
+				autoModeClassifier:
+					opts.permission.autoModeClassifier ??
+					createProviderAutoModeClassifier({
+						provider: opts.provider,
+						model:
+							opts.permission.config.autoApprove?.classifierModel ??
+							process.env.SVELKA_AUTO_MODE_CLASSIFIER_MODEL ??
+							smallFastModel(opts.model),
+						timeoutMs: opts.permission.config.autoApprove?.classifierTimeoutMs,
+						signal: opts.signal,
+					}),
+			}
+		: undefined;
 	const baseToolRunner: ToolRunner = {
 		...buildGatedToolRunner(
 			async (call) => {
@@ -544,7 +551,7 @@ export async function* runQuery(
 					? { ...result, content: visualResult.content, images: visualResult.images }
 					: result;
 			},
-			opts.permission,
+			effectivePermission,
 			opts.hooks,
 			opts.shadowCapture,
 			opts.shadowPriors,

@@ -959,6 +959,7 @@ export function checkPermission(
 	// commands, and orchestration tools; risky/external/destructive/out-of-cwd
 	// actions fall through to the human `ask` prompt with an explanatory note.
 	let autoGateNote = "";
+	let autoModeStage1Reason: string | undefined;
 	if (isAutoApprovalActive(config)) {
 		const fType = fileToolType(toolName);
 		const fPath = fType !== null ? filePathFromInput(toolName, input) : undefined;
@@ -981,6 +982,7 @@ export function checkPermission(
 			return { behavior: "allow", reason: `auto mode: ${verdict.reason}` };
 		}
 		autoGateNote = ` ⚠ Auto mode gated: ${verdict.reason}`;
+		autoModeStage1Reason = verdict.reason;
 	}
 
 	// ── Step 12: dontAsk mode → deny ─────────────────────────────────────────
@@ -1039,6 +1041,9 @@ export function checkPermission(
 		reason: `Allow '${toolName}' to run? Input: ${JSON.stringify(input ?? {}).slice(0, 100)}${symlinkNote}${shellGuardNote}${autoGateNote}`,
 		...(symlinkNote || shellGuardNote || autoGateNote
 			? { note: `${symlinkNote}${shellGuardNote}${autoGateNote}`.replace(/^ ⚠ /, "⚠ ").trim() }
+			: {}),
+		...(autoModeStage1Reason !== undefined
+			? { autoModeEligible: true, autoModeStage1Reason }
 			: {}),
 	};
 }
