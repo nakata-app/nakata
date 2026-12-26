@@ -69,9 +69,9 @@ function globToRegex(pattern: string): RegExp {
 }
 
 /** Returns true if entryName or relPath matches ANY of the ignore patterns. */
-function isIgnored(entryName: string, patterns: RegExp[]): boolean {
+function isIgnored(entryName: string, relPath: string, patterns: RegExp[]): boolean {
   for (const re of patterns) {
-    if (re.test(entryName)) return true;
+    if (re.test(entryName) || re.test(relPath)) return true;
   }
   return false;
 }
@@ -223,7 +223,8 @@ export const lsTool: Tool = {
       ) {
         continue;
       }
-      if (ignorePatterns.length > 0 && isIgnored(name, ignorePatterns)) {
+      const relPath = entry.isDirectory() ? `${name}/` : name;
+      if (ignorePatterns.length > 0 && isIgnored(name, relPath, ignorePatterns)) {
         continue;
       }
       // Treat symlinks as files (lstat; no follow, consistent with glob tool).
