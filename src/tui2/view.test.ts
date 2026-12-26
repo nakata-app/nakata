@@ -591,7 +591,7 @@ describe("renderTranscriptRow", () => {
 		expect(humanArgHint('{"limit":3}')).toBe("limit: 3");
 		expect(humanArgHint('{"query":"hello","n":2}')).toBe("query: hello");
 		expect(humanArgHint("ls -la")).toBe("ls -la"); // non-JSON preview passes through
-		expect(humanArgHint(`{"query":"${"x".repeat(80)}"}`)).toContain("…"); // long value truncated
+		expect(humanArgHint(`{"query":"${"x".repeat(260)}"}`)).toContain("…"); // long value truncated
 		const truncated = humanArgHint(
 			'{"summary":"Objective: belirsiz — kullanıcı \\"bugün bana ne\\" dedi, tam istek netleş',
 		);
