@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { observedFixtureEvidence } from "../agent/verification-test-fixture.ts";
@@ -209,5 +209,155 @@ describe("SwarmStart worktree-isolated parallel coding agents", () => {
 		);
 		expect(res.isError).toBe(true);
 		expect(res.content).toContain("git repository");
+	});
+
+	test("resolves worktrees via explicit cwd or unambiguous repo path in prompt from a non-git session cwd", async () => {
+		const runtimeHome = makeTempDir("nakata-swarm-cwd-home-");
+		process.env.NAKATA_RUNTIME_HOME = runtimeHome;
+		process.env.SVELKA_RUNTIME_HOME = runtimeHome;
+
+		const nonGitSession = makeTempDir("nakata-swarm-session-");
+		const repo = initGitRepo();
+		mkdirSync(join(repo, "web/node_modules/demo"), { recursive: true });
+		writeFileSync(join(repo, "web/node_modules/demo/index.js"), "export const ok = 1;\n");
+		writeFileSync(join(repo, ".gitignore"), "web/node_modules/\n");
+		git(repo, ["add", ".gitignore"]);
+		git(repo, ["commit", "-q", "-m", "ignore web node_modules"]);
+
+		const ctx: ToolContext = {
+			cwd: nonGitSession,
+			env: {},
+			readFileState: new Map(),
+			swarmSessionId: "out-of-repo-session",
+			spawnAgent: async (args) => {
+				const workCwd = args.cwd ?? nonGitSession;
+				if (args.description?.startsWith("Verify:")) {
+					return observedFixtureEvidence(args.verificationScope, workCwd);
+				}
+				expect(lstatSync(join(workCwd, "web/node_modules")).isSymbolicLink()).toBe(true);
+				const tag = args.description?.includes("alpha") ? "alpha" : "beta";
+				writeFileSync(join(workCwd, `${tag}.txt`), `${tag}-ok\n`);
+				return {
+					content: `Wrote ${tag}.txt\nSVELKA_EVIDENCE: {"summary":"wrote ${tag}","claims":[{"claim":"wrote ${tag}.txt","evidence":["${tag}.txt:1"]}],"verification":["write"],"uncertainties":[]}`,
+				};
+			},
+		};
+
+		try {
+			// Explicit cwd from non-git session
+			const explicitRes = await swarmStartTool.execute(
+				{
+					cwd: repo,
+					isolation: "worktree",
+					tasks: [
+						{ title: "Write alpha", prompt: "create alpha.txt", success: "alpha created", readOnly: false },
+						{ title: "Write beta", prompt: "create beta.txt", success: "beta created", readOnly: false },
+					],
+				},
+				ctx,
+			);
+			expect(explicitRes.isError).not.toBe(true);
+			const explicitParsed = JSON.parse(explicitRes.content);
+			expect(explicitParsed.isolation).toBe("worktree");
+			expect(explicitParsed.cwd).toBe(repo);
+			const explicitStatus = await waitDone(ctx, explicitParsed.runId);
+			expect(explicitStatus.status).toBe("completed");
+			expect(readFileSync(join(repo, "alpha.txt"), "utf8")).toBe("alpha-ok\n");
+			expect(readFileSync(join(repo, "beta.txt"), "utf8")).toBe("beta-ok\n");
+
+			// Inferred repo path from task prompts when session cwd is outside git
+			const inferredRes = await swarmStartTool.execute(
+				{
+					isolation: "worktree",
+					tasks: [
+						{ title: "Write alpha 2", prompt: `Repo: ${repo}. Create alpha2.txt`, success: "alpha2 created", readOnly: false },
+						{ title: "Write beta 2", prompt: `Repo: ${repo}. Create beta2.txt`, success: "beta2 created", readOnly: false },
+					],
+				},
+				{
+					...ctx,
+					spawnAgent: async (args) => {
+						const workCwd = args.cwd ?? nonGitSession;
+						if (args.description?.startsWith("Verify:")) {
+							return observedFixtureEvidence(args.verificationScope, workCwd);
+						}
+						const tag = args.description?.includes("alpha") ? "alpha2" : "beta2";
+						writeFileSync(join(workCwd, `${tag}.txt`), `${tag}-ok\n`);
+						return {
+							content: `Wrote ${tag}.txt\nSVELKA_EVIDENCE: {"summary":"wrote ${tag}","claims":[{"claim":"wrote ${tag}.txt","evidence":["${tag}.txt:1"]}],"verification":["write"],"uncertainties":[]}`,
+						};
+					},
+				},
+			);
+			expect(inferredRes.isError).not.toBe(true);
+			const inferredParsed = JSON.parse(inferredRes.content);
+			expect(inferredParsed.isolation).toBe("worktree");
+			const inferredStatus = await waitDone(ctx, inferredParsed.runId);
+			expect(inferredStatus.status).toBe("completed");
+			expect(readFileSync(join(repo, "alpha2.txt"), "utf8")).toBe("alpha2-ok\n");
+			expect(readFileSync(join(repo, "beta2.txt"), "utf8")).toBe("beta2-ok\n");
+		} finally {
+			await cancelSessionSwarms(ctx.cwd, ctx.swarmSessionId!);
+		}
+	});
+
+	test("preserves uncommitted writer worktree edits on git branch when verifier fails and removes temp checkout", async () => {
+		const runtimeHome = makeTempDir("nakata-swarm-preserve-home-");
+		process.env.NAKATA_RUNTIME_HOME = runtimeHome;
+		process.env.SVELKA_RUNTIME_HOME = runtimeHome;
+
+		const repo = initGitRepo();
+		const ctx: ToolContext = {
+			cwd: repo,
+			env: {},
+			readFileState: new Map(),
+			swarmSessionId: "preserve-on-verifier-fail",
+			spawnAgent: async (args) => {
+				const workCwd = args.cwd ?? repo;
+				if (args.description?.startsWith("Verify:")) {
+					return {
+						content:
+							'failed\nSVELKA_EVIDENCE: {"summary":"check failed","claims":[{"claim":"test failed","evidence":["err"]}],"verification":["test"],"uncertainties":[],"verdict":"fail"}',
+					};
+				}
+				const idx = args.description?.includes("one") ? "one" : "two";
+				writeFileSync(join(workCwd, `salvage-${idx}.txt`), `important-${idx}\n`);
+				return {
+					content: `Wrote salvage-${idx}.txt\nSVELKA_EVIDENCE: {"summary":"wrote salvage","claims":[{"claim":"wrote file","evidence":["salvage.txt:1"]}],"verification":["write"],"uncertainties":[]}`,
+				};
+			},
+		};
+
+		try {
+			const started = await swarmStartTool.execute(
+				{
+					isolation: "worktree",
+					tasks: [
+						{ title: "Salvage one", prompt: "write salvage-one.txt", success: "written", readOnly: false },
+						{ title: "Salvage two", prompt: "write salvage-two.txt", success: "written", readOnly: false },
+					],
+				},
+				ctx,
+			);
+			expect(started.isError).not.toBe(true);
+			const { runId } = JSON.parse(started.content);
+			const status = await waitDone(ctx, runId);
+			expect(status.status).toBe("failed");
+
+			const failedVerifiers = status.tasks.filter((t) => t.status === "failed");
+			expect(failedVerifiers.length).toBeGreaterThan(0);
+			expect(failedVerifiers.some((t) => t.error?.includes("worktree preserved on branch swarm/"))).toBe(true);
+
+			// Temporary worktree checkout directory removed (saves disk), but branches preserved in git
+			const wtList = git(repo, ["worktree", "list"]);
+			expect(wtList.split("\n")).toHaveLength(1);
+			const branches = git(repo, ["branch", "--list", "swarm/*"]).split("\n").filter(Boolean);
+			expect(branches.length).toBeGreaterThanOrEqual(1);
+			const branchName = branches[0]!.replace(/^[*+\s]+/, "");
+			const savedFile = git(repo, ["ls-tree", "-r", "--name-only", branchName]);
+			expect(savedFile).toMatch(/salvage-(one|two)\.txt/);
+		} finally {
+			await cancelSessionSwarms(ctx.cwd, ctx.swarmSessionId!);
+		}
 	});
 });

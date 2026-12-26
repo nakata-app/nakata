@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { ToolContext } from "../tools/types.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { SwarmQueue } from "./queue.ts";
@@ -16,15 +17,67 @@ import { appendOrganizationOutcome, readOrganizationHistory } from "./organizati
 import { DiscoveryBoard, discoveryContext } from "./discovery-board.ts";
 import { parsePositiveEpoch, parseSwarmIntelligencePlan } from "./persistence-codec.ts";
 import {
-	cleanupTaskWorktree,
 	commitAndMergeWorktree,
 	createTaskWorktree,
+	preserveAndCleanupWorktree,
 	resolveGitRepoRoot,
 	type WorktreeHandle,
 } from "./worktree.ts";
 
 export interface StartSwarmOptions {
 	isolation?: "inline" | "worktree";
+	cwd?: string;
+}
+
+function expandHomePath(sessionCwd: string, rawPath: string): string {
+	const trimmed = rawPath.trim();
+	if (trimmed === "~") return homedir();
+	if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+	return resolve(sessionCwd, trimmed);
+}
+
+/**
+ * Resolve the effective working directory for task execution. When an explicit `cwd`
+ * is provided, validate it is an existing directory. Otherwise, if `sessionCwd`
+ * itself is outside git, check whether task prompts unambiguously reference a single
+ * local git repository so worktree swarms started from e.g. `$HOME` work seamlessly.
+ */
+function resolveSwarmExecutionCwd(
+	sessionCwd: string,
+	tasks: readonly SwarmTask[],
+	explicitCwd?: string,
+): string {
+	if (explicitCwd !== undefined) {
+		const target = expandHomePath(sessionCwd, explicitCwd);
+		if (!existsSync(target) || !statSync(target).isDirectory()) {
+			throw new Error(`Swarm cwd does not exist or is not a directory: ${explicitCwd}`);
+		}
+		return target;
+	}
+	if (resolveGitRepoRoot(sessionCwd)) return sessionCwd;
+
+	const roots = new Set<string>();
+	for (const task of tasks) {
+		const matches = task.prompt.match(/(?:~\/|\/)[A-Za-z0-9._/@+\-]+/g);
+		if (!matches) continue;
+		for (const raw of matches) {
+			const clean = raw.replace(/[.,:;)'"\]]+$/, "");
+			if (!clean || clean === "/") continue;
+			const candidate = clean.startsWith("~/") ? join(homedir(), clean.slice(2)) : clean;
+			if (!existsSync(candidate)) continue;
+			let dir: string;
+			try {
+				dir = statSync(candidate).isDirectory() ? candidate : dirname(candidate);
+			} catch {
+				continue;
+			}
+			const root = resolveGitRepoRoot(dir);
+			if (root) roots.add(root);
+			if (roots.size > 1) return sessionCwd;
+		}
+	}
+	if (roots.size === 1) return [...roots][0]!;
+	return sessionCwd;
 }
 
 interface WorktreeRunContext {
@@ -269,6 +322,7 @@ function launchSwarmRun(
 	byId: Map<number, SwarmTask>,
 	key: string,
 	worktreeCtx?: WorktreeRunContext,
+	baseCwd?: string,
 ): void {
 	const limit = swarmConcurrencyLimit();
 	const controller = new AbortController();
@@ -293,6 +347,22 @@ function launchSwarmRun(
 	}
 	const activeWorktrees = new Map<number, WorktreeHandle>();
 	const preservedWorktrees = new Set<number>();
+	const preserveOrCleanWorktree = (
+		handle: WorktreeHandle,
+		writerId: number,
+		label: string,
+	): string => {
+		activeWorktrees.delete(writerId);
+		const preserved = preserveAndCleanupWorktree(handle, label);
+		if (preserved.status === "branch") {
+			return `\n[worktree preserved on branch ${preserved.branch} (${preserved.commits} commit(s))]`;
+		}
+		if (preserved.status === "directory") {
+			preservedWorktrees.add(writerId);
+			return `\n[worktree preserved at ${preserved.path} (branch ${preserved.branch}): ${preserved.detail}]`;
+		}
+		return "";
+	};
 	const worker = async () => {
 		const workerId = randomUUID();
 		while (!signal.aborted) {
@@ -314,7 +384,7 @@ function launchSwarmRun(
 			const verificationScope = verifier ? createVerificationScope(signal) : undefined;
 			run.inflight++;
 			run.peak = Math.max(run.peak, run.inflight);
-			let taskCwd: string | undefined;
+			let taskCwd: string | undefined = baseCwd;
 			let ownedWriterId: number | undefined;
 			let worktreeHandle: WorktreeHandle | undefined;
 			try {
@@ -388,25 +458,28 @@ function launchSwarmRun(
 				});
 				if (!signal.aborted) {
 					if (result.isError || !result.content.trim()) {
+						let preserveNote = "";
 						if (worktreeHandle && ownedWriterId !== undefined) {
-							cleanupTaskWorktree(worktreeHandle, true);
-							activeWorktrees.delete(ownedWriterId);
+							const writerTitle = byId.get(ownedWriterId)?.title ?? task.title;
+							preserveNote = preserveOrCleanWorktree(worktreeHandle, ownedWriterId, writerTitle);
 						}
-						queue.fail(workerId, claimed.id, result.content || "Empty result", result.content);
+						queue.fail(workerId, claimed.id, `${result.content || "Empty result"}${preserveNote}`, result.content);
 					} else {
 						const evidence = parseWorkerEvidence(result.content);
 						if (!evidence) {
+							let preserveNote = "";
 							if (worktreeHandle && ownedWriterId !== undefined) {
-								cleanupTaskWorktree(worktreeHandle, true);
-								activeWorktrees.delete(ownedWriterId);
+								const writerTitle = byId.get(ownedWriterId)?.title ?? task.title;
+								preserveNote = preserveOrCleanWorktree(worktreeHandle, ownedWriterId, writerTitle);
 							}
-							queue.fail(workerId, claimed.id, "Worker returned no valid SVELKA_EVIDENCE contract", result.content);
+							queue.fail(workerId, claimed.id, `Worker returned no valid SVELKA_EVIDENCE contract${preserveNote}`, result.content);
 						} else if (evidence.verdict === "fail" || (verifier && evidence.verdict !== "pass")) {
+							let preserveNote = "";
 							if (worktreeHandle && ownedWriterId !== undefined) {
-								cleanupTaskWorktree(worktreeHandle, true);
-								activeWorktrees.delete(ownedWriterId);
+								const writerTitle = byId.get(ownedWriterId)?.title ?? task.title;
+								preserveNote = preserveOrCleanWorktree(worktreeHandle, ownedWriterId, writerTitle);
 							}
-							queue.fail(workerId, claimed.id, `Independent verifier did not pass: ${evidence.summary}`, result.content);
+							queue.fail(workerId, claimed.id, `Independent verifier did not pass: ${evidence.summary}${preserveNote}`, result.content);
 						} else {
 							if (verificationScope) attestVerificationEvidence(evidence, verificationScope);
 							if (!verifier && (communication?.sharedDiscoveryLimit ?? 0) > 0) {
@@ -452,11 +525,12 @@ function launchSwarmRun(
 					}
 				}
 			} catch (error) {
+				let preserveNote = "";
 				if (worktreeHandle && ownedWriterId !== undefined && !preservedWorktrees.has(ownedWriterId)) {
-					cleanupTaskWorktree(worktreeHandle, true);
-					activeWorktrees.delete(ownedWriterId);
+					const writerTitle = byId.get(ownedWriterId)?.title ?? task.title;
+					preserveNote = preserveOrCleanWorktree(worktreeHandle, ownedWriterId, writerTitle);
 				}
-				if (!signal.aborted) queue.fail(workerId, claimed.id, String(error));
+				if (!signal.aborted) queue.fail(workerId, claimed.id, `${String(error)}${preserveNote}`);
 			} finally {
 				if (verificationScope) closeVerificationScope(verificationScope);
 				run.inflight--;
@@ -500,9 +574,11 @@ function launchSwarmRun(
 			if (signal.aborted) {
 				try { queue.cancel(); } catch { /* best-effort durable cancellation */ }
 			}
-			for (const [writerId, handle] of activeWorktrees.entries()) {
+			const finalPreserveNotes: string[] = [];
+			for (const [writerId, handle] of [...activeWorktrees.entries()]) {
 				if (!preservedWorktrees.has(writerId)) {
-					cleanupTaskWorktree(handle, true);
+					const note = preserveOrCleanWorktree(handle, writerId, byId.get(writerId)?.title ?? "interrupted");
+					if (note) finalPreserveNotes.push(note.trim());
 				}
 			}
 			activeWorktrees.clear();
@@ -555,7 +631,8 @@ function launchSwarmRun(
 				}
 			} catch { /* organization learning is advisory */ }
 			queue.close();
-			notify(key, `Swarm ${id}: run stopped. Check completed and failed tasks with SwarmStatus.`);
+			const preserveSummary = finalPreserveNotes.length > 0 ? ` ${finalPreserveNotes.join(" ")}` : "";
+			notify(key, `Swarm ${id}: run stopped. Check completed and failed tasks with SwarmStatus.${preserveSummary}`);
 		});
 }
 
@@ -564,18 +641,22 @@ export function startSwarm(ctx: ToolContext, tasks: SwarmTask[], opts?: StartSwa
 	if (ctx.signal?.aborted) throw new Error("Task cancelled");
 	if (!tasks.length) throw new Error("At least one swarm task is required");
 	const prepared = prepareSwarmTasks(tasks);
+	const executionCwd = resolveSwarmExecutionCwd(ctx.cwd, tasks, opts?.cwd);
 	const rawWriteCount = tasks.filter(task => !task.readOnly).length;
 	const wantWorktree =
 		opts?.isolation === "worktree" ||
 		(opts?.isolation !== "inline" && nakataEnv("SWARM_WORKTREE") === "1" && rawWriteCount >= 2);
 	let repoRoot: string | null = null;
 	if (wantWorktree) {
-		repoRoot = resolveGitRepoRoot(ctx.cwd);
+		repoRoot = resolveGitRepoRoot(executionCwd);
 		if (!repoRoot && opts?.isolation === "worktree") {
-			throw new Error("Swarm worktree isolation requires a git repository with at least one commit");
+			throw new Error(
+				"Swarm worktree isolation requires a git repository with at least one commit (pass SwarmStart cwd='/path/to/repo' if the target repository differs from session cwd)",
+			);
 		}
 	}
 	const useWorktree = Boolean(repoRoot && rawWriteCount > 0);
+	const baseCwd = executionCwd !== ctx.cwd ? executionCwd : undefined;
 	const taskClass = organizationTaskClass(prepared);
 	let organizationHistory: ReturnType<typeof readOrganizationHistory> = [];
 	try { organizationHistory = readOrganizationHistory(ctx.cwd); } catch { /* advisory only */ }
@@ -601,6 +682,7 @@ export function startSwarm(ctx: ToolContext, tasks: SwarmTask[], opts?: StartSwa
 	queue.setMeta("verifier-execution-contract", "receipts-v1");
 	queue.setMeta("isolation", useWorktree ? "worktree" : "inline");
 	if (repoRoot) queue.setMeta("repo-root", repoRoot);
+	if (baseCwd) queue.setMeta("execution-cwd", baseCwd);
 	const byId = new Map<number, SwarmTask>();
 	const queueIds: number[] = [];
 	const verifierOwnerByTaskId = new Map<number, number>();
@@ -631,7 +713,7 @@ export function startSwarm(ctx: ToolContext, tasks: SwarmTask[], opts?: StartSwa
 		? { repoRoot, verifierOwnerByTaskId, terminalVerifierByWriterId }
 		: undefined;
 	// Register before work can complete; the parent waits at a safe turn boundary.
-	launchSwarmRun(ctx, id, path, queue, plan, byId, key, worktreeCtx);
+	launchSwarmRun(ctx, id, path, queue, plan, byId, key, worktreeCtx, baseCwd);
 	return id;
 }
 export function resumeSwarm(ctx: ToolContext, id: string): string {
@@ -703,7 +785,8 @@ export function resumeSwarm(ctx: ToolContext, id: string): string {
 		queue.setMeta("organization-recorded", "0");
 		queue.setMeta("resumed-at", String(Date.now()));
 		queue.setMeta("completed-at", "0");
-		launchSwarmRun(ctx, id, path, queue, plan, byId, key);
+		const baseCwd = queue.getMeta("execution-cwd") ?? undefined;
+		launchSwarmRun(ctx, id, path, queue, plan, byId, key, undefined, baseCwd);
 		notify(key, `Swarm ${id}: resumed explicitly from durable state.`);
 		return id;
 	} catch (error) {
@@ -717,7 +800,9 @@ export function swarmStatus(cwd: string, sessionId: string, id: string) {
 	if (!existsSync(path)) throw new Error("Run not found in this session");
 	const queue = new SwarmQueue(path);
 	try {
-		return summarizeRun(id, path, queue.results(), parseSwarmIntelligencePlan(queue.getMeta("intelligence")), timing(queue));
+		const isolation = queue.getMeta("isolation") ?? undefined;
+		const executionCwd = queue.getMeta("execution-cwd") ?? undefined;
+		return summarizeRun(id, path, queue.results(), parseSwarmIntelligencePlan(queue.getMeta("intelligence")), timing(queue), { isolation, executionCwd });
 	} finally { queue.close(); }
 }
 
@@ -771,6 +856,7 @@ function summarizeRun(
 	rows: SwarmTaskView[],
 	persistedPlan?: SwarmIntelligencePlan,
 	runTiming?: { createdAt?: number; completedAt?: number },
+	meta?: { isolation?: string; executionCwd?: string },
 ) {
 	const aggregates = swarmRunAggregates(rows);
 	const counts = { total: rows.length, ...aggregates.byStatus };
@@ -780,7 +866,19 @@ function summarizeRun(
 	const createdAt = runTiming?.createdAt;
 	const end = runTiming?.completedAt ?? Date.now();
 	const elapsedSec = createdAt ? Math.max(0, Math.round((end - createdAt) / 1000)) : 0;
-	return { runId, ...(plan ? { intelligence: plan } : {}), elapsedSec, aggregates, counts, metrics, omittedTasks: Math.max(0, rows.length - tasks.length), status: active.has(path) ? "running" : counts.pending > 0 || counts.running > 0 ? "interrupted" : counts.cancelled > 0 ? "cancelled" : counts.failed > 0 ? "failed" : "completed", tasks };
+	return {
+		runId,
+		...(meta?.isolation ? { isolation: meta.isolation } : {}),
+		...(meta?.executionCwd ? { cwd: meta.executionCwd } : {}),
+		...(plan ? { intelligence: plan } : {}),
+		elapsedSec,
+		aggregates,
+		counts,
+		metrics,
+		omittedTasks: Math.max(0, rows.length - tasks.length),
+		status: active.has(path) ? "running" : counts.pending > 0 || counts.running > 0 ? "interrupted" : counts.cancelled > 0 ? "cancelled" : counts.failed > 0 ? "failed" : "completed",
+		tasks,
+	};
 }
 
 /**
@@ -802,7 +900,14 @@ export function listSwarmRuns(cwd: string, sessionId: string, opts?: { full?: bo
 			const queue = new SwarmQueue(path);
 			try {
 				const full = queue.results();
-				const summary = summarizeRun(id, path, full, parseSwarmIntelligencePlan(queue.getMeta("intelligence")), timing(queue));
+				const summary = summarizeRun(
+					id,
+					path,
+					full,
+					parseSwarmIntelligencePlan(queue.getMeta("intelligence")),
+					timing(queue),
+					{ isolation: queue.getMeta("isolation") ?? undefined, executionCwd: queue.getMeta("execution-cwd") ?? undefined },
+				);
 				runs.push({ ...summary, tasks: opts?.full ? full.map(t => ({ ...t, result: t.result?.slice(0, 2000) ?? null })) : summary.tasks });
 			} finally { queue.close(); }
 		} catch { /* skip unreadable store */ }

@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface WorktreeHandle {
 	repoRoot: string;
@@ -16,6 +16,11 @@ export type WorktreeMergeResult =
 	| { status: "merged"; branch: string; commits: number }
 	| { status: "noop"; branch: string }
 	| { status: "conflict"; branch: string; path: string; detail: string };
+
+export type WorktreePreserveResult =
+	| { status: "empty" }
+	| { status: "branch"; branch: string; commits: number }
+	| { status: "directory"; branch: string; path: string; detail: string };
 
 function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
 	const res = spawnSync("git", ["-C", cwd, ...args], {
@@ -49,6 +54,55 @@ function worktreesBaseDir(): string {
 }
 
 /**
+ * Symlink gitignored node_modules directories (root and up to depth 2, e.g. web/node_modules)
+ * so JS/TS builds and tests run inside the worktree without reinstalling dependencies
+ * or filling the disk.
+ */
+function symlinkIgnoredNodeModules(repoRoot: string, worktreePath: string): void {
+	const relDirs: string[] = [];
+	const walk = (relParent: string, depth: number) => {
+		const candidate = relParent ? join(relParent, "node_modules") : "node_modules";
+		if (existsSync(join(repoRoot, candidate))) relDirs.push(candidate);
+		if (depth >= 2) return;
+		let entries;
+		try {
+			entries = readdirSync(relParent ? join(repoRoot, relParent) : repoRoot, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			if (
+				entry.name === ".git" ||
+				entry.name === ".nakata" ||
+				entry.name === ".svelka" ||
+				entry.name === "node_modules"
+			) {
+				continue;
+			}
+			walk(relParent ? join(relParent, entry.name) : entry.name, depth + 1);
+		}
+	};
+	walk("", 0);
+
+	for (const rel of relDirs) {
+		const parentModules = join(repoRoot, rel);
+		const childModules = join(worktreePath, rel);
+		if (existsSync(childModules)) continue;
+		const ignored =
+			runGit(worktreePath, ["check-ignore", "-q", `${rel}/`]).ok ||
+			runGit(repoRoot, ["check-ignore", "-q", rel]).ok;
+		if (!ignored) continue;
+		try {
+			mkdirSync(dirname(childModules), { recursive: true });
+			symlinkSync(parentModules, childModules, "dir");
+		} catch {
+			/* best-effort convenience link */
+		}
+	}
+}
+
+/**
  * Create an isolated git worktree on a dedicated branch rooted at current HEAD,
  * stored outside the repository so it never pollutes the main repo's status.
  */
@@ -69,20 +123,7 @@ export function createTaskWorktree(
 	if (!added.ok) {
 		throw new Error(`Failed to create swarm worktree (${branch}): ${added.stderr || added.stdout}`);
 	}
-	// Symlink gitignored node_modules so JS/TS tests and typechecks run inside
-	// the worktree without reinstalling dependencies or dirtying git status.
-	const parentModules = join(repoRoot, "node_modules");
-	const childModules = join(path, "node_modules");
-	if (existsSync(parentModules) && !existsSync(childModules)) {
-		const ignored = runGit(path, ["check-ignore", "-q", "node_modules"]);
-		if (ignored.ok) {
-			try {
-				symlinkSync(parentModules, childModules, "dir");
-			} catch {
-				/* best-effort convenience link */
-			}
-		}
-	}
+	symlinkIgnoredNodeModules(repoRoot, path);
 	return { repoRoot, path, branch, runId, writerTaskId };
 }
 
@@ -131,6 +172,72 @@ async function withRepoMergeLock<T>(repoRoot: string, fn: () => Promise<T> | T):
 	}
 }
 
+type DirtyCommitResult =
+	| { ok: true; commits: number }
+	| { ok: false; detail: string };
+
+function commitDirtyWorktreeChanges(
+	handle: WorktreeHandle,
+	commitMessage: string,
+	noVerify: boolean,
+): DirtyCommitResult {
+	const status = runGit(handle.path, ["status", "--porcelain", "--", ".", ":!.nakata", ":!.svelka"]);
+	if (!status.ok) {
+		return { ok: false, detail: `git status failed in worktree: ${status.stderr || status.stdout}` };
+	}
+	if (status.stdout.length > 0) {
+		const staged = runGit(handle.path, ["add", "-A", "--", ".", ":!.nakata", ":!.svelka"]);
+		if (!staged.ok) {
+			return { ok: false, detail: `git add failed in worktree: ${staged.stderr || staged.stdout}` };
+		}
+		const commitArgs = [
+			"-c", "user.name=nakata-swarm",
+			"-c", "user.email=swarm@nakata.local",
+			"commit",
+			...(noVerify ? ["--no-verify"] : []),
+			"-m", commitMessage,
+		];
+		const committed = runGit(handle.path, commitArgs);
+		if (!committed.ok) {
+			return { ok: false, detail: `git commit failed in worktree: ${committed.stderr || committed.stdout}` };
+		}
+	}
+	const countRes = runGit(handle.repoRoot, ["rev-list", "--count", `HEAD..${handle.branch}`]);
+	const commits = countRes.ok ? Number.parseInt(countRes.stdout, 10) || 0 : 0;
+	return { ok: true, commits };
+}
+
+/**
+ * Commit any uncommitted worktree edits onto its branch before removing the
+ * temporary checkout directory on failure/abort so completed edits are never lost.
+ * Removes both directory and branch only when the worktree produced no changes.
+ */
+export function preserveAndCleanupWorktree(
+	handle: WorktreeHandle,
+	taskTitle: string,
+): WorktreePreserveResult {
+	const safeTitle = taskTitle.replace(/[\r\n]+/g, " ").trim().slice(0, 90) || `task ${handle.writerTaskId}`;
+	const saved = commitDirtyWorktreeChanges(
+		handle,
+		`swarm(${handle.runId.slice(0, 8)}): wip ${safeTitle}`,
+		true,
+	);
+	if (!saved.ok) {
+		return {
+			status: "directory",
+			branch: handle.branch,
+			path: handle.path,
+			detail: saved.detail,
+		};
+	}
+	if (saved.commits === 0) {
+		cleanupTaskWorktree(handle, true);
+		return { status: "empty" };
+	}
+	cleanupTaskWorktree(handle, false);
+	return { status: "branch", branch: handle.branch, commits: saved.commits };
+}
+
 /**
  * Commit any uncommitted changes inside a verified task worktree and merge its
  * branch back into the repository's current branch under a serialized lock.
@@ -141,44 +248,21 @@ export async function commitAndMergeWorktree(
 	taskTitle: string,
 ): Promise<WorktreeMergeResult> {
 	return withRepoMergeLock(handle.repoRoot, () => {
-		const status = runGit(handle.path, ["status", "--porcelain", "--", ".", ":!.nakata", ":!.svelka"]);
-		if (!status.ok) {
+		const safeTitle = taskTitle.replace(/[\r\n]+/g, " ").trim().slice(0, 100) || `task ${handle.writerTaskId}`;
+		const saved = commitDirtyWorktreeChanges(
+			handle,
+			`swarm(${handle.runId.slice(0, 8)}): ${safeTitle}`,
+			false,
+		);
+		if (!saved.ok) {
 			return {
 				status: "conflict",
 				branch: handle.branch,
 				path: handle.path,
-				detail: `git status failed in worktree: ${status.stderr || status.stdout}`,
+				detail: saved.detail,
 			};
 		}
-		if (status.stdout.length > 0) {
-			const staged = runGit(handle.path, ["add", "-A", "--", ".", ":!.nakata", ":!.svelka"]);
-			if (!staged.ok) {
-				return {
-					status: "conflict",
-					branch: handle.branch,
-					path: handle.path,
-					detail: `git add failed in worktree: ${staged.stderr || staged.stdout}`,
-				};
-			}
-			const safeTitle = taskTitle.replace(/[\r\n]+/g, " ").trim().slice(0, 100) || `task ${handle.writerTaskId}`;
-			const committed = runGit(handle.path, [
-				"-c", "user.name=nakata-swarm",
-				"-c", "user.email=swarm@nakata.local",
-				"commit", "-m", `swarm(${handle.runId.slice(0, 8)}): ${safeTitle}`,
-			]);
-			if (!committed.ok) {
-				return {
-					status: "conflict",
-					branch: handle.branch,
-					path: handle.path,
-					detail: `git commit failed in worktree: ${committed.stderr || committed.stdout}`,
-				};
-			}
-		}
-
-		const countRes = runGit(handle.repoRoot, ["rev-list", "--count", `HEAD..${handle.branch}`]);
-		const commits = countRes.ok ? Number.parseInt(countRes.stdout, 10) || 0 : 0;
-		if (commits === 0) {
+		if (saved.commits === 0) {
 			cleanupTaskWorktree(handle, true);
 			return { status: "noop", branch: handle.branch };
 		}
@@ -199,6 +283,6 @@ export async function commitAndMergeWorktree(
 		}
 
 		cleanupTaskWorktree(handle, true);
-		return { status: "merged", branch: handle.branch, commits };
+		return { status: "merged", branch: handle.branch, commits: saved.commits };
 	});
 }
