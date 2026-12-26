@@ -54,6 +54,13 @@ export function runProcess(
 			finish({ stdout: "", stderr: String(e), code: null });
 			return;
 		}
+		let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+		const clearFallback = (): void => {
+			if (fallbackTimer) {
+				clearTimeout(fallbackTimer);
+				fallbackTimer = null;
+			}
+		};
 		const timer = setTimeout(() => {
 			stderr += "\n[timeout] process exceeded time limit, killed";
 			try {
@@ -63,7 +70,7 @@ export function runProcess(
 			} catch {
 				child.kill("SIGKILL");
 			}
-			setTimeout(() => finish({ stdout, stderr, code: null }), 1000);
+			fallbackTimer = setTimeout(() => finish({ stdout, stderr, code: null }), 1000);
 		}, opts.timeoutMs ?? 600_000);
 		child.stdout?.on("data", (d) => {
 			stdout += String(d);
@@ -73,10 +80,12 @@ export function runProcess(
 		});
 		child.on("error", (e) => {
 			clearTimeout(timer);
+			clearFallback();
 			finish({ stdout, stderr: stderr + String(e), code: null });
 		});
 		child.on("close", (code) => {
 			clearTimeout(timer);
+			clearFallback();
 			finish({ stdout, stderr, code });
 		});
 	});

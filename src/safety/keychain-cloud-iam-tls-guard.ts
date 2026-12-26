@@ -77,7 +77,16 @@ function parse(raw: string, policy: KeychainCloudIamTlsPolicy, inherited = false
 		else word += ch;
 	}
 	end();
-	for (const m of raw.matchAll(/\$\(([^()]*)\)|\x60([^\x60]*)\x60/g)) parse(m[1] ?? m[2] ?? "", policy, outbound, depth + 1);
+	for (let s = raw.indexOf("$("); s !== -1; s = raw.indexOf("$(", s + 2)) {
+		let nesting = 1;
+		let end = s + 2;
+		for (; end < raw.length && nesting > 0; end++) {
+			if (raw[end] === "(") nesting++;
+			else if (raw[end] === ")") nesting--;
+		}
+		if (nesting === 0) parse(raw.slice(s + 2, end - 1), policy, outbound, depth + 1);
+	}
+	for (const m of raw.matchAll(/\x60([^\x60]*)\x60/g)) parse(m[1] ?? "", policy, outbound, depth + 1);
 }
 export function evaluateKeychainCloudIamAndTlsSafety(call: KeychainCloudIamTlsCall, policy: KeychainCloudIamTlsPolicy = call): Verdict {
 	const name = norm(call.name.split("__").at(-1) ?? "");

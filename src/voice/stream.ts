@@ -83,7 +83,7 @@ export function streamStt(
         reject(e);
       }
     });
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (settled) return;
       settled = true;
       if (code === 0) resolve();
@@ -158,7 +158,7 @@ export function streamTts(
         reject(e);
       }
     });
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (settled) return;
       settled = true;
       if (code === 0) resolve();

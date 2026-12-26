@@ -121,8 +121,7 @@ export function buildAutoResumePlist(input: {
 		.join("\n");
 	const label = autoResumeLabel(input.sessionId);
 	const logBase = join(
-		homedir(),
-		".nakata",
+		nakataStateHome(homedir()),
 		"auto-resume",
 		input.sessionId,
 	);

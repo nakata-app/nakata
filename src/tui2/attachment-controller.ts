@@ -38,19 +38,23 @@ export function createAttachmentController(deps: AttachmentControllerDeps) {
 	let thumbSeq = 0;
 
 	const defaultGenerateThumbnail = (path: string): string | undefined => {
+		const tmp = join(tmpdir(), `svelka-thumb-${process.pid}-${thumbSeq++}.png`);
 		try {
-			const tmp = join(tmpdir(), `svelka-thumb-${process.pid}-${thumbSeq++}.png`);
 			const res = spawnSync(
 				"sips",
 				["-Z", "160", "-s", "format", "png", path, "--out", tmp],
 				{ stdio: "ignore" },
 			);
 			if (res.status !== 0 || !existsSync(tmp)) return undefined;
-			const b64 = readFileSync(tmp).toString("base64");
-			rmSync(tmp, { force: true });
-			return b64;
+			return readFileSync(tmp).toString("base64");
 		} catch {
 			return undefined;
+		} finally {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {
+				/* best-effort tmp cleanup */
+			}
 		}
 	};
 

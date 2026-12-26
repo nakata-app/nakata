@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
@@ -136,8 +136,13 @@ export function pinSkill(dir: string, expected: string) {
 	const file = pinPath(dir);
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	const tmp = file + "." + randomUUID();
-	writeFileSync(tmp, JSON.stringify({ source, markdown, digest }), { mode: 0o600, flag: "wx" });
-	renameSync(tmp, file);
+	try {
+		writeFileSync(tmp, JSON.stringify({ source, markdown, digest }), { mode: 0o600, flag: "wx" });
+		renameSync(tmp, file);
+	} catch (error) {
+		try { unlinkSync(tmp); } catch { /* already renamed or never written */ }
+		throw error;
+	}
 }
 
 export function checkedSkill(file: string, metadata = false) {

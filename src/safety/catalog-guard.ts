@@ -187,8 +187,25 @@ function inspectWords(compiled: CompiledDomain, words: string[], call: GuardCall
 	}
 }
 
+/** Extract balanced `$(...)` and backtick bodies so nested commands are inspected too. */
+function commandSubstitutions(raw: string): string[] {
+	const inner: string[] = [];
+	for (let s = raw.indexOf("$("); s !== -1; s = raw.indexOf("$(", s + 2)) {
+		let nesting = 1;
+		let i = s + 2;
+		for (; i < raw.length && nesting > 0; i++) {
+			if (raw[i] === "(") nesting++;
+			else if (raw[i] === ")") nesting--;
+		}
+		if (nesting === 0) inner.push(raw.slice(s + 2, i - 1));
+	}
+	for (const m of raw.matchAll(/`([^`]*)`/g)) inner.push(m[1]!);
+	return inner;
+}
+
 function inspectCommandString(compiled: CompiledDomain, raw: string, call: GuardCall, depth = 0): void {
 	if (depth > 8) deny("command nesting");
+	for (const inner of commandSubstitutions(raw)) inspectCommandString(compiled, inner, call, depth + 1);
 	let words: string[] = [];
 	let word = "";
 	let quote = "";
@@ -215,7 +232,7 @@ function inspectCommandString(compiled: CompiledDomain, raw: string, call: Guard
 		} else if (ch === ">" || ch === "<") {
 			flush();
 			words.push(ch === ">" && (raw[i + 1] === ">" || raw[i + 1] === "|") ? ch + raw[++i] : ch);
-		} else if (/[;&|()\n]/.test(ch)) end();
+		} else if (/[;&|()\n`]/.test(ch)) end();
 		else if (/\s/.test(ch)) flush();
 		else word += ch;
 	}

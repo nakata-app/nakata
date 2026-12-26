@@ -22,7 +22,7 @@ export function startLoraBridge(options: {
 	const requests = new Map<string, { text: string; result: Promise<LoraResult> }>();
 	let pending = false;
 	let stopped = false;
-	let cancel: (() => void) | undefined;
+	const cancels = new Set<() => void>();
 	const failure = (error: string): LoraResult => ({ spoken: error, error, session_id: options.session() });
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -49,10 +49,12 @@ export function startLoraBridge(options: {
 			// Keep every accepted id for this bridge lifetime: eviction could replay an action.
 			if (requests.size >= 2000) return Response.json(failure("The voice session is full. Use /voice off, then turn voice on again."), { status: 409 });
 			pending = true;
+			let cancelRequest: () => void = () => {};
 			const result = new Promise<LoraResult>((resolve) => {
-				cancel = () => resolve(failure("The Lora connection closed. Check Nakata for the result of any task already started."));
+				cancelRequest = () => resolve(failure("The Lora connection closed. Check Nakata for the result of any task already started."));
+				cancels.add(cancelRequest);
 				Promise.resolve().then(() => options.command(text)).then(resolve, () => resolve(failure("Nakata could not complete the command. Check the session.")));
-			}).finally(() => { pending = false; cancel = undefined; });
+			}).finally(() => { pending = false; cancels.delete(cancelRequest); });
 			requests.set(body.request_id, { text, result });
 			return Response.json({ engine: "svelka", ...await result });
 		},
@@ -67,7 +69,7 @@ export function startLoraBridge(options: {
 		url,
 		stop() {
 			stopped = true;
-			cancel?.();
+			for (const cancelRequest of [...cancels]) cancelRequest();
 			server.stop();
 			try { if (JSON.parse(readFileSync(file, "utf8")).token === token) rmSync(file); } catch { /* already removed */ }
 		},

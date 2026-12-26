@@ -210,6 +210,10 @@ export function createModelController(deps: ModelControllerDeps): ModelControlle
 				for (;;) {
 					const { done, value } = await reader.read();
 					if (done) break;
+					if (deps.getModelPanel() !== p) {
+						await reader.cancel().catch(() => {});
+						return;
+					}
 					buf += decoder.decode(value, { stream: true });
 					const lines = buf.split("\n");
 					buf = lines.pop() ?? "";

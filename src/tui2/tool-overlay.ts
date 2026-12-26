@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { applyTerminalChunk } from "../interactive-core/turn-state.ts";
 import type { ToolOverlayView } from "./view.ts";
 
@@ -43,7 +44,7 @@ export function createToolOverlayController(): ToolOverlayController {
 	const debugBand = (event: string, id: string, extra = ""): void => {
 		if (process.env.SVELKA_DEBUG_BAND !== "1") return;
 		try {
-			(require("node:fs") as typeof import("node:fs")).appendFileSync(
+			appendFileSync(
 				"/tmp/nakata-band.log",
 				`${Date.now()} ${event} id=${id} ${extra}\n`,
 			);

@@ -220,7 +220,7 @@ export function assertGatewayEnvironment(
 export function assertGatewayBinding(config: GatewayConfig, env: NodeJS.ProcessEnv = process.env): void {
 	if (["127.0.0.1", "::1", "localhost"].includes(config.host)) return;
 	const secrets = [config.api?.tokenEnv, config.telegram?.secretTokenEnv,
-		config.slack?.signingSecretEnv]
+		config.slack?.signingSecretEnv, config.discord?.publicKeyEnv]
 		.filter((name): name is string => Boolean(name));
 	if (!secrets.length || secrets.some((name) => !strongSecret(env[name])))
 		throw new Error("non-loopback gateway requires strong auth secrets");

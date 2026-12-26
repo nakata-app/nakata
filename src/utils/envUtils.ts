@@ -30,7 +30,7 @@ export const getConfigHomeDir = memoize(
       nakataEnv('CONFIG_DIR') ?? nakataStateHome(homedir())
     ).normalize('NFC')
   },
-  () => nakataEnv('CONFIG_DIR') ?? '',
+  () => nakataEnv('CONFIG_DIR') ?? homedir(),
 )
 
 export function getTeamsDir(): string {

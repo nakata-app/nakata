@@ -60,6 +60,7 @@ export function playWithBargeIn(
     let vadOut = "";
     vad.stdout.on("data", (d: Buffer) => {
       vadOut += d.toString();
+      if (vadOut.length > 4096) vadOut = vadOut.slice(-2048);
       if (vadOut.includes("ok")) {
         interrupted = true;
         player.kill("SIGTERM");

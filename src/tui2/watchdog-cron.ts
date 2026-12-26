@@ -90,7 +90,13 @@ export function installWatchdogCron(prompt: string, cwd: string): void {
 			"  <key>RunAtLoad</key><false/>\n" +
 			"</dict></plist>\n";
 		writeWatchdogPlist(plistPath(), plist);
-		execFile("launchctl", ["load", "-w", plistPath()], () => {});
+		execFile("launchctl", ["load", "-w", plistPath()], (error, _stdout, stderr) => {
+			if (error) {
+				process.stderr.write(
+					`[watchdog] launchctl load failed: ${String(stderr || "").trim() || error.message}\n`,
+				);
+			}
+		});
 	} catch {
 		/* best-effort: the in-process loop is the primary driver */
 	}

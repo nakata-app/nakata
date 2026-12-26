@@ -16,6 +16,10 @@ const activeToolDisplayIds = new Map<string, string>();
 function beginToolDisplayId(providerId: string): string {
 	const displayId = `toolcall-${++toolDisplaySequence}-${providerId}`;
 	activeToolDisplayIds.set(providerId, displayId);
+	if (activeToolDisplayIds.size > 1024) {
+		const oldest = activeToolDisplayIds.keys().next().value;
+		if (oldest !== undefined) activeToolDisplayIds.delete(oldest);
+	}
 	return displayId;
 }
 
@@ -86,9 +90,11 @@ export function engineEventToTurnEvent(ev: EngineEvent): TurnEvent | null {
 				};
 			}
 			if (lifecycle.state === "failed") {
+				activeToolDisplayIds.clear();
 				return { type: "system", content: "Run failed", isError: true };
 			}
 			if (lifecycle.state === "cancelled") {
+				activeToolDisplayIds.clear();
 				return { type: "system", content: "Cancelled", isError: false, dismissOnEsc: true };
 			}
 			// provider_wait / streaming / tool_running / continuing / finalizing /
@@ -165,12 +171,14 @@ export function engineEventToTurnEvent(ev: EngineEvent): TurnEvent | null {
 					}
 				: null;
 		case "error":
+			activeToolDisplayIds.clear();
 			return {
 				type: "system",
 				content: `error: ${ev.error ?? "unknown"}`,
 				isError: true,
 			};
 		case "done":
+			activeToolDisplayIds.clear();
 			return ev.completionMessage
 				? { type: "system", content: ev.completionMessage, isError: false }
 				: { type: "finish" };

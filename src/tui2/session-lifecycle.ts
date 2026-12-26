@@ -192,7 +192,7 @@ export function createSessionLifecycleController(
 		installSessionHandle(handle, previousCwd, loadSessionMeta(runtime.ctx.cwd, handle.id).title);
 		const maxTailRaw = Number.parseInt(process.env.SVELKA_RESUME_MAX_MESSAGES ?? "1200", 10);
 		const maxTail = Number.isFinite(maxTailRaw) && maxTailRaw > 0 ? maxTailRaw : 1200;
-		const prior = diskMatch ? readSession(handle.id, runtime.ctx.cwd, undefined, maxTail) : [];
+		const prior = readSession(handle.id, runtime.ctx.cwd, undefined, maxTail);
 		turnState.clear();
 		deps.resetViewStateForSessionSwap();
 		if (prior.length > 0) {

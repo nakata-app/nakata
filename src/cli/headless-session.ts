@@ -2,6 +2,7 @@
 // runs. Handles --continue/-c, --auto/--auto-mode, --resume/-r <id|seq|source>,
 // SVELKA_AUTO_MODE, bounded history loading, and fresh session creation.
 
+import { existsSync } from "node:fs";
 import { importExternalSession, sourceFromArg } from "../session/external-import.ts";
 import {
 	createSession,
@@ -117,12 +118,11 @@ export function resolveSessionStart(
 			}
 			matched = resume;
 		}
+		const sessionPath = resolveSessionPath(cwd, matched, home);
 		const window = readSessionWindow(matched, cwd, home, boundedTail);
 		const prior = window.messages as ConversationMessage[];
-		if (prior.length === 0) {
-			writeStderr(
-				`error: no session '${resume}' for this directory (or it is empty).\n`,
-			);
+		if (prior.length === 0 && !existsSync(sessionPath)) {
+			writeStderr(`error: no session '${resume}' for this directory.\n`);
 			exit(2);
 		}
 		return {

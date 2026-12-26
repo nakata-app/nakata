@@ -115,7 +115,7 @@ export async function finishAutoResume(input: AutoResumeTailInput): Promise<numb
 			markCheckpoint(ctx.cwd, session.id, "stopped", {
 				...baseCheckpoint, stopReason: { kind: "user_interrupt" },
 			});
-			process.exit(1);
+			return 1;
 		}
 		const nextRunAt = new Date(
 			now.getTime() + decision.delaySeconds * 1000,
