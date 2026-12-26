@@ -15,6 +15,23 @@ import { prepareSwarmTaskDag } from "./task-dag.ts";
 import { appendOrganizationOutcome, readOrganizationHistory } from "./organization-history.ts";
 import { DiscoveryBoard, discoveryContext } from "./discovery-board.ts";
 import { parsePositiveEpoch, parseSwarmIntelligencePlan } from "./persistence-codec.ts";
+import {
+	cleanupTaskWorktree,
+	commitAndMergeWorktree,
+	createTaskWorktree,
+	resolveGitRepoRoot,
+	type WorktreeHandle,
+} from "./worktree.ts";
+
+export interface StartSwarmOptions {
+	isolation?: "inline" | "worktree";
+}
+
+interface WorktreeRunContext {
+	repoRoot: string;
+	verifierOwnerByTaskId: Map<number, number>;
+	terminalVerifierByWriterId: Map<number, number>;
+}
 
 export interface SwarmTask {
 	title: string;
@@ -251,6 +268,7 @@ function launchSwarmRun(
 	plan: SwarmIntelligencePlan,
 	byId: Map<number, SwarmTask>,
 	key: string,
+	worktreeCtx?: WorktreeRunContext,
 ): void {
 	const limit = swarmConcurrencyLimit();
 	const controller = new AbortController();
@@ -273,6 +291,8 @@ function launchSwarmRun(
 		const board = new DiscoveryBoard(boardPath, communication!.sharedDiscoveryLimit);
 		board.close();
 	}
+	const activeWorktrees = new Map<number, WorktreeHandle>();
+	const preservedWorktrees = new Set<number>();
 	const worker = async () => {
 		const workerId = randomUUID();
 		while (!signal.aborted) {
@@ -283,14 +303,36 @@ function launchSwarmRun(
 				queue.fail(workerId, claimed.id, "Stored swarm task metadata is unavailable");
 				continue;
 			}
-			const release = await acquire(!task.readOnly || task.role === "verifier", signal);
-			if (!release) return;
 			const verifier = task.role === "verifier";
+			const isWriter = !task.readOnly && !verifier;
+			// Worktree-isolated writers and their paired verifiers operate in
+			// dedicated git worktrees so they run concurrently without racing on
+			// the shared repository working tree.
+			const useExclusiveSlot = worktreeCtx ? false : (!task.readOnly || verifier);
+			const release = await acquire(useExclusiveSlot, signal);
+			if (!release) return;
 			const verificationScope = verifier ? createVerificationScope(signal) : undefined;
 			run.inflight++;
 			run.peak = Math.max(run.peak, run.inflight);
+			let taskCwd: string | undefined;
+			let ownedWriterId: number | undefined;
+			let worktreeHandle: WorktreeHandle | undefined;
 			try {
 				if (signal.aborted) continue;
+				if (worktreeCtx) {
+					if (isWriter) {
+						ownedWriterId = claimed.id;
+						worktreeHandle = createTaskWorktree(worktreeCtx.repoRoot, id, claimed.id);
+						activeWorktrees.set(claimed.id, worktreeHandle);
+						taskCwd = worktreeHandle.path;
+					} else if (verifier) {
+						ownedWriterId = worktreeCtx.verifierOwnerByTaskId.get(claimed.id);
+						if (ownedWriterId !== undefined) {
+							worktreeHandle = activeWorktrees.get(ownedWriterId);
+							if (worktreeHandle) taskCwd = worktreeHandle.path;
+						}
+					}
+				}
 				let upstreamResults = "";
 				if (!verifier) {
 					try {
@@ -318,18 +360,22 @@ function launchSwarmRun(
 						run.communicationMs += Math.max(0, Date.now() - started);
 					}
 				}
+				const worktreeNotice = worktreeHandle
+					? `\n\nIsolated git worktree: ${worktreeHandle.path} (branch ${worktreeHandle.branch}). Perform all file edits and checks inside this directory; verified changes are merged back automatically.`
+					: "";
 				const result = await ctx.spawnAgent!({
 					verificationScope,
 					description: task.title,
-					prompt: formatSwarmWorkerPrompt(
-						task.prompt,
-						task.success,
-						verifier,
-						swarmLessonContext(`${task.title}\n${task.prompt}`, 3, lessons),
-						organizationContext(plan, task, claimed.id),
-						sharedDiscoveries,
-						upstreamResults,
-					),
+					prompt:
+						formatSwarmWorkerPrompt(
+							task.prompt,
+							task.success,
+							verifier,
+							swarmLessonContext(`${task.title}\n${task.prompt}`, 3, lessons),
+							organizationContext(plan, task, claimed.id),
+							sharedDiscoveries,
+							upstreamResults,
+						) + worktreeNotice,
 					readOnly: task.readOnly,
 					allowedTools: verifier
 						? ["Read", "Grep", "Glob", "LS", "Bash"]
@@ -338,15 +384,28 @@ function launchSwarmRun(
 							: undefined,
 					signal,
 					isolation: "inline",
+					...(taskCwd ? { cwd: taskCwd } : {}),
 				});
 				if (!signal.aborted) {
 					if (result.isError || !result.content.trim()) {
+						if (worktreeHandle && ownedWriterId !== undefined) {
+							cleanupTaskWorktree(worktreeHandle, true);
+							activeWorktrees.delete(ownedWriterId);
+						}
 						queue.fail(workerId, claimed.id, result.content || "Empty result", result.content);
 					} else {
 						const evidence = parseWorkerEvidence(result.content);
 						if (!evidence) {
+							if (worktreeHandle && ownedWriterId !== undefined) {
+								cleanupTaskWorktree(worktreeHandle, true);
+								activeWorktrees.delete(ownedWriterId);
+							}
 							queue.fail(workerId, claimed.id, "Worker returned no valid SVELKA_EVIDENCE contract", result.content);
 						} else if (evidence.verdict === "fail" || (verifier && evidence.verdict !== "pass")) {
+							if (worktreeHandle && ownedWriterId !== undefined) {
+								cleanupTaskWorktree(worktreeHandle, true);
+								activeWorktrees.delete(ownedWriterId);
+							}
 							queue.fail(workerId, claimed.id, `Independent verifier did not pass: ${evidence.summary}`, result.content);
 						} else {
 							if (verificationScope) attestVerificationEvidence(evidence, verificationScope);
@@ -365,11 +424,38 @@ function launchSwarmRun(
 									run.communicationMs += Math.max(0, Date.now() - started);
 								}
 							}
-							queue.complete(workerId, claimed.id, result.content);
+							let finalContent = result.content;
+							if (
+								worktreeCtx &&
+								verifier &&
+								worktreeHandle &&
+								ownedWriterId !== undefined &&
+								worktreeCtx.terminalVerifierByWriterId.get(ownedWriterId) === claimed.id
+							) {
+								const writerTitle = byId.get(ownedWriterId)?.title ?? task.title;
+								const merged = await commitAndMergeWorktree(worktreeHandle, writerTitle);
+								if (merged.status === "conflict") {
+									preservedWorktrees.add(ownedWriterId);
+									queue.fail(
+										workerId,
+										claimed.id,
+										`Worktree merge conflict for branch ${merged.branch} (preserved at ${merged.path}): ${merged.detail}`,
+										result.content,
+									);
+									continue;
+								}
+								activeWorktrees.delete(ownedWriterId);
+								finalContent = `${result.content}\n[worktree ${merged.status}: ${merged.branch}]`;
+							}
+							queue.complete(workerId, claimed.id, finalContent);
 						}
 					}
 				}
 			} catch (error) {
+				if (worktreeHandle && ownedWriterId !== undefined && !preservedWorktrees.has(ownedWriterId)) {
+					cleanupTaskWorktree(worktreeHandle, true);
+					activeWorktrees.delete(ownedWriterId);
+				}
 				if (!signal.aborted) queue.fail(workerId, claimed.id, String(error));
 			} finally {
 				if (verificationScope) closeVerificationScope(verificationScope);
@@ -414,6 +500,12 @@ function launchSwarmRun(
 			if (signal.aborted) {
 				try { queue.cancel(); } catch { /* best-effort durable cancellation */ }
 			}
+			for (const [writerId, handle] of activeWorktrees.entries()) {
+				if (!preservedWorktrees.has(writerId)) {
+					cleanupTaskWorktree(handle, true);
+				}
+			}
+			activeWorktrees.clear();
 			rememberPeak(path, run.peak);
 			signal.removeEventListener("abort", cancel);
 			active.delete(path);
@@ -467,11 +559,23 @@ function launchSwarmRun(
 		});
 }
 
-export function startSwarm(ctx: ToolContext, tasks: SwarmTask[]): string {
+export function startSwarm(ctx: ToolContext, tasks: SwarmTask[], opts?: StartSwarmOptions): string {
 	if (!ctx.spawnAgent || !ctx.swarmSessionId) throw new Error("Swarm execution is unavailable in this session");
 	if (ctx.signal?.aborted) throw new Error("Task cancelled");
 	if (!tasks.length) throw new Error("At least one swarm task is required");
 	const prepared = prepareSwarmTasks(tasks);
+	const rawWriteCount = tasks.filter(task => !task.readOnly).length;
+	const wantWorktree =
+		opts?.isolation === "worktree" ||
+		(opts?.isolation !== "inline" && nakataEnv("SWARM_WORKTREE") === "1" && rawWriteCount >= 2);
+	let repoRoot: string | null = null;
+	if (wantWorktree) {
+		repoRoot = resolveGitRepoRoot(ctx.cwd);
+		if (!repoRoot && opts?.isolation === "worktree") {
+			throw new Error("Swarm worktree isolation requires a git repository with at least one commit");
+		}
+	}
+	const useWorktree = Boolean(repoRoot && rawWriteCount > 0);
 	const taskClass = organizationTaskClass(prepared);
 	let organizationHistory: ReturnType<typeof readOrganizationHistory> = [];
 	try { organizationHistory = readOrganizationHistory(ctx.cwd); } catch { /* advisory only */ }
@@ -483,6 +587,7 @@ export function startSwarm(ctx: ToolContext, tasks: SwarmTask[]): string {
 		organizationHistory,
 		fullySequential: isFullySequentialDag(tasks),
 		independentTasks: !tasks.some(task => (task.dependsOn?.length ?? 0) > 0),
+		...(useWorktree ? { parallelWrites: true } : {}),
 	});
 	const key = owner(ctx.cwd, ctx.swarmSessionId);
 	if ([...active.keys()].filter(path => path.startsWith(`${key}/`)).length >= 4) throw new Error("Four runs are already active in this session");
@@ -494,8 +599,12 @@ export function startSwarm(ctx: ToolContext, tasks: SwarmTask[]): string {
 	queue.setMeta("organization-task-class", taskClass);
 	queue.setMeta("created-at", String(Date.now()));
 	queue.setMeta("verifier-execution-contract", "receipts-v1");
+	queue.setMeta("isolation", useWorktree ? "worktree" : "inline");
+	if (repoRoot) queue.setMeta("repo-root", repoRoot);
 	const byId = new Map<number, SwarmTask>();
 	const queueIds: number[] = [];
+	const verifierOwnerByTaskId = new Map<number, number>();
+	const terminalVerifierByWriterId = new Map<number, number>();
 	for (let index = 0; index < prepared.length; index++) {
 		const task = prepared[index]!;
 		const deps = (task.dependsOn ?? []).map(dep => {
@@ -506,9 +615,23 @@ export function startSwarm(ctx: ToolContext, tasks: SwarmTask[]): string {
 		const taskId = queue.add(task.title, JSON.stringify(task), 0, 1, deps);
 		queueIds.push(taskId);
 		byId.set(taskId, task);
+		if (task.role === "verifier" && deps.length === 1) {
+			const parentId = deps[0]!;
+			const ownerWriterId =
+				byId.get(parentId)?.role === "verifier"
+					? verifierOwnerByTaskId.get(parentId)
+					: parentId;
+			if (ownerWriterId !== undefined) {
+				verifierOwnerByTaskId.set(taskId, ownerWriterId);
+				terminalVerifierByWriterId.set(ownerWriterId, taskId);
+			}
+		}
 	}
+	const worktreeCtx = useWorktree && repoRoot
+		? { repoRoot, verifierOwnerByTaskId, terminalVerifierByWriterId }
+		: undefined;
 	// Register before work can complete; the parent waits at a safe turn boundary.
-	launchSwarmRun(ctx, id, path, queue, plan, byId, key);
+	launchSwarmRun(ctx, id, path, queue, plan, byId, key, worktreeCtx);
 	return id;
 }
 export function resumeSwarm(ctx: ToolContext, id: string): string {

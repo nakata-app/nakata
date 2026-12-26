@@ -80,6 +80,8 @@ export interface ToolContext {
 		agentInstructions?: string;
 		isolation?: "inline" | "background";
 		model?: string;
+		/** Optional working-directory override (e.g., an isolated git worktree for parallel Swarm writes). */
+		cwd?: string;
 	}) => Promise<{ content: string; isError?: boolean; agentId?: string }>;
 	/**
 	 * Optional sub-agent CONTINUATION, wired by the same entrypoint that wires

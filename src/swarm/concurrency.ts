@@ -1,4 +1,4 @@
-export const DEFAULT_SWARM_CONCURRENCY = 6;
+export const DEFAULT_SWARM_CONCURRENCY = 16;
 export const MAX_SWARM_CONCURRENCY = 1000;
 
 /**

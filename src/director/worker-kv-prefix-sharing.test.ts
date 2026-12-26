@@ -181,7 +181,7 @@ describe("Fleet / Nest / Zeus / Swarm KV prefix sharing & quota defaults", () =>
 	});
 
 	test("raised concurrency, dispatch, and turn defaults honor NAKATA_* and SVELKA_* overrides", () => {
-		expect(DEFAULT_SWARM_CONCURRENCY).toBe(6);
+		expect(DEFAULT_SWARM_CONCURRENCY).toBe(16);
 		expect(MAX_ZEUS_PER_DISPATCH).toBe(12);
 		expect(MAX_NEST_PER_DISPATCH).toBe(12);
 		expect(ZEUS_PROFILES.tester.maxTurns).toBe(20);

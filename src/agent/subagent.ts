@@ -63,6 +63,8 @@ export interface SpawnAgentArgs {
 	isolation?: "inline" | "background";
 	/** Optional model override for this sub-agent. */
 	model?: string;
+	/** Optional working-directory override (e.g., isolated git worktree for parallel Swarm writes). */
+	cwd?: string;
 }
 
 export interface ContinueAgentArgs {
@@ -314,7 +316,7 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 			permission: deps.permission
 				? {
 						config: deps.permission.config,
-						ctx: deps.permission.ctx,
+						ctx: { ...deps.permission.ctx, cwd: session.subCtx.cwd },
 						toolIsReadOnly: (name) =>
 							session.subRegistry.get(name)?.readOnly ?? false,
 						onAsk: deps.onAsk,
@@ -429,6 +431,7 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 		agentInstructions,
 		isolation,
 		model,
+		cwd,
 	}: SpawnAgentArgs): Promise<SpawnResult> {
 		if (!prompt.trim()) {
 			return { content: "sub-agent prompt is empty", isError: true };
@@ -457,7 +460,7 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 		const subCtx: ToolContext = {
 			// agent_1 repeats across runners; use a unique, continuation-stable scope.
 			taskSessionId: crypto.randomUUID(),
-			cwd: deps.baseCtx.cwd,
+			cwd: cwd ?? deps.baseCtx.cwd,
 			env: deps.baseCtx.env,
 			signal: AbortSignal.any([signal, deps.signal, deps.baseCtx.signal].filter(Boolean) as AbortSignal[]),
 			readFileState: new Map(),

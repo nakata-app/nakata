@@ -17,6 +17,8 @@ export interface SwarmIntelligenceInput {
 	organizationHistory?: readonly OrganizationOutcome[];
 	fullySequential?: boolean;
 	independentTasks?: boolean;
+	/** True when each write task runs in its own isolated git worktree, allowing parallel writers. */
+	parallelWrites?: boolean;
 }
 
 export interface SwarmIntelligencePlan {
@@ -30,6 +32,8 @@ export interface SwarmIntelligencePlan {
 	organization?: OrganizationPlan;
 	/** Dependency-free task shape may use full execution fan-out even when collaboration is staged. */
 	independentTasks?: boolean;
+	/** True when isolated git worktrees allow concurrent coding writers. */
+	parallelWrites?: boolean;
 }
 
 function band(taskCount: number): SwarmComplexity {
@@ -65,18 +69,23 @@ export function planSwarmIntelligence(input: SwarmIntelligenceInput): SwarmIntel
 	if (input.requestedWorkers !== undefined && (!Number.isInteger(input.requestedWorkers) || input.requestedWorkers < 1)) throw new Error("requestedWorkers must be a positive integer");
 
 	const readOnlyWorkers = input.taskCount - input.writeTaskCount;
-	const usefulParallelism = Math.max(input.writeTaskCount > 0 ? 1 : 0, readOnlyWorkers);
+	const usefulParallelism = input.parallelWrites
+		? input.taskCount
+		: Math.max(input.writeTaskCount > 0 ? 1 : 0, readOnlyWorkers);
 	const requested = input.requestedWorkers ?? usefulParallelism;
 	const workerCount = input.fullySequential ? 1 : Math.max(1, Math.min(input.taskCount, input.maxConcurrency, usefulParallelism, requested));
 	const complexity = band(input.taskCount);
 	const reasons = [
 		...(input.fullySequential ? ["fully sequential DAG: fan-out clamped to one worker"] : []),
+		...(input.parallelWrites && input.writeTaskCount > 0 ? ["worktree-isolated parallel writes enabled"] : []),
 		input.fullySequential
 			? `${input.taskCount} sequential task${input.taskCount === 1 ? "" : "s"}`
 			: input.independentTasks
 				? `${input.taskCount} dependency-free task${input.taskCount === 1 ? "" : "s"}`
 				: `${input.taskCount} dependency-aware task${input.taskCount === 1 ? "" : "s"}`,
-		`${readOnlyWorkers} parallel read-only / ${input.writeTaskCount} exclusive`,
+		input.parallelWrites
+			? `${readOnlyWorkers} parallel read-only / ${input.writeTaskCount} worktree-isolated write`
+			: `${readOnlyWorkers} parallel read-only / ${input.writeTaskCount} exclusive`,
 		`fan-out capped at ${workerCount} by useful parallelism and concurrency budget`,
 	];
 	const uncertainty = complexity === "simple" ? 0.15 : complexity === "moderate" ? 0.4 : complexity === "complex" ? 0.65 : 0.8;
@@ -98,5 +107,5 @@ export function planSwarmIntelligence(input: SwarmIntelligenceInput): SwarmIntel
 	});
 	reasons.push(`organization: ${organization.topology} (${organization.phases.join(" → ")})`);
 	if (organization.maxParticipants < workerCount) reasons.push(`organization participation cap: ${organization.maxParticipants}`);
-	return { complexity, workerCount, readOnlyWorkers, writeWorkers: input.writeTaskCount, reasons, organization, independentTasks: input.independentTasks === true };
+	return { complexity, workerCount, readOnlyWorkers, writeWorkers: input.writeTaskCount, reasons, organization, independentTasks: input.independentTasks === true, ...(input.parallelWrites ? { parallelWrites: true } : {}) };
 }
