@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resetCustomProvidersCacheForTest } from "../provider/custom-providers.ts";
+import { rememberContextWindow } from "./context-window.ts";
 import { runQuery } from "./query.ts";
 import { compact, estimateTokens, sanitizeToolPairs } from "./compaction.ts";
 import { compactAnchored } from "./compaction-enhanced.ts";
@@ -129,3 +131,98 @@ for (const anchored of [false, true]) {
 		expect(result).toEqual(sanitizeToolPairs(result));
 	});
 }
+
+test("runQuery preserves custom-provider compactThreshold and contextWindow when learnedContextWindow is large, and clamps when smaller", async () => {
+	const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+	const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+	const prevKey = process.env.TEST_PREFLIGHT_OR_KEY;
+	const largeModel = "orcache-preflight-large/deepseek-v4.1";
+	const smallModel = "orcache-preflight-small/deepseek-v4.1";
+	try {
+		writeFileSync(
+			join(home, "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					"orcache-preflight-large": {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_PREFLIGHT_OR_KEY",
+						stripPrefix: true,
+						contextWindow: 360_000,
+						compactThreshold: 280_000,
+						models: ["deepseek-v4.1"],
+					},
+					"orcache-preflight-small": {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_PREFLIGHT_OR_KEY",
+						stripPrefix: true,
+						contextWindow: 360_000,
+						compactThreshold: 280_000,
+						models: ["deepseek-v4.1"],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_PREFLIGHT_OR_KEY = "sk-test-preflight";
+		resetCustomProvidersCacheForTest();
+
+		// Large learned window (1M): ~160k-token history must NOT trigger 110k default compaction or 150k eviction
+		rememberContextWindow(largeModel, 1_000_000);
+		const largeFixture = fakeProvider();
+		for await (const _ of runQuery({
+			provider: largeFixture.provider,
+			model: largeModel,
+			systemPrompt: "test",
+			messages: history(360_000),
+			evolution: { home, cwd: home },
+			maxTokens: 100,
+			maxTurns: 1,
+			tools: [],
+			executeTool: async () => ({ content: "unused" }),
+			compact: { enabled: true, keepRecent: 2 },
+		})) {
+			/* consume stream */
+		}
+		expect(largeFixture.summaries).toHaveLength(0);
+		expect(largeFixture.requests).toHaveLength(1);
+		expect(
+			largeFixture.requests[0]!.messages.some(
+				(m) => m.type === "tool_result" && m.toolCallId === "old",
+			),
+		).toBe(true);
+
+		// Smaller learned window (64k): must still clamp both MAX_CTX and threshold safely
+		rememberContextWindow(smallModel, 64_000);
+		const smallFixture = fakeProvider();
+		for await (const _ of runQuery({
+			provider: smallFixture.provider,
+			model: smallModel,
+			systemPrompt: "test",
+			messages: history(220_000),
+			evolution: { home, cwd: home },
+			maxTokens: 100,
+			maxTurns: 1,
+			tools: [],
+			executeTool: async () => ({ content: "unused" }),
+			compact: { enabled: true, keepRecent: 2 },
+		})) {
+			/* consume stream */
+		}
+		expect(smallFixture.requests).toHaveLength(1);
+		expect(estimateTokens(smallFixture.requests[0]!.messages)).toBeLessThan(64_000);
+		expect(
+			smallFixture.requests[0]!.messages.some(
+				(m) => m.type === "tool_result" && m.toolCallId === "old",
+			),
+		).toBe(false);
+	} finally {
+		resetCustomProvidersCacheForTest();
+		if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+		else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+		if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+		else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+		if (prevKey === undefined) delete process.env.TEST_PREFLIGHT_OR_KEY;
+		else process.env.TEST_PREFLIGHT_OR_KEY = prevKey;
+	}
+});

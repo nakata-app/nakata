@@ -8,6 +8,7 @@ import { smallFastModel } from "../provider/index.ts";
 import { loadPreviousSummary, savePreviousSummary } from "../session/summary.ts";
 import { compact, fitContextBudget, shouldCompact } from "./compaction.ts";
 import { compactAnchored } from "./compaction-enhanced.ts";
+import { learnedContextWindow } from "./context-window.ts";
 import type { QueryOptions } from "./query.ts";
 import { loadTaskState, saveWorkState } from "./workstate.ts";
 
@@ -26,10 +27,14 @@ export async function precompactMessages(
 		const envWindow = Number(
 			process.env.NAKATA_CONTEXT_WINDOW_TOKENS ?? process.env.SVELKA_CONTEXT_WINDOW_TOKENS,
 		);
-		const MAX_CTX =
+		const configuredMaxCtx =
 			(Number.isFinite(envWindow) && envWindow > 0 ? envWindow : undefined) ??
 			matchCustomProvider(opts.model)?.config.contextWindow ??
 			150_000;
+		const MAX_CTX = Math.min(
+			configuredMaxCtx,
+			learnedContextWindow(opts.model) ?? Infinity,
+		);
 		const known = opts.compact.knownContextTokens;
 		if (known === undefined || known > MAX_CTX) {
 			try {

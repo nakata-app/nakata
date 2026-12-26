@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resetCustomProvidersCacheForTest } from "../provider/custom-providers.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
+import { rememberContextWindow } from "./context-window.ts";
 import type { RunAgentOptions } from "./engine.ts";
 import {
 	POST_TOOL_RECOVERY_PROMPT,
@@ -125,5 +130,90 @@ describe("engine-working-set", () => {
 		expect(prepared.providerMessages.length).toBe(4);
 		expect(prepared.providerMessages[2]?.type).toBe("tool_result");
 		expect(prepared.providerMessages[3]).toEqual({ type: "user", content: "steered note" });
+	});
+
+	test("prepareProviderWorkingSet honors custom-provider contextWindow above 150k and clamps to smaller learnedContextWindow", async () => {
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevKey = process.env.TEST_WS_OR_KEY;
+		const tempHome = mkdtempSync(join(tmpdir(), "nakata-ws-custom-"));
+		const wideModel = "ws-custom-wide/deepseek-v4.1";
+		const clampedModel = "ws-custom-clamped/deepseek-v4.1";
+		try {
+			writeFileSync(
+				join(tempHome, "custom-providers.json"),
+				JSON.stringify({
+					providers: {
+						"ws-custom-wide": {
+							baseUrl: "https://openrouter.ai/api/v1",
+							apiKeyEnv: "TEST_WS_OR_KEY",
+							stripPrefix: true,
+							contextWindow: 360_000,
+							models: ["deepseek-v4.1"],
+						},
+						"ws-custom-clamped": {
+							baseUrl: "https://openrouter.ai/api/v1",
+							apiKeyEnv: "TEST_WS_OR_KEY",
+							stripPrefix: true,
+							contextWindow: 360_000,
+							models: ["deepseek-v4.1"],
+						},
+					},
+				}),
+			);
+			process.env.NAKATA_RUNTIME_HOME = tempHome;
+			process.env.SVELKA_RUNTIME_HOME = tempHome;
+			process.env.TEST_WS_OR_KEY = "sk-test-ws";
+			resetCustomProvidersCacheForTest();
+
+			const largeMessages: ConversationMessage[] = [{ type: "user", content: "start" }];
+			for (let i = 0; i < 8; i++) {
+				largeMessages.push({
+					type: "assistant",
+					content: `turn ${i}`,
+					toolCalls: [{ id: `ws-${i}`, name: "Read", input: { path: `f${i}.ts` } }],
+				});
+				largeMessages.push({
+					type: "tool_result",
+					toolCallId: `ws-${i}`,
+					toolName: "Read",
+					content: `data-${i}-${"x".repeat(50_000)}`,
+				});
+			}
+
+			const runFor = async (model: string) =>
+				prepareProviderWorkingSet({
+					opts: makeBaseOpts({ model, maxTokens: 16_384, messages: largeMessages }),
+					messages: largeMessages.slice(),
+					guard: createTurnGuardState(16_384),
+					operationManager: new LocalToolOperationManager(),
+					deferredSteering: undefined,
+					deferredSystems: undefined,
+					lastInput: 100_000,
+					inputBudgetFinalizing: false,
+					wallClockFinalizing: false,
+					reconcileOnlyNextAttempt: false,
+					contextOverflowScale: 1,
+					workingSetSummaryPending: false,
+					workingSetSummaryDisabled: false,
+				});
+
+			const wide = await runFor(wideModel);
+			expect(wide.messages.length).toBe(largeMessages.length);
+			expect(wide.messages[0]?.content).toBe("start");
+
+			rememberContextWindow(clampedModel, 64_000);
+			const clamped = await runFor(clampedModel);
+			expect(clamped.messages[0]?.content).toContain("[Context budget:");
+		} finally {
+			resetCustomProvidersCacheForTest();
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevKey === undefined) delete process.env.TEST_WS_OR_KEY;
+			else process.env.TEST_WS_OR_KEY = prevKey;
+			rmSync(tempHome, { recursive: true, force: true });
+		}
 	});
 });

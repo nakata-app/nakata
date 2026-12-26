@@ -38,7 +38,7 @@ import type {
 	ToolDefinition,
 } from "../types/core.ts";
 import { StreamingText } from "../utils/streaming-text.ts";
-import { DEFAULT_THRESHOLD_TOKENS, shouldCompact } from "./compaction.ts";
+import { resolveCompactionThreshold, shouldCompact } from "./compaction.ts";
 import { compactAnchored } from "./compaction-enhanced.ts";
 import {
 	learnedContextWindow,
@@ -433,7 +433,11 @@ export async function* runQuery(
 				compact: {
 					...opts.compact,
 					thresholdTokens: Math.min(
-						opts.compact.thresholdTokens ?? DEFAULT_THRESHOLD_TOKENS,
+						opts.compact.thresholdTokens ??
+							resolveCompactionThreshold({
+								model: opts.model,
+								modelWindow: learnedWindow,
+							}),
 						Math.floor(learnedWindow * SUMMARIZE_AT_WINDOW_FRACTION),
 					),
 				},
