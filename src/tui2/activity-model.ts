@@ -99,6 +99,9 @@ function phaseTitle(
 }
 
 function publicTarget(rows: readonly TranscriptRow[]): string | undefined {
+	const isWireSend = rows.every(
+		(row) => row.name === "WireSend" || row.name === "mcp__wire__wire_send",
+	);
 	const values = rows
 		.map((row) => {
 			const line = row.preview?.trim().split("\n")[0] ?? "";
@@ -107,13 +110,14 @@ function publicTarget(rows: readonly TranscriptRow[]): string | undefined {
 		})
 		.filter(Boolean);
 	if (values.length === 0) return undefined;
-	if (values.length === 1) return values[0]!.slice(0, 96);
+	const cap = isWireSend ? Number.POSITIVE_INFINITY : 240;
+	if (values.length === 1) return values[0]!.slice(0, cap);
 	const paths = values.filter((value) => /[/.]/.test(value) && !/\s/.test(value));
 	if (paths.length === values.length) {
 		const parts = paths[0]!.split("/").filter(Boolean);
 		return parts.at(-2) ?? parts.at(-1);
 	}
-	if (new Set(values).size === 1) return values[0]!.slice(0, 96);
+	if (new Set(values).size === 1) return values[0]!.slice(0, cap);
 	return undefined;
 }
 

@@ -330,8 +330,8 @@ function renderGroupedActivityRow(
 		const rawOutput = (item.output ?? row.activityDetails?.at(-1)?.content ?? "").trim();
 		if (rawOutput && rawOutput !== "(no output)") {
 			out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-			const maxLines = item.status === "live" ? 6 : item.status === "error" ? 12 : 24;
-			for (const line of renderShellOutputLines(rawOutput, cardInnerW, theme, cardBg, false, item.status === "error", maxLines)) {
+			const maxLines = item.status === "live" ? 8 : undefined;
+			for (const line of renderShellOutputLines(rawOutput, cardInnerW, theme, cardBg, true, item.status === "error", maxLines)) {
 				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 			}
 		}
@@ -361,8 +361,22 @@ function renderGroupedActivityRow(
 		for (const tl of alignTitleRows(left, right, cardInnerW)) {
 			out.push(paintCardRow(tl, width, theme.canvasBg, cardBg, 2, rail));
 		}
-		if (m.name === "Bash" && item.status === "error" && item.output?.trim()) {
-			for (const line of renderShellOutputLines(item.output, cardInnerW, theme, cardBg, false, true, 3)) {
+		const isWireSend = m.name === "WireSend" || m.name === "mcp__wire__wire_send";
+		if (isWireSend && m.preview?.includes("\n")) {
+			const extraLines = m.preview.trim().split("\n").slice(1);
+			for (const extra of extraLines) {
+				if (!extra.trim()) {
+					out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
+					continue;
+				}
+				for (const wl of wrapLine(paintFg(extra, theme.textPrimary), Math.max(1, cardInnerW - 3))) {
+					out.push(paintCardRow(`   ${wl}`, width, theme.canvasBg, cardBg, 2, rail));
+				}
+			}
+		}
+		if (item.output?.trim() && item.output.trim() !== "(no output)" && !m.diff?.trim()) {
+			const maxLines = item.status === "live" ? 8 : undefined;
+			for (const line of renderShellOutputLines(item.output, cardInnerW, theme, cardBg, true, item.status === "error", maxLines)) {
 				out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 			}
 		}
@@ -394,7 +408,7 @@ function renderShellOutputLines(
 	maxLines?: number,
 ): string[] {
 	const raw = resolveTerminalCarriageReturns(output, false).trimEnd().split("\n");
-	const cap = maxLines ?? (expanded ? 36 : 8);
+	const cap = maxLines ?? (expanded ? Number.POSITIVE_INFINITY : 8);
 	const truncated = raw.length > cap;
 	const visible = truncated ? raw.slice(-cap) : raw;
 	const out: string[] = [];
@@ -455,7 +469,7 @@ function renderCodePreviewLines(
 	expanded: boolean,
 ): string[] {
 	const raw = output.replace(/\r\n/g, "\n").trimEnd().split("\n");
-	const cap = expanded ? 36 : 12;
+	const cap = expanded ? Number.POSITIVE_INFINITY : 12;
 	const visible = raw.slice(0, cap);
 	const out: string[] = [];
 	const gutterW = Math.max(3, String(visible.length).length + 1);
@@ -575,6 +589,17 @@ export function renderTui3ToolRow(
 		const cmdWrapped = wrapLine(paintFg(`$ ${target}`, theme.textPrimary), cardInnerW);
 		for (const cl of cmdWrapped) {
 			out.push(paintCardRow(cl, width, theme.canvasBg, cardBg, 2, rail));
+		}
+	} else if ((row.name === "WireSend" || row.name === "mcp__wire__wire_send") && row.preview?.includes("\n")) {
+		const extraLines = row.preview.trim().split("\n").slice(1);
+		for (const extra of extraLines) {
+			if (!extra.trim()) {
+				out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
+				continue;
+			}
+			for (const wl of wrapLine(paintFg(extra, theme.textPrimary), cardInnerW)) {
+				out.push(paintCardRow(wl, width, theme.canvasBg, cardBg, 2, rail));
+			}
 		}
 	}
 

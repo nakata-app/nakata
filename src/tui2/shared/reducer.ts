@@ -25,9 +25,9 @@ const PARTIAL_OUTPUT_DISPLAY_CAP = 8_000;
  * leave 100s of KB per Grep/Read card in React state and every status tick
  * re-walks them (spinner + elapsed both freeze).
  */
-export const DISPLAY_RESULT_CHARS = 48_000;
+export const DISPLAY_RESULT_CHARS = 200_000;
 export const TOOL_DIFF_INPUT_CHARS = 100_000;
-export const DISPLAY_STREAM_CHARS = 24_000;
+export const DISPLAY_STREAM_CHARS = 120_000;
 
 /** Concatenate a streamed delta onto an existing buffer without letting the
  *  intermediate string grow unbounded (O(N^2) copy guard). Only the tail that
@@ -200,7 +200,7 @@ function unescapeJsonFragment(raw: string): string {
 		.trim();
 }
 
-function clipHintValue(s: string, maxLen = 40): string {
+function clipHintValue(s: string, maxLen = 240): string {
 	const clean = s.replace(/\s+/g, " ").trim();
 	return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
@@ -224,13 +224,13 @@ export function humanArgHint(preview: string): string {
 				if (Array.isArray(v)) return `[${v.length} item${v.length === 1 ? "" : "s"}]`;
 				if (v !== null && typeof v === "object") return "{…}";
 				const s = typeof v === "string" ? v : JSON.stringify(v);
-				return clipHintValue(s, 40);
+				return clipHintValue(s);
 			};
 			for (const preferred of PREFERRED_PREVIEW_KEYS) {
 				if (!(preferred in obj)) continue;
 				const raw = obj[preferred];
 				if (typeof raw === "string" && raw.trim()) {
-					const val = clipHintValue(raw, 40);
+					const val = clipHintValue(raw);
 					if (val) return BARE_HINT_KEYS.test(preferred) ? val : `${preferred}: ${val}`;
 				}
 			}
@@ -246,14 +246,14 @@ export function humanArgHint(preview: string): string {
 				const prefRe = new RegExp(`"${preferred}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`);
 				const prefMatch = prefRe.exec(p);
 				if (prefMatch) {
-					const val = clipHintValue(unescapeJsonFragment(prefMatch[1] ?? ""), 40);
+					const val = clipHintValue(unescapeJsonFragment(prefMatch[1] ?? ""));
 					if (val) return BARE_HINT_KEYS.test(preferred) ? val : `${preferred}: ${val}`;
 				}
 			}
 			const strMatch = p.match(/^\{\s*"([^"\\]+)"\s*:\s*"((?:\\.|[^"\\])*)/);
 			if (strMatch) {
 				const k = strMatch[1]!;
-				const val = clipHintValue(unescapeJsonFragment(strMatch[2] ?? ""), 40);
+				const val = clipHintValue(unescapeJsonFragment(strMatch[2] ?? ""));
 				if (!val) return "";
 				return BARE_HINT_KEYS.test(k) ? val : `${k}: ${val}`;
 			}
@@ -405,11 +405,11 @@ export function toolPreview(name: string, input: unknown): string {
 		case "WireSend":
 		case "mcp__wire__wire_send": {
 			const to = str("to")?.trim() ?? "";
-			const msg = (str("message") ?? "").split("\n")[0]?.trim() ?? "";
+			const msg = (str("message") ?? "").trim();
 			const kind = str("msgType") ?? str("msg_type");
-			if (to && msg) return `${to} · ${clipHintValue(msg, 48)}`;
+			if (to && msg) return `${to} · ${msg}`;
 			if (to) return kind ? `${to} · ${kind}` : to;
-			return msg ? clipHintValue(msg, 48) : "";
+			return msg;
 		}
 		case "WireDiscover":
 		case "WireWhoami":

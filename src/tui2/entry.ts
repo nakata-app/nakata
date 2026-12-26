@@ -549,8 +549,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 
 	const turnState = createTurnState({
 		maxRows: resolveTranscriptWindow(process.env.SVELKA_TRANSCRIPT_WINDOW),
-		maxLiveTextBytes: 100_000,
-		maxTranscriptBytes: 1_000_000,
+		maxLiveTextBytes: 500_000,
+		maxTranscriptBytes: 5_000_000,
 	});
 	const prefs = createTuiPreferencesController({
 		themeResolver,
@@ -1567,7 +1567,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		if (busy && internalSystem) {
 			pendingSystemRef.current.push(text);
 			appendMessage(runTurnDeps.sessionRef.current, { type: "system", content: text });
-			turnState.apply({ type: "system", content: text.slice(0, 24_000), isError: false });
+			turnState.apply({ type: "system", content: text.slice(0, 120_000), isError: false });
 			steeringAcRef.current.abort();
 			requestRender();
 			return;
@@ -1780,7 +1780,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		busy = true;
 		turnStartMs = Date.now();
 		turnState.apply(internalSystem
-			? { type: "system", content: text.slice(0, 24_000), isError: false }
+			? { type: "system", content: text.slice(0, 120_000), isError: false }
 			: { type: "user", content: text, attachments });
 		requestRender();
 		void runTurn(

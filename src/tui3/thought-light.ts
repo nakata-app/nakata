@@ -217,7 +217,7 @@ export function renderTui3Thinking(
 				.filter((l) => l.length > 0)
 		: [];
 
-	const limit = live ? 6 : 40;
+	const limit = live ? 12 : Number.POSITIVE_INFINITY;
 	const clipped = rawLines.length > limit;
 	const visible = clipped ? rawLines.slice(-limit) : rawLines;
 

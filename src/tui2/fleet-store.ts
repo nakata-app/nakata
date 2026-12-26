@@ -36,7 +36,7 @@ export function sealFleetGroupText(g: FleetGroupView): string {
 		const icon =
 			w.phase === "error" ? "✗" : w.phase === "running" || w.phase === "start" ? "⚡" : "✓";
 		const parts = [`${icon} ${w.workerType}`];
-		if (w.task) parts.push(w.task.length > 44 ? `${w.task.slice(0, 43)}…` : w.task);
+		if (w.task) parts.push(w.task);
 		const meta: string[] = [];
 		if (w.elapsedMs !== undefined) {
 			const sec = Math.max(0, w.elapsedMs) / 1000;
@@ -46,13 +46,14 @@ export function sealFleetGroupText(g: FleetGroupView): string {
 		if (tot > 0) meta.push(`↓ ${tot >= 1000 ? `${(tot / 1000).toFixed(1)}k` : tot} tokens`);
 		if (meta.length > 0) parts.push(meta.join(" · "));
 		lines.push(`  ${parts.join("  ")}`);
-		const summary =
-			w.summary && w.phase !== "running" && w.phase !== "start"
-				? `${w.summary.length > 72 ? `${w.summary.slice(0, 71)}…` : w.summary}${
-						w.confidence !== null && w.confidence !== undefined ? ` (${w.confidence}%)` : ""
-					}`
-				: "";
-		if (summary) lines.push(`      ${summary}`);
+		if (w.summary && w.phase !== "running" && w.phase !== "start") {
+			const conf =
+				w.confidence !== null && w.confidence !== undefined ? ` (${w.confidence}%)` : "";
+			const summaryLines = `${w.summary.trimEnd()}${conf}`.split("\n");
+			for (const sl of summaryLines) {
+				lines.push(`      ${sl}`);
+			}
+		}
 	}
 	return lines.join("\n");
 }

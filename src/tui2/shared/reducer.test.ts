@@ -12,6 +12,7 @@ import {
 	appendTail,
 	applyEngineEvent,
 	coalescePendingEngineEvent,
+	DISPLAY_STREAM_CHARS,
 	persistedToDisplay,
 	toolDiff,
 } from "./reducer.ts";
@@ -422,33 +423,34 @@ describe("live/committed split", () => {
 describe("coalescePendingEngineEvent O(N^2) guard", () => {
 	it("caps the accumulated content when many deltas merge", () => {
 		const queue: EngineEvent[] = [];
-		// 1000 deltas of 30 chars = 30k accumulated; must not grow past budget.
-		for (let i = 0; i < 1000; i++) {
-			coalescePendingEngineEvent(queue, { type: "text", content: "x".repeat(30) });
+		const chunk = 200;
+		const count = Math.ceil((DISPLAY_STREAM_CHARS + 10_000) / chunk);
+		for (let i = 0; i < count; i++) {
+			coalescePendingEngineEvent(queue, { type: "text", content: "x".repeat(chunk) });
 		}
 		expect(queue).toHaveLength(1);
 		const content = queue[0].content ?? "";
-		expect(content.length).toBeLessThanOrEqual(24_000);
+		expect(content.length).toBeLessThanOrEqual(DISPLAY_STREAM_CHARS);
 	});
 
 	it("keeps the tail, not the head, when truncating", () => {
 		const queue: EngineEvent[] = [];
-		coalescePendingEngineEvent(queue, { type: "text", content: "A".repeat(20_000) });
-		coalescePendingEngineEvent(queue, { type: "text", content: "B".repeat(20_000) });
+		const halfPlus = Math.floor(DISPLAY_STREAM_CHARS * 0.75);
+		coalescePendingEngineEvent(queue, { type: "text", content: "A".repeat(halfPlus) });
+		coalescePendingEngineEvent(queue, { type: "text", content: "B".repeat(halfPlus) });
 		expect(queue).toHaveLength(1);
 		const content = queue[0].content ?? "";
-		expect(content.length).toBeLessThanOrEqual(24_000);
-		// 40k total, keep last 24k: 4k of A + all 20k of B. The newest deltas
-		// (B) fully survive; most of the oldest (A) are dropped.
-		expect(content.endsWith("B".repeat(20_000))).toBe(true);
-		expect(content.length).toBe(24_000);
+		expect(content.length).toBeLessThanOrEqual(DISPLAY_STREAM_CHARS);
+		expect(content.endsWith("B".repeat(halfPlus))).toBe(true);
+		expect(content.length).toBe(DISPLAY_STREAM_CHARS);
 	});
 
 	it("appendTail never exceeds the display budget", () => {
-		const a = "a".repeat(20_000);
-		const b = "b".repeat(20_000);
+		const halfPlus = Math.floor(DISPLAY_STREAM_CHARS * 0.75);
+		const a = "a".repeat(halfPlus);
+		const b = "b".repeat(halfPlus);
 		const merged = appendTail(a, b);
-		expect(merged.length).toBeLessThanOrEqual(24_000);
+		expect(merged.length).toBeLessThanOrEqual(DISPLAY_STREAM_CHARS);
 		expect(merged.endsWith(b)).toBe(true);
 	});
 });
