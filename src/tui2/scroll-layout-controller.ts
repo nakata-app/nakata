@@ -57,8 +57,12 @@ export function createScrollLayoutController(deps: ScrollLayoutControllerDeps) {
 		// old history, not new messages.
 		if (!deps.getShowAllTranscript()) {
 			const lift = clamped > 0;
-			deps.turnState.setShowAll(lift);
-			if (lift && wasFollowing) deps.setShowAllLiftPending(true);
+			const drag = deps.getMouseDrag();
+			const preserveShowAll = !lift && (drag.start !== null || drag.held !== null);
+			if (!preserveShowAll) {
+				deps.turnState.setShowAll(lift);
+				if (lift && wasFollowing) deps.setShowAllLiftPending(true);
+			}
 		}
 		if (clamped === 0) {
 			deps.setUnseenBaseline(null);
@@ -128,7 +132,12 @@ export function createScrollLayoutController(deps: ScrollLayoutControllerDeps) {
 		) {
 			scroll = anchoredScrollAfterLayout(scroll, prevLayout, layout);
 			deps.setTranscriptScrollValue(scroll);
-			if (!deps.getShowAllTranscript()) deps.turnState.setShowAll(scroll > 0);
+			if (!deps.getShowAllTranscript()) {
+				const d = deps.getMouseDrag();
+				if (scroll > 0 || (d.start === null && d.held === null)) {
+					deps.turnState.setShowAll(scroll > 0);
+				}
+			}
 		}
 		let drag = deps.getMouseDrag();
 		if ((drag.contentSpan || drag.held) && prevLayout) {

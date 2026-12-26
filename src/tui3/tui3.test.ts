@@ -3015,5 +3015,31 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(mixedPlain).toContain("fix the build");
 		expect(mixedPlain).not.toContain("<system-reminder>");
 		expect(mixedPlain).not.toContain("internal harness note");
+
+		const nestedCloseRow = makeRow({
+			id: "rem-3",
+			kind: "user",
+			steered: true,
+			content:
+				"<system-reminder>Background process bg_000t completed successfully after 0s.\nstdout:\nconst re = /</system-reminder>/;\nline 2\nline 3</system-reminder>",
+		});
+		const nestedPlain = renderTui3Row(nestedCloseRow, 100, theme, 0, 0, false)
+			.map((l) => stripVTControlCharacters(l))
+			.join("\n");
+		expect(nestedPlain).toContain("↳ reminder");
+		expect(nestedPlain).not.toContain("<system-reminder>");
+		expect(nestedPlain).not.toContain("line 3");
+
+		const unclosedRow = makeRow({
+			id: "rem-4",
+			kind: "system",
+			content: "<system-reminder>Background process bg_000u completed successfully after 0s.\nstdout:\nfile1\nfile2\nfile3",
+		});
+		const unclosedPlain = renderTui3Row(unclosedRow, 100, theme, 0, 0, false)
+			.map((l) => stripVTControlCharacters(l))
+			.join("\n");
+		expect(unclosedPlain).toContain("↳ reminder");
+		expect(unclosedPlain).toContain("(+4 lines)");
+		expect(unclosedPlain).not.toContain("file3");
 	});
 });

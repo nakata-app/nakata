@@ -72,6 +72,13 @@ describe("X10 mouse (Termius legacy encoding)", () => {
 		const [down] = parseMultipleKeypresses(INITIAL_STATE, x10(65, 5, 3));
 		expect(down[0]).toMatchObject({ kind: "mouse", action: "release", x10: true });
 	});
+
+	test("standard VT200/X10 button release (button 3) parses as release", () => {
+		const [rel] = parseMultipleKeypresses(INITIAL_STATE, x10(3, 12, 8));
+		expect(rel[0]).toMatchObject({ kind: "mouse", button: 3, action: "release", col: 12, row: 8, x10: true });
+		const [shiftRel] = parseMultipleKeypresses(INITIAL_STATE, x10(7, 12, 8));
+		expect(shiftRel[0]).toMatchObject({ kind: "mouse", button: 7, action: "release", x10: true });
+	});
 });
 
 describe("SGR horizontal wheel (button 66/67)", () => {

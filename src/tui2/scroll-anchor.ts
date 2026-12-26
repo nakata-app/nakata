@@ -55,6 +55,9 @@ export interface TranscriptScrollLayout {
 	scrolledBannerRows?: number;
 	/** Absolute display-line positions, ordered oldest first. */
 	rows?: readonly { id: string; start: number; height: number }[];
+	/** Lazy plain-text accessor for all rendered transcript display lines so
+	 *  multi-screen drag selections preserve lines that scrolled off the top. */
+	getContentPlainLines?: () => readonly string[];
 }
 
 /** Preserve the message being read when rows above it reflow or change height.

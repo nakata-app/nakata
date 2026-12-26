@@ -147,4 +147,26 @@ describe("createScrollLayoutController", () => {
 			ctl.dispose();
 		}
 	});
+
+	test("scrolling down to 0 during an active drag keeps showAll lifted so selection anchor does not break", () => {
+		const { ctl, state } = makeScrollHarness();
+		try {
+			ctl.setTranscriptScroll(15);
+			expect(state.showAllCalls).toEqual([true]);
+			state.mouseDrag = {
+				...initialMouseDragState(),
+				start: { row: 4, col: 1 },
+				pointer: { row: 22, col: 5 },
+				contentAnchor: { row: 40, col: 1 },
+				contentSpan: { from: 40, to: 55, fromCol: 1, toCol: 5 },
+				moved: true,
+			};
+			ctl.setTranscriptScroll(0);
+			expect(state.transcriptScroll).toBe(0);
+			// Must NOT call setShowAll(false) while drag is active.
+			expect(state.showAllCalls).toEqual([true]);
+		} finally {
+			ctl.dispose();
+		}
+	});
 });

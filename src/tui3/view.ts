@@ -448,11 +448,25 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		rowOffset += g.height;
 	}
 
+	let cachedContentPlainLines: string[] | null = null;
+	const getContentPlainLines = (): readonly string[] => {
+		if (cachedContentPlainLines) return cachedContentPlainLines;
+		const plain: string[] = [];
+		for (const chunk of orderedChunks) {
+			for (const line of chunk) {
+				plain.push(line.replace(/\x1b\[[0-9;:]*m/g, ""));
+			}
+		}
+		cachedContentPlainLines = plain;
+		return plain;
+	};
+
 	const anchoredScroll = view.onLayout?.({
 		maxScroll: reportedMax,
 		rows: geometry,
 		contentBias: headerHeight + wirePresenceLines.length + 2,
 		scrolledBannerRows: 1,
+		getContentPlainLines,
 	});
 	if (anchoredScroll !== undefined) {
 		manualScroll = Math.max(0, Math.min(anchoredScroll, reportedMax));

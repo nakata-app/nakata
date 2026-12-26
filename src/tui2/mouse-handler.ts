@@ -173,6 +173,12 @@ export interface MouseHandlerDeps {
 	 * the explicit `copy` mouse mode enables this; `full` no longer copies
 	 * on selection (native terminal selection is the copy path instead). */
 	copyOnSelect: boolean;
+	/** Optional lazy accessor for the full plain-text transcript lines and its
+	 *  content bias (`contentRow - contentBias` = 0-based line index). When a
+	 *  drag spans across scrolled-off rows, release copies from this full list
+	 *  instead of clipping to the current viewport. */
+	getTranscriptContentLines?: (() => readonly string[]) | null;
+	contentBias?: number;
 }
 
 export interface MouseHandlerResult {
@@ -255,10 +261,11 @@ export function handleMouseEvent(
 ): MouseHandlerResult {
 	const effects: MouseEffect[] = [];
 	const next: MouseDragState = { ...state };
-	// X10 (Termius) has no 'm' terminator: wheel-up (64) and left-release
-	// (64) share a code. Disambiguate by drag state: a release only matters
-	// while a drag is in progress; otherwise it is a wheel event.
-	if (mouse.x10 && mouse.action === "release" && !next.start) {
+	// X10 (Termius) has no 'm' terminator: wheel-up (64) and wheel-down (65)
+	// carry bit 0x40. Disambiguate by drag state: a release without a drag is a
+	// wheel event; standard X10 button-release (button=3, no 0x40 bit) is NOT a
+	// wheel event and falls through to finish an active drag (or no-op if idle).
+	if (mouse.x10 && mouse.action === "release" && (mouse.button & 0x40) !== 0 && !next.start) {
 		const wheelUp = (mouse.button & 0x43) === 0x40;
 		// One line per wheel tick: smooth, line-by-line scrolling (native-terminal
 		// behavior). Terminals already coalesce a fast flick into
@@ -316,7 +323,11 @@ export function handleMouseEvent(
 		const line = deps.plainLines[row - 1] ?? "";
 		return isWireTriggerClick(line, col);
 	};
-	if (deps.fullTracking && isLeft) {
+	const isX10ButtonRelease =
+		mouse.x10 === true &&
+		mouse.action === "release" &&
+		(mouse.button & 0x63) === 0x03;
+	if (deps.fullTracking && (isLeft || isX10ButtonRelease)) {
 		if (mouse.action === "press" && !isMotion) {
 			next.start = { row: mouse.row, col: mouse.col };
 			next.span = isChromePoint(mouse.row, mouse.col) ? null : selectionSpan(next.start, mouse);
@@ -388,14 +399,35 @@ export function handleMouseEvent(
 				// time and therefore dropped the copy whenever the transcript had
 				// scrolled or streamed during the drag — the "selection does not
 				// stick" symptom. WYSIWYG is the guarantee now.
+				const firstRow = deps.transcriptRows?.first ?? 1;
+				const lastRow = deps.transcriptRows?.last ?? deps.plainLines.length;
 				const span = content
-					? contentSpanToScreen(
-							content,
-							deps.scrollOffsetRows,
-							deps.transcriptRows?.first ?? 1,
-							deps.transcriptRows?.last ?? deps.plainLines.length,
-						)
+					? contentSpanToScreen(content, deps.scrollOffsetRows, firstRow, lastRow)
 					: selectionSpan(start, mouse);
+				if (
+					content &&
+					deps.getTranscriptContentLines &&
+					deps.contentBias !== undefined &&
+					(content.from - deps.scrollOffsetRows < firstRow ||
+						content.to - deps.scrollOffsetRows > lastRow)
+				) {
+					const allLines = deps.getTranscriptContentLines();
+					const fullSpan: SelectionSpan = {
+						from: content.from - deps.contentBias + 1,
+						to: content.to - deps.contentBias + 1,
+						...(content.fromCol !== undefined ? { fromCol: content.fromCol } : {}),
+						...(content.toCol !== undefined ? { toCol: content.toCol } : {}),
+					};
+					const text = copySelection(allLines, fullSpan);
+					if (text) {
+						effects.push({
+							type: "copy",
+							text,
+							...(span ?? { from: firstRow, to: lastRow }),
+						});
+						return { state: next, effects };
+					}
+				}
 				if (!span) return { state: next, effects };
 				const text = copySelection(deps.plainLines, span);
 				if (text) effects.push({ type: "copy", text, ...span });

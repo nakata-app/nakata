@@ -884,10 +884,13 @@ function parseKeypress(s: string = ''): ParsedKey | ParsedMouse {
         x10: true,
       }
     }
+    // Standard VT200/X10 button release uses low bits 0x03 without motion/wheel
+    // bits (button=3, or 7/11/19 with Shift/Meta/Ctrl modifiers).
+    const isX10ButtonRelease = (button & 0x63) === 0x03
     return {
       kind: 'mouse',
       button,
-      action: (button & 0x40) !== 0 ? 'release' : 'press',
+      action: isX10ButtonRelease || (button & 0x40) !== 0 ? 'release' : 'press',
       col: s.charCodeAt(4) - 32,
       row: s.charCodeAt(5) - 32,
       sequence: s,

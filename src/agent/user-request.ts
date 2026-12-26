@@ -41,6 +41,8 @@ export function userRequestText(text: string): string {
 }
 
 const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/gi;
+const LEADING_SYSTEM_REMINDER_RE = /^\s*<system-reminder>/i;
+const TRAILING_SYSTEM_REMINDER_CLOSE_RE = /<\/system-reminder>\s*$/i;
 const REMINDER_SUMMARY_CAP = 160;
 
 export interface UserDisplayText {
@@ -49,31 +51,8 @@ export interface UserDisplayText {
 	hiddenLines: number;
 }
 
-/**
- * Prepare a stored user/steered message for transcript rendering.
- * Strips harness-injected context blocks and embedded <system-reminder> tags.
- * When a message consists solely of <system-reminder> payload(s) (e.g. background
- * process exits or sub-agent completions), collapses it to a concise single-line
- * summary + hidden line count so it does not flood the transcript.
- */
-export function formatUserDisplayText(raw: string): UserDisplayText {
-	const base = userRequestText(raw);
-	SYSTEM_REMINDER_RE.lastIndex = 0;
-	if (!SYSTEM_REMINDER_RE.test(base)) {
-		return { isReminderOnly: false, text: base, hiddenLines: 0 };
-	}
-	const reminderChunks: string[] = [];
-	const outside = base
-		.replace(SYSTEM_REMINDER_RE, (_m, inner: string) => {
-			reminderChunks.push(inner);
-			return "";
-		})
-		.trim();
-	if (outside.length > 0) {
-		return { isReminderOnly: false, text: outside, hiddenLines: 0 };
-	}
-	const innerLines = reminderChunks
-		.join("\n")
+function summarizeReminderBody(innerText: string): UserDisplayText {
+	const innerLines = innerText
 		.split("\n")
 		.map((l) => l.trim())
 		.filter((l) => l.length > 0);
@@ -87,4 +66,50 @@ export function formatUserDisplayText(raw: string): UserDisplayText {
 		text: summary,
 		hiddenLines: Math.max(0, innerLines.length - 1),
 	};
+}
+
+/**
+ * Prepare a stored user/steered message for transcript rendering.
+ * Strips harness-injected context blocks and embedded <system-reminder> tags.
+ * When a message consists solely of <system-reminder> payload(s) (e.g. background
+ * process exits or sub-agent completions), collapses it to a concise single-line
+ * summary + hidden line count so it does not flood the transcript.
+ */
+export function formatUserDisplayText(raw: string): UserDisplayText {
+	const base = userRequestText(raw);
+	SYSTEM_REMINDER_RE.lastIndex = 0;
+	const hasClosed = SYSTEM_REMINDER_RE.test(base);
+	if (!hasClosed) {
+		// Handle truncated/unclosed leading <system-reminder> payloads (e.g. large
+		// background output clipped before the closing tag).
+		if (LEADING_SYSTEM_REMINDER_RE.test(base)) {
+			return summarizeReminderBody(base.replace(LEADING_SYSTEM_REMINDER_RE, ""));
+		}
+		return { isReminderOnly: false, text: base, hiddenLines: 0 };
+	}
+	const reminderChunks: string[] = [];
+	const outside = base
+		.replace(SYSTEM_REMINDER_RE, (_m, inner: string) => {
+			reminderChunks.push(inner);
+			return "";
+		})
+		.trim();
+	if (outside.length > 0) {
+		// If the message is a single outer <system-reminder>...</system-reminder>
+		// whose stdout literally contained "</system-reminder>", the non-greedy
+		// match stops early and leaves the remainder (ending in </system-reminder>)
+		// as `outside`. Detect that and fold the full outer payload cleanly.
+		if (
+			LEADING_SYSTEM_REMINDER_RE.test(base) &&
+			TRAILING_SYSTEM_REMINDER_CLOSE_RE.test(base) &&
+			/<\/system-reminder>/i.test(outside)
+		) {
+			const outerInner = base
+				.replace(LEADING_SYSTEM_REMINDER_RE, "")
+				.replace(TRAILING_SYSTEM_REMINDER_CLOSE_RE, "");
+			return summarizeReminderBody(outerInner);
+		}
+		return { isReminderOnly: false, text: outside, hiddenLines: 0 };
+	}
+	return summarizeReminderBody(reminderChunks.join("\n"));
 }

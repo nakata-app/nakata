@@ -211,7 +211,7 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 					),
 					1,
 					lastRenderedPlainLines.length,
-				) ?? (mouseDrag.contentSpan ? mouseDrag.span : null)
+				)
 			: mouseDrag.span;
 
 		const viewState = deps.buildDynamicViewState({

@@ -975,6 +975,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			overlayOpen: overlays.hasAnyOpen(),
 			fullTracking: usesNakataSelection(mouseMode),
 			copyOnSelect: mouseMode === "copy",
+			getTranscriptContentLines: lastScrollLayout?.getContentPlainLines ?? null,
+			contentBias: lastScrollLayout?.contentBias,
 		});
 		if (process.env.SVELKA_DEBUG_MOUSE === "1" && mouse.action === "press") {
 			try {

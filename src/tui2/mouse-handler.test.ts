@@ -465,6 +465,60 @@ describe("X10 wheel", () => {
 		const scroll = r.effects.find((e) => e.type === "scroll");
 		if (scroll?.type === "scroll") expect(scroll.delta).toBe(1);
 	});
+
+	test("X10 button-3 release finishes an active drag and copies in copy mode", () => {
+		const x10Btn3: Parameters<typeof handleMouseEvent>[1] = {
+			kind: "mouse",
+			button: 3,
+			action: "release",
+			row: 3,
+			col: 6,
+			sequence: "",
+			x10: true,
+		};
+		// Orphan button-3 release when idle must NOT scroll.
+		expect(handleMouseEvent(initialMouseDragState(), x10Btn3, deps(false, true, true)).effects).toEqual([]);
+
+		// Press -> drag -> X10 button-3 release copies the dragged span and holds it.
+		const d = deps(false, true, true);
+		let st = handleMouseEvent(initialMouseDragState(), { ...press(1, 1), x10: true }, d).state;
+		st = handleMouseEvent(st, { ...motion(2, 6), x10: true }, d).state;
+		const finished = handleMouseEvent(st, x10Btn3, d);
+		expect(finished.state.start).toBeNull();
+		expect(finished.state.held).toMatchObject({ from: 1, to: 2 });
+		const copy = finished.effects.find((e) => e.type === "copy");
+		expect(copy && "text" in copy ? copy.text : null).toBe("first message line\nsecond");
+	});
+
+	test("multi-screen drag scrolling down copies off-screen top lines via getTranscriptContentLines", () => {
+		const fullLines = Array.from({ length: 40 }, (_, i) => `line-${i + 1}`);
+		const contentBias = 3; // screen row 2 + offset 1 = content row 3 => line-1 (index 0)
+		// Press on screen row 2 at scrollOffsetRows=1 (contentRow=3 => line-1),
+		// then view scrolls down 20 rows (scrollOffsetRows=21) so line-1..20 are off-screen above.
+		const startDeps = {
+			width: 80,
+			plainLines: ["hdr", ...fullLines.slice(0, 10)],
+			scrollOffsetRows: 1,
+			transcriptRows: { first: 2, last: 11 },
+			overlayOpen: false,
+			fullTracking: true,
+			copyOnSelect: true,
+			getTranscriptContentLines: () => fullLines,
+			contentBias,
+		};
+		let st = handleMouseEvent(initialMouseDragState(), press(2, 1), startDeps).state;
+		const afterScrollDeps = {
+			...startDeps,
+			plainLines: ["hdr", ...fullLines.slice(20, 30)],
+			scrollOffsetRows: 21,
+		};
+		st = handleMouseEvent(st, motion(5, 7), afterScrollDeps).state;
+		const r = handleMouseEvent(st, release(5, 7), afterScrollDeps);
+		const copy = r.effects.find((e) => e.type === "copy");
+		expect(copy && "text" in copy ? copy.text.split("\n")[0] : null).toBe("line-1");
+		expect(copy && "text" in copy ? copy.text.split("\n").at(-1) : null).toBe("line-24");
+		expect(copy && "text" in copy ? copy.text.split("\n").length : 0).toBe(24);
+	});
 });
 
 describe("finished selection stays on its text (held)", () => {

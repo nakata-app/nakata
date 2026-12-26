@@ -243,6 +243,17 @@ function renderSystemRow(
 ): string[] {
 	const safe = sanitizeTranscriptText(row.content).trim();
 	if (!safe) return [];
+	const display = formatUserDisplayText(safe);
+	if (display.isReminderOnly) {
+		const badge =
+			display.hiddenLines > 0
+				? ` ${paintFg(`(+${display.hiddenLines} lines)`, theme.textDim)}`
+				: "";
+		const summary = `${paintFg("↳ reminder", theme.accentSecondary)} ${paintFg(display.text, theme.textMuted)}${badge}`;
+		return wrapLine(summary, Math.max(12, width - 7)).map((w, idx) =>
+			paintSurfaceBand(`${idx === 0 ? "     " : "       "}${w}`, width, theme.canvasBg),
+		);
+	}
 	if (safe.startsWith("[wire ")) {
 		const wireCard = renderWireSystemCard(safe, width, theme);
 		if (wireCard) return wireCard;
