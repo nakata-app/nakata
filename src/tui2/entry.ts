@@ -83,6 +83,7 @@ import {
 	wireListenerStatus,
 } from "../tools/wire-listener-singleton.ts";
 import { startLoraBridge } from "../voice/lora.ts";
+import { applyVoicePersona, createVoiceSpeaker } from "../voice/speak.ts";
 import { buildActivityStream } from "./activity-model.ts";
 import {
 	createAttachmentController,
@@ -433,7 +434,21 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 	// Live fleet/zeus/nest/agent progress cards, keyed by source.
 	const fleetStore = createFleetStore();
 	let fleetFocus: number | null = null;
-	const voiceOutRef: { current: boolean } = { current: false };
+	const kanyeBoot = process.env.SVELKA_VOICE_KANYE === "1";
+	const voiceOutRef: { current: boolean } = {
+		current: kanyeBoot || process.env.SVELKA_VOICE_REPLY === "1",
+	};
+	const voiceSpeaker = createVoiceSpeaker({
+		voice: kanyeBoot ? "kanye" : (process.env.SVELKA_TTS_VOICE_ID?.trim() || "kanye"),
+		onError: (err) => {
+			turnState.apply({
+				type: "system",
+				content: `Voice playback error: ${err.message}`,
+				isError: true,
+			});
+			requestRender();
+		},
+	});
 	let voiceInputEnabled = false;
 	let busy = false;
 	let loraBridge: ReturnType<typeof startLoraBridge> | null = null;
@@ -643,7 +658,10 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		isBusy: () => busy,
 		isPttBusy: () => pttCtl.isBusy(),
 		pttCancelRecording: () => pttCtl.cancel(),
-		abortTurn: () => turnAcRef.current?.abort(),
+		abortTurn: () => {
+			voiceSpeaker.stop();
+			turnAcRef.current?.abort();
+		},
 		turnState,
 		requestRender: () => requestRender(),
 	});
@@ -1176,7 +1194,11 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		sessionRef: { current: runtime.session },
 		modelRef: { current: runtime.model },
 		providerRef: { current: runtime.provider },
-		systemPromptRef: { current: runtime.systemPrompt },
+		systemPromptRef: {
+			current: kanyeBoot
+				? applyVoicePersona(runtime.systemPrompt, "kanye")
+				: runtime.systemPrompt,
+		},
 		keepaliveSnapshotRef,
 		turnAcRef,
 		pendingRef,
@@ -1194,7 +1216,10 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		},
 		voiceOutRef,
 		onPermission,
-		speakResponse: () => {},
+		speakResponse: (spokenText: string) => {
+			if (!voiceOutRef.current) return;
+			void voiceSpeaker.speak(spokenText);
+		},
 		isCommandAttempt: (text: string) => {
 			const trimmed = text.trim();
 			if (!trimmed.startsWith("/")) return false;
@@ -1689,6 +1714,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 				return;
 			}
 		}
+		if (!internalSystem) voiceSpeaker.stop();
 		// Slash commands: handle /preview before slash-dispatch so every submit
 		// path opens the live report panel instead of returning "Unknown command".
 		if (!internalSystem && reportPanel.command(text)) return;
@@ -1763,6 +1789,18 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 					loraPending = pending;
 				},
 				voiceOutRef,
+				setVoiceOutput: ({ enabled, voiceId, persona }) => {
+					voiceOutRef.current = enabled;
+					if (voiceId) voiceSpeaker.setVoice(voiceId);
+					runTurnDeps.systemPromptRef.current = applyVoicePersona(
+						runTurnDeps.systemPromptRef.current,
+						enabled ? (persona ?? null) : null,
+					);
+				},
+				stopVoicePlayback: () => voiceSpeaker.stop(),
+				speakVoiceGreeting: (greeting: string) => {
+					if (voiceOutRef.current) void voiceSpeaker.speak(greeting);
+				},
 				requestRender,
 			});
 			if (handled) return;
@@ -2294,7 +2332,10 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 	const stdinRouter = createStdinKeyRouter({
 		setInputFrame: frameCtl.setInputFrame,
 		isBusy: () => busy,
-		abortTurn: () => turnAcRef.current?.abort(),
+		abortTurn: () => {
+			voiceSpeaker.stop();
+			turnAcRef.current?.abort();
+		},
 		markActivity,
 		handleMouse,
 		handleVoiceKey: (key) =>
@@ -2324,6 +2365,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		} catch {
 			/* best-effort close metadata */
 		}
+		voiceSpeaker.stop();
 		loraBridge?.stop();
 		loraBridge = null;
 		process.off("unhandledRejection", onUnhandledRejection);

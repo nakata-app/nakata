@@ -71,15 +71,20 @@ export async function synthesize(
 	config: VoiceConfig,
 	signal?: AbortSignal,
 ): Promise<string> {
-	if (config.local) {
+	const useCustomHttp =
+		!!config.ttsUrl && !config.ttsUrl.startsWith("https://api.openai.com/");
+	if (config.local && !useCustomHttp) {
 		return synthesizeLocal(text, outPath, config, signal);
+	}
+	const headers: Record<string, string> = {
+		"Content-Type": "application/json",
+	};
+	if (config.apiKey) {
+		headers.Authorization = `Bearer ${config.apiKey}`;
 	}
 	const res = await fetch(config.ttsUrl, {
 		method: "POST",
-		headers: {
-			Authorization: `Bearer ${config.apiKey}`,
-			"Content-Type": "application/json",
-		},
+		headers,
 		body: JSON.stringify({
 			model: config.ttsModel,
 			input: text,

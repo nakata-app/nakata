@@ -5,7 +5,7 @@ export const voiceCommand: LocalCommand = {
 	type: "local",
 	name: "voice",
 	description:
-		"/voice: GPT Live terminal dictation + HTML/iPhone Lora bridge; /voice on|off; /voice status.",
+		"/voice: GPT Live dictation + NakataYe Kanye voice (/voice kanye | /voice output <voice>|off | /voice on|off).",
 	async execute(input) {
 		if (input.args[0] === "lora") {
 			return {
@@ -37,8 +37,9 @@ export const voiceCommand: LocalCommand = {
 					: "checked on use (SVELKA_LIVE_KEY / OPENAI_API_KEY / voice-commander env)"),
 			"  microphone: " + (c.inputDevice ? c.inputDevice : "system default device"),
 			"  local STT/wake-word input is retired; /listen and /wake point back to GPT Live voice.",
-			"  spoken replies in the HTML/iPhone experience are owned by GPT Live. /voice output is no longer a local-TTS switch.",
-			"  Enter sends the dictated draft; Esc cancels terminal recording/transcription.",
+			"  NakataYe (Kanye voice): /voice kanye enables Kanye West cloned spoken replies via local custom-tts-server (127.0.0.1:8885) + Ye persona + Space voice input. /voice kanye off or /voice off disables it.",
+			"  other custom voices: /voice output <voiceId> (e.g. /voice output sonji | /voice output kanye | /voice output off); /voice stop interrupts active playback.",
+			"  Enter sends the dictated draft; Esc cancels terminal recording/transcription and interrupts playback.",
 		];
 		return { content: lines.join("\n"), isError: false };
 	},

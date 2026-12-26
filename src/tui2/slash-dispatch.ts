@@ -23,6 +23,7 @@ import { loadSessionMeta } from "../session/meta.ts";
 import { appendMessage, listSessions, readSession } from "../session/store.ts";
 import { loadSkills } from "../skills/index.ts";
 import { type LoraResult, startLoraBridge } from "../voice/lora.ts";
+import { normalizeVoiceAlias, type VoicePersonaId } from "../voice/speak.ts";
 import { copyToClipboard } from "./clipboard.ts";
 import type { createLoopController } from "./loop-controller.ts";
 import type { ModelController } from "./model-controller.ts";
@@ -133,6 +134,13 @@ export interface SlashDispatchDeps {
 	setLoraBridge: (bridge: ReturnType<typeof startLoraBridge> | null) => void;
 	setLoraPending: (pending: LoraPendingState | null) => void;
 	voiceOutRef: { current: boolean };
+	setVoiceOutput?: (opts: {
+		enabled: boolean;
+		voiceId?: string;
+		persona?: VoicePersonaId | null;
+	}) => void;
+	stopVoicePlayback?: () => void;
+	speakVoiceGreeting?: (text: string) => void;
 	requestRender: () => void;
 }
 
@@ -720,8 +728,10 @@ export function dispatchTuiSlashCommand(text: string, deps: SlashDispatchDeps): 
 				currentBridge?.stop();
 				deps.setLoraBridge(null);
 				deps.setVoiceInputEnabled(false);
+				deps.stopVoicePlayback?.();
+				deps.setVoiceOutput?.({ enabled: false, persona: null });
 				deps.voiceOutRef.current = false;
-				turnState.apply({ type: "system", content: "GPT Live voice input and the HTML/iPhone Lora bridge are off.", isError: false });
+				turnState.apply({ type: "system", content: "Voice input, spoken replies, and the HTML/iPhone Lora bridge are off.", isError: false });
 			} else {
 				if (!currentBridge) {
 					deps.setLoraBridge(startLoraBridge({
@@ -761,10 +771,64 @@ export function dispatchTuiSlashCommand(text: string, deps: SlashDispatchDeps): 
 		return true;
 	}
 
-	if (name === "voice" && args[0] === "output") {
-		deps.voiceOutRef.current = false;
+	if (name === "voice" && args[0] && ["kanye", "ye", "nakataye", "claudeye"].includes(args[0].toLowerCase())) {
+		const turnOff = args[1]?.toLowerCase() === "off";
+		if (turnOff) {
+			deps.stopVoicePlayback?.();
+			deps.setVoiceOutput?.({ enabled: false, persona: null });
+			deps.voiceOutRef.current = false;
+			return emitSystem("NakataYe (Kanye voice) spoken replies are off.");
+		}
+		deps.pttCancelRecording();
+		deps.setVoiceOutput?.({ enabled: true, voiceId: "kanye", persona: "kanye" });
+		deps.voiceOutRef.current = true;
+		deps.setVoiceInputEnabled(true);
+		const currentBridge = deps.getLoraBridge();
+		if (!currentBridge) {
+			try {
+				deps.setLoraBridge(startLoraBridge({
+					available: () =>
+						!deps.isBusy() &&
+						!deps.isPttBusy() &&
+						!deps.getQuestion() &&
+						!deps.getPendingScheduleWhen() &&
+						!loopCtl.armedFlag(),
+					session: () => deps.sessionId(),
+					command: (promptText) => new Promise<LoraResult>((resolve) => {
+						deps.setLoraPending({ spoken: "", error: null, resolve });
+						deps.submit(
+							`Lora üzerinden sesli istek. Aynı oturum bağlamını kullan. Sonucu kısa söyle; kod bloklarını okuma. İstek:\n${promptText}`,
+						);
+					}),
+				}));
+			} catch {
+				// Lora bridge is optional when another session owns the port; Kanye TTS still works.
+			}
+		}
+		deps.speakVoiceGreeting?.("Yo, Nakata Ye is live. Talk to me.");
 		return emitSystem(
-			"Spoken replies are owned by GPT Live in the HTML/iPhone experience. Local terminal TTS is disabled for /voice.",
+			"NakataYe mode ON — Kanye voice replies active (127.0.0.1:8885). Press Space on an empty draft to talk, or type normally. Esc interrupts speech. Turn off: /voice kanye off or /voice off.",
+		);
+	}
+
+	if (name === "voice" && args[0] === "stop") {
+		deps.stopVoicePlayback?.();
+		return emitSystem("Stopped voice playback.");
+	}
+
+	if (name === "voice" && args[0] === "output") {
+		const arg = args[1]?.toLowerCase();
+		if (arg === "off") {
+			deps.stopVoicePlayback?.();
+			deps.setVoiceOutput?.({ enabled: false, persona: null });
+			deps.voiceOutRef.current = false;
+			return emitSystem("Spoken voice replies are off.");
+		}
+		const target = normalizeVoiceAlias(arg && arg !== "on" ? arg : "kanye");
+		deps.setVoiceOutput?.({ enabled: true, voiceId: target.voiceId, persona: target.persona });
+		deps.voiceOutRef.current = true;
+		return emitSystem(
+			`Spoken voice replies ON (voice: ${target.voiceId}${target.persona ? `, persona: ${target.persona}` : ""}). Turn off: /voice output off.`,
 		);
 	}
 
