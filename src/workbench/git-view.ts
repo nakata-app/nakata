@@ -99,14 +99,15 @@ export function gitLines(state: GitViewState): string[] {
 		const staged = status.files.filter((f) => f.staged);
 		const rest = status.files.filter((f) => !f.staged);
 		const ordered = [...staged, ...rest]; // staged first, like `git status`
-		ordered.slice(0, bodyHeight).forEach((file, index) => {
+		const visibleRows = Math.max(0, bodyHeight - (ordered.length > bodyHeight ? 1 : 0));
+		ordered.slice(0, visibleRows).forEach((file, index) => {
 			const focused = index === state.focusFile;
 			const caret = focused ? paintBold("› ", C.focus) : "  ";
 			const name = padEndVisible(file.path, inner - 4);
 			lines.push(`${caret}${fileBadge(file)} ${name}`);
 		});
-		if (ordered.length > bodyHeight) {
-			lines.push(paint(`  … ${ordered.length - bodyHeight} more`, C.dim));
+		if (ordered.length > visibleRows) {
+			lines.push(paint(`  … ${ordered.length - visibleRows} more`, C.dim));
 		}
 	}
 

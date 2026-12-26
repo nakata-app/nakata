@@ -179,6 +179,17 @@ function appendCrontabEntry(
 		encoding: "utf8",
 		timeout: 5_000,
 	});
+	if (readResult.status !== 0) {
+		const stderr = String(readResult.stderr ?? "").trim();
+		// A missing crontab is fine ("no crontab for <user>"). Any other failure
+		// must not silently become an empty base that overwrites the user's entries.
+		if (!/no crontab/i.test(stderr)) {
+			return {
+				ok: false,
+				error: stderr || `crontab -l exited with status ${readResult.status}`,
+			};
+		}
+	}
 	const existing = readResult.status === 0 ? readResult.stdout : "";
 	const newLine = `${cron} ${command}`;
 	if (existing.split("\n").some((line) => line.trim() === newLine.trim())) {

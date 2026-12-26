@@ -380,8 +380,21 @@ export const skillsCommand: LocalCommand = {
 				return { content: `Invalid scope "${scope}".`, isError: true };
 			}
 			const isUserFile = existsSync(target.file);
+			let userText = "";
+			if (isUserFile) {
+				try {
+					userText = readFileSync(target.file, "utf8");
+				} catch (error) {
+					return {
+						content: `Failed to read skill "${clean}": ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+						isError: true,
+					};
+				}
+			}
 			const base = isUserFile
-				? readFileSync(target.file, "utf8")
+				? userText
 				: existing && existing.embeddedBody !== undefined
 					? `---\nname: ${clean}\ndescription: ${description}\n---\n${skillBody(existing)}`
 					: `---\nname: ${clean}\ndescription: ${description}\n---\n`;

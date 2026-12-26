@@ -69,6 +69,18 @@ describe("gitLines", () => {
 		expect(out).toContain("1 staged");
 	});
 
+	test("overflowing file list never exceeds the allocated height", () => {
+		const files = Array.from({ length: 30 }, (_, i) => ({
+			path: `file-${i}.ts`,
+			code: " M",
+			staged: false,
+			unstaged: true,
+		}));
+		const out = gitLines(state({ ...dirtyStatus(), files }, { height: 10 }));
+		expect(out.length).toBeLessThanOrEqual(10);
+		expect(out.map(strip).join("\n")).toContain("more");
+	});
+
 	test("every rendered line stays within the given VISIBLE width", () => {
 		// Measure the same way the renderer does (ansiVisibleWidth), since some
 		// glyphs (arrows, ellipsis) are not one JS char per visible cell.

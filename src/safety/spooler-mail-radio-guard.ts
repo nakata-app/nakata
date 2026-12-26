@@ -127,9 +127,9 @@ export function evaluateSpoolerMailAndRadioSafety(call: Call): Verdict {
 			const get = (...keys: string[]) => entries.find(([k]) => keys.includes(k))?.[1];
 			const exe = get("executable");
 			const argv = get("argv", "args", "arguments");
-			if (typeof exe === "string" && Array.isArray(argv) && argv.every(v => typeof v === "string")) inspect([exe, ...argv], call, 0);
+			if (typeof exe === "string" && Array.isArray(argv) && argv.every(v => typeof v === "string")) inspect([exe, ...argv], call, depth + 1);
 			if (named && !Array.isArray(obj)) {
-				if (/^(?:sendmail|msmtp|swaks|ssmtp|airmon-ng)$/.test(named)) inspect([named], call, 0);
+				if (/^(?:sendmail|msmtp|swaks|ssmtp|airmon-ng)$/.test(named)) inspect([named], call, depth + 1);
 				if (named === "lpadmin" && get("ppd", "ppdfile", "interface", "filter") !== undefined) deny("spooler PPD administration");
 				if (named === "cupsctl" && get("remoteadmin") === true) deny("remote spooler administration");
 				if (/^mailx?$/.test(named) && get("subject") !== undefined || named === "mutt" && get("attachment", "attachments") !== undefined) deny("outbound mail transfer");
@@ -137,8 +137,8 @@ export function evaluateSpoolerMailAndRadioSafety(call: Call): Verdict {
 			}
 			if (Array.isArray(obj) && (cmdKey.test(key) || depth === 0 && exec) && entries.every(([, v]) => typeof v === "string")) {
 				const words = entries.map(([, v]) => v as string);
-				inspect(words, call, 0);
-				if (named) inspect([named, ...words], call, 0);
+				inspect(words, call, depth + 1);
+				if (named) inspect([named, ...words], call, depth + 1);
 			}
 			for (const [k, v] of entries) walk(v, Array.isArray(obj) ? key : k, depth + 1);
 			active.delete(obj);
