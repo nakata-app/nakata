@@ -439,7 +439,9 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 		const subTools = subRegistry.toDefinitions();
 		let systemPrompt = await deps.buildSystemPrompt(subTools);
 		if (agentInstructions) {
-			systemPrompt = `${agentInstructions}\n\n---\n\n${systemPrompt}`;
+			// Append per-agent instructions AFTER the shared base system prompt so
+			// concurrent Swarm/sub-agent workers keep an identical base KV prefix.
+			systemPrompt = `${systemPrompt}\n\n---\n\n${agentInstructions}`;
 		}
 
 		// Fresh sub-context: inherit cwd/env + signal, fresh readFileState, and NO

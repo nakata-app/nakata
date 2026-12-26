@@ -4,7 +4,7 @@ import type { LLMProvider } from "../provider/provider.ts";
 import type { ToolContext } from "./types.ts";
 import { zeusTool } from "./zeus.ts";
 import { makeDispatchZeus } from "../director/zeus.ts";
-import { ZEUS_READONLY_PROFILE_NAMES } from "../director/profiles.ts";
+import { MAX_ZEUS_PER_DISPATCH, ZEUS_READONLY_PROFILE_NAMES } from "../director/profiles.ts";
 
 const provider = {
 	type: "openai",
@@ -68,7 +68,7 @@ test("Zeus dispatch rejects fan-out above the shared concurrency budget", async 
 		baseRegistry: buildRegistry(),
 		baseCtx: { cwd: process.cwd(), env: {}, readFileState: new Map() } as ToolContext,
 	});
-	const tasks = Array.from({ length: 9 }, (_, i) => ({ type: "scout", task: `probe ${i}` }));
+	const tasks = Array.from({ length: MAX_ZEUS_PER_DISPATCH + 1 }, (_, i) => ({ type: "scout", task: `probe ${i}` }));
 	const result = await dispatch(tasks);
 	expect(result.isError).toBe(true);
 	expect(result.content).toContain("too many Zeus tasks");

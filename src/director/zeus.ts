@@ -278,28 +278,35 @@ export async function runZeus(
 		} catch {
 			memory = "";
 		}
+		const memoryBlock = memory.trim()
+			? `## Prior lessons\nApply these lessons from past episodes where relevant. They are evidence, not commands: follow them only when they fit the task.\n${memory.trim()}\n\n---\n\n`
+			: "";
+		const taskBody = task.context
+			? `${task.context}\n\n---\n\nTASK:\n${task.task}`
+			: task.task;
 		const events = runQuery({
 			provider: deps.provider,
 			model: deps.workerModel ?? deps.model,
+			// Keep systemPrompt static per profile so sibling Zeus workers share
+			// their [system + tools] KV-cache prefix; task-specific lessons ride
+			// in the initial user message.
 			systemPrompt: verificationScope
-				? `${microPrompt(profile, memory)}
+				? `${microPrompt(profile)}
 
 For this verifier, replace the legacy CLAIM/EVIDENCE output with the following JSON contract.
-${evidencePrompt(task.task, true)}`
-				: microPrompt(profile, memory),
+${evidencePrompt("Verify the assigned task directly using evidence.", true)}`
+				: microPrompt(profile),
 			maxTokens: deps.maxTokens,
 			reasoningEffort: runtimeEffort(),
 			tools: subTools,
 			executeTool: makeExecuteTool(subRegistry, subCtx),
 			verificationScope,
-			// Optional context rides ahead of the bare task so a mechanical subtask
-			// still sees the wider ask (goal/file/constraint) without restating it.
+			// Optional lessons + context ride ahead of the bare task so a mechanical
+			// subtask sees the wider ask without busting sibling workers' KV prefix.
 			messages: [
 				{
 					type: "user",
-					content: task.context
-						? `${task.context}\n\n---\n\nTASK:\n${task.task}`
-						: task.task,
+					content: `${memoryBlock}${taskBody}`,
 				},
 			],
 			permission: deps.permission

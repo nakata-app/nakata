@@ -4,6 +4,7 @@ import type { LLMProvider } from "../provider/provider.ts";
 import type { CompletionRequest } from "../types/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
 import type { ToolContext } from "../tools/types.ts";
+import { ZEUS_PROFILES } from "./profiles.ts";
 import { runZeus } from "./zeus.ts";
 
 function makeReadOnlyRegistry(): ToolRegistry {
@@ -91,7 +92,8 @@ describe("Zeus turn-budget finalization & doom-loop recovery", () => {
 		expect(events.some((e) => e.type === "text" && e.content === "Final synthesized answer.")).toBe(true);
 	});
 
-	test("runZeus scout synthesizes a clean final report instead of hitting max turns (20) exceeded", async () => {
+	test("runZeus scout synthesizes a clean final report instead of hitting max turns exceeded", async () => {
+		const scoutMaxTurns = ZEUS_PROFILES.scout.maxTurns;
 		let callIdx = 0;
 		let sawWarning = false;
 		let sawFinalTurn = false;
@@ -104,7 +106,7 @@ describe("Zeus turn-budget finalization & doom-loop recovery", () => {
 				for (const m of req.messages) {
 					if (m.type === "system" && typeof m.content === "string") {
 						if (m.content.includes("Turn budget warning: 2 turns left")) sawWarning = true;
-						if (m.content.includes("Final turn (20/20)")) sawFinalTurn = true;
+						if (m.content.includes(`Final turn (${scoutMaxTurns}/${scoutMaxTurns})`)) sawFinalTurn = true;
 					}
 				}
 				const toolsDisabled = !req.tools || req.tools.length === 0 || req.toolChoice === "none";
@@ -157,7 +159,7 @@ describe("Zeus turn-budget finalization & doom-loop recovery", () => {
 			},
 		);
 
-		expect(callIdx).toBe(20);
+		expect(callIdx).toBe(scoutMaxTurns);
 		expect(sawWarning).toBe(true);
 		expect(sawFinalTurn).toBe(true);
 		expect(result.isError).toBe(false);

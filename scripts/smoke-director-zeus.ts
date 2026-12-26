@@ -8,6 +8,7 @@
 import { buildRegistry } from "../src/cli/registry-setup.ts";
 import {
 	isZeusProfileName,
+	MAX_ZEUS_PER_DISPATCH,
 	ZEUS_PROFILE_NAMES,
 	ZEUS_PROFILES,
 } from "../src/director/profiles.ts";
@@ -385,7 +386,19 @@ async function main(): Promise<void> {
 		const r = await dispatch([{ type: "reader", task: "a" }, { type: "searcher", task: "b" }]);
 		check("dispatch: aggregates 2 workers", !r.isError && r.content.includes("Dispatched 2 Zeus") && r.content.includes("reader") && r.content.includes("searcher"));
 		check("dispatch: empty → error", Boolean((await dispatch([])).isError));
-		check("dispatch: >8 tasks → error (cap)", Boolean((await dispatch(Array.from({ length: 9 }, () => ({ type: "reader", task: "x" })))).isError));
+		check(
+			`dispatch: >${MAX_ZEUS_PER_DISPATCH} tasks → error (cap)`,
+			Boolean(
+				(
+					await dispatch(
+						Array.from({ length: MAX_ZEUS_PER_DISPATCH + 1 }, () => ({
+							type: "reader",
+							task: "x",
+						})),
+					)
+				).isError,
+			),
+		);
 	}
 	{
 		const prompt = "SECRET REVIEWER INSTRUCTIONS MUST NOT REACH THE TUI";

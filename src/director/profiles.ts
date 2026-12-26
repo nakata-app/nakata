@@ -57,14 +57,14 @@ export interface NestProfile {
 // conclude, and hitting the cap mid-search produced "max turns exceeded" with
 // 0% confidence instead of a report.
 export const ZEUS_PROFILES: Record<ZeusProfileName, ZeusProfile> = {
-	scout: { name: "scout", tools: ["Grep", "Glob", "Read"], maxTurns: 20 },
-	reader: { name: "reader", tools: ["Read", "Glob"], maxTurns: 25 },
-	searcher: { name: "searcher", tools: ["Grep", "Glob"], maxTurns: 25 },
-	tester: { name: "tester", tools: ["Bash"], maxTurns: 10 },
-	linter: { name: "linter", tools: ["Bash"], maxTurns: 6 },
-	webscout: { name: "webscout", tools: ["WebSearch", "WebFetch"], maxTurns: 15 },
-	verifier: { name: "verifier", tools: ["Read", "Bash"], maxTurns: 12 },
-	reviewer: { name: "reviewer", tools: ["Read", "Grep"], maxTurns: 12 },
+	scout: { name: "scout", tools: ["Grep", "Glob", "Read"], maxTurns: 30 },
+	reader: { name: "reader", tools: ["Read", "Glob"], maxTurns: 35 },
+	searcher: { name: "searcher", tools: ["Grep", "Glob"], maxTurns: 35 },
+	tester: { name: "tester", tools: ["Bash"], maxTurns: 20 },
+	linter: { name: "linter", tools: ["Bash"], maxTurns: 12 },
+	webscout: { name: "webscout", tools: ["WebSearch", "WebFetch"], maxTurns: 25 },
+	verifier: { name: "verifier", tools: ["Read", "Bash"], maxTurns: 24 },
+	reviewer: { name: "reviewer", tools: ["Read", "Grep"], maxTurns: 24 },
 	// Legacy/internal mutation profile. It is deliberately excluded from
 	// ZEUS_READONLY_PROFILE_NAMES, Fleet, Workflow, and public Zeus dispatch.
 	// Durable mutations belong to SwarmStart, which serializes writes and inserts
@@ -73,7 +73,7 @@ export const ZEUS_PROFILES: Record<ZeusProfileName, ZeusProfile> = {
 	editor: {
 		name: "editor",
 		tools: ["Glob", "Grep", "Read", "Bash", "Write", "Edit", "MultiEdit"],
-		maxTurns: 20,
+		maxTurns: 30,
 	},
 };
 
@@ -91,28 +91,28 @@ export const NEST_PROFILES: Record<NestProfileName, NestProfile> = {
 	"nest-scout": {
 		name: "nest-scout",
 		tools: ["Grep", "Glob", "Read", "Nest"],
-		maxTurns: 20,
+		maxTurns: 30,
 	},
 	"nest-reader": {
 		name: "nest-reader",
 		tools: ["Read", "Glob", "Nest"],
-		maxTurns: 25,
+		maxTurns: 35,
 	},
 	"nest-searcher": {
 		name: "nest-searcher",
 		tools: ["Grep", "Glob", "Nest"],
-		maxTurns: 25,
+		maxTurns: 35,
 	},
-	"nest-tester": { name: "nest-tester", tools: ["Bash", "Nest"], maxTurns: 10 },
+	"nest-tester": { name: "nest-tester", tools: ["Bash", "Nest"], maxTurns: 20 },
 	"nest-verifier": {
 		name: "nest-verifier",
 		tools: ["Read", "Bash", "Nest"],
-		maxTurns: 12,
+		maxTurns: 24,
 	},
 	"nest-reviewer": {
 		name: "nest-reviewer",
 		tools: ["Read", "Grep", "Nest"],
-		maxTurns: 12,
+		maxTurns: 24,
 	},
 };
 
@@ -125,13 +125,13 @@ export const NEST_PROFILE_NAMES = Object.keys(
  * source of truth: the Zeus dispatcher enforces it, and the workflow brief
  * quotes it, so the two can never drift apart.
  */
-export const MAX_ZEUS_PER_DISPATCH = 8;
+export const MAX_ZEUS_PER_DISPATCH = 12;
 
 /**
  * Max children per Nest dispatch (per worker), a cost/runaway guard.
  * Workers at each node may fan out up to this many children.
  */
-export const MAX_NEST_PER_DISPATCH = 8;
+export const MAX_NEST_PER_DISPATCH = 12;
 
 /**
  * Maximum nesting depth for Nest workers. Depth 0 = Director's call,

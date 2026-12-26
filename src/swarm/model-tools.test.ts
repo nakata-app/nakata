@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { swarmStartTool } from "../tools/swarm.ts";
 import { swarmStatusTool, swarmCancelTool } from "../tools/swarm-control.ts";
+import { DEFAULT_SWARM_CONCURRENCY } from "./concurrency.ts";
 import { drainSwarmNotifications, waitForSwarmNotifications, swarmStatus, cancelSessionSwarms } from "./runtime.ts";
 import type { ToolContext } from "../tools/types.ts";
 import { buildRegistry } from "../cli/registry-setup.ts";
@@ -11,7 +12,7 @@ import { runAgent } from "../agent/engine.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { observedFixtureEvidence } from "../agent/verification-test-fixture.ts";
 
-const tasks = (write = false) => Array.from({ length: 5 }, (_, i) => ({ title: `task ${i}`, prompt: `Inspect part ${i}`, success: "Report evidence", readOnly: !write }));
+const tasks = (write = false, count = 5) => Array.from({ length: count }, (_, i) => ({ title: `task ${i}`, prompt: `Inspect part ${i}`, success: "Report evidence", readOnly: !write }));
 function context(): ToolContext {
 	return { cwd: mkdtempSync(join(tmpdir(), "svelka-model-swarm-")), env: {}, readFileState: new Map(), swarmSessionId: "parent" };
 }
@@ -39,11 +40,11 @@ test("bounded parallel reads retain context, results and session ownership", asy
 		return { content: 'Evidence collected\nSVELKA_EVIDENCE: {"summary":"collected","claims":[{"claim":"part inspected","evidence":["direct inspection"]}],"verification":["inspection"],"uncertainties":[]}' };
 	};
 	try {
-		const result = await swarmStartTool.execute({ tasks: tasks() }, ctx);
+		const result = await swarmStartTool.execute({ tasks: tasks(false, DEFAULT_SWARM_CONCURRENCY + 2) }, ctx);
 		expect(result.isError).not.toBe(true);
 		const id = JSON.parse(result.content).runId;
 		const status = await finish(ctx, id);
-		expect(peak).toBeGreaterThan(1); expect(peak).toBeLessThanOrEqual(3);
+		expect(peak).toBeGreaterThan(1); expect(peak).toBeLessThanOrEqual(DEFAULT_SWARM_CONCURRENCY);
 		expect(status.status).toBe("completed"); expect(status.tasks.every(t => t.result?.includes("Evidence collected"))).toBe(true);
 		expect((await swarmStatusTool.execute({ runId: id }, { ...ctx, swarmSessionId: "other" })).isError).toBe(true);
 		expect((await swarmStatusTool.execute({ runId: "../outside" }, ctx)).isError).toBe(true);

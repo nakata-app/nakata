@@ -1,7 +1,7 @@
-const DEFAULT_AGENT_MAX_TURNS = 40;
+const DEFAULT_AGENT_MAX_TURNS = 60;
 
 export function resolveAgentMaxTurns(env: NodeJS.ProcessEnv = process.env): number {
-	const raw = Number(env.SVELKA_AGENT_MAX_TURNS);
+	const raw = Number(env.NAKATA_AGENT_MAX_TURNS ?? env.SVELKA_AGENT_MAX_TURNS);
 	if (Number.isFinite(raw) && raw >= 1) return Math.floor(raw);
 	return DEFAULT_AGENT_MAX_TURNS;
 }

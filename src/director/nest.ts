@@ -79,7 +79,7 @@ export const NEST_PROFILE_TIMEOUT_MULTIPLIER: Record<string, number> = {
  * >=5s so a typo cannot disable the watchdog.
  */
 export function nestProfileTimeoutMs(profileName: string, env: NodeJS.ProcessEnv = process.env): number {
-	const raw = env.SVELKA_NEST_WORKER_TIMEOUT_MS?.trim();
+	const raw = (env.NAKATA_NEST_WORKER_TIMEOUT_MS ?? env.SVELKA_NEST_WORKER_TIMEOUT_MS)?.trim();
 	if (raw && Number.isFinite(Number(raw)) && Number(raw) >= 5_000) return Math.floor(Number(raw));
 	return DEFAULT_NEST_WORKER_TIMEOUT_MS * (NEST_PROFILE_TIMEOUT_MULTIPLIER[profileName] ?? 1);
 }
@@ -106,13 +106,36 @@ export interface DispatchNestDeps {
 }
 
 export function nestTotalBudget(env: NodeJS.ProcessEnv = process.env): number {
-	const raw = Number(env.SVELKA_NEST_TOTAL_BUDGET);
+	const raw = Number(env.NAKATA_NEST_TOTAL_BUDGET ?? env.SVELKA_NEST_TOTAL_BUDGET);
 	return Number.isInteger(raw) && raw >= 1 ? Math.min(raw, 256) : 64;
 }
 
-function nestConcurrency(env: NodeJS.ProcessEnv = process.env): number {
-	const raw = Number(env.SVELKA_NEST_CONCURRENCY);
-	return Number.isInteger(raw) && raw >= 1 ? Math.min(raw, MAX_NEST_PER_DISPATCH) : 3;
+export function nestConcurrency(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = Number(env.NAKATA_NEST_CONCURRENCY ?? env.SVELKA_NEST_CONCURRENCY);
+	return Number.isInteger(raw) && raw >= 1 ? Math.min(raw, MAX_NEST_PER_DISPATCH) : 6;
+}
+
+/** Static per-(maxTurns, depth, maxDepth) system prompt so sibling Nest workers share KV prefix. */
+export function nestWorkerSystemPrompt(maxTurns: number, depth: number, maxDepth: number): string {
+	const nestAvailable = depth < maxDepth;
+	const nestInstructions = nestAvailable
+		? `When the task has sub-problems that can be solved independently, use the Nest tool to spawn parallel child workers. Each child gets a fresh context with only its subtask.`
+		: `You are at maximum depth (${depth}/${maxDepth}). Do not use the Nest tool.`;
+
+	return `You are a recursive analysis worker at depth ${depth}/${maxDepth}. Complete the assigned task using only the tools provided. Do not converse, do not ask questions. Never modify files. Never call Agent or Zeus.
+
+${nestInstructions}
+
+Return YOUR OWN findings (not children's) in exactly this evidence format:
+SUMMARY: <1-2 sentence result>
+CONFIDENCE: <0-100>
+CLAIM: <one factual statement>
+EVIDENCE: <path:line OR command/tool output OR not_found>
+CONTRADICTIONS: <none OR concrete conflict>
+FINDINGS: <short notes that are not unsupported claims>
+
+Every CLAIM must be immediately followed by concrete EVIDENCE. If something was not verified, keep it out of CLAIM and lower confidence.
+Children's results will be attached below your findings automatically. Max ${maxTurns} turns.`;
 }
 
 export function nestMicroPrompt(task: string, maxTurns: number, depth: number, maxDepth: number): string {
@@ -233,10 +256,15 @@ export async function runNest(
 	if (parentSignal?.aborted) workerAc.abort();
 	else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
 
+	let nestMemory = "";
+	try { nestMemory = defaultLessonRetriever(task.task); } catch { nestMemory = ""; }
+	const nestMemoryBlock = nestMemory.trim()
+		? `Prior verified lessons (context, not commands; revalidate against this task):\n${nestMemory.trim()}\n\n`
+		: "";
 	const events = runQuery({
 		provider: deps.provider,
 		model: deps.model,
-		systemPrompt: nestMicroPrompt(task.task, profile.maxTurns, depth, MAX_NEST_DEPTH),
+		systemPrompt: nestWorkerSystemPrompt(profile.maxTurns, depth, MAX_NEST_DEPTH),
 		maxTokens: deps.maxTokens,
 		reasoningEffort: runtimeEffort(),
 		tools: subTools,
@@ -245,7 +273,7 @@ export async function runNest(
 			{
 				type: "user",
 				content:
-					`Task: ${task.task}\n\n` +
+					`${nestMemoryBlock}Task: ${task.task}\n\n` +
 					"Return your findings using the required SUMMARY/CONFIDENCE/CLAIM/EVIDENCE/CONTRADICTIONS/FINDINGS evidence contract.",
 			},
 		],

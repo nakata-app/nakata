@@ -158,7 +158,7 @@ async function testValidDispatch() {
 void testValidDispatch().then(ok => check("Nest tool: calls dispatchNest on valid input", ok));
 
 // ── 8. Constants ─────────────────────────────────────────────────────────────
-check("MAX_NEST_PER_DISPATCH = 8", MAX_NEST_PER_DISPATCH === 8);
+check("MAX_NEST_PER_DISPATCH = 12", MAX_NEST_PER_DISPATCH === 12);
 check("MAX_NEST_DEPTH = 10 (bounded recursion)", MAX_NEST_DEPTH === 10);
 
 // ── 9. Run async checks and report ───────────────────────────────────────────
