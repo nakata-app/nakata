@@ -19,7 +19,7 @@ import { createVerificationScope, closeVerificationScope, attestVerificationEvid
 import { ToolRegistry, makeExecuteTool } from "../tools/registry.ts";
 import type { ToolContext } from "../tools/types.ts";
 import type { HookManager } from "../hooks/manager.ts";
-import { runtimeEffort } from "../provider/index.ts";
+import { resolveWorkerProvider, runtimeEffort } from "../provider/index.ts";
 import { evidencePrompt, parseWorkerEvidence, type WorkerEvidence } from "../swarm/evidence.ts";
 import { planSwarmIntelligence } from "../swarm/intelligence.ts";
 import { routeSpecialists } from "./intelligence-router.ts";
@@ -129,9 +129,14 @@ async function routeGoal(
 	goal: string,
 	opts: FleetOptions,
 ): Promise<{ tasks: FleetTask[]; usage: { input: number; output: number }; usageReported: boolean }> {
-	const routerModel = opts.routerModel || process.env.SVELKA_FLEET_ROUTER_MODEL || opts.workerModel;
+	const routerModel =
+		opts.routerModel ||
+		process.env.NAKATA_FLEET_ROUTER_MODEL ||
+		process.env.SVELKA_FLEET_ROUTER_MODEL ||
+		opts.workerModel;
+	const routerProvider = resolveWorkerProvider(opts.provider, opts.workerModel, routerModel);
 	const events = runQuery({
-		provider: opts.provider,
+		provider: routerProvider,
 		model: routerModel,
 		systemPrompt: FLEET_ROUTER_PROMPT,
 		maxTokens: 512, // short: just the JSON array

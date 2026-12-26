@@ -184,6 +184,34 @@ export function zeusWorkerModel(mainModel: string): string {
 	return resolveZeusWorkerModel(mainModel);
 }
 
+/**
+ * Resolve the LLMProvider client for a worker model that may belong to a
+ * different provider/custom-provider endpoint than the main session (e.g.,
+ * main on `orcache/...` and read-only Zeus/Fleet/Nest workers on `evren/...`).
+ * Reuses `mainProvider` whenever both models target the same provider so test
+ * doubles and same-provider tiers incur zero overhead.
+ */
+export function resolveWorkerProvider(
+	mainProvider: LLMProvider,
+	mainModel: string,
+	targetModel: string,
+): LLMProvider {
+	if (!targetModel || targetModel === mainModel) return mainProvider;
+	const mainCustom = matchCustomProvider(mainModel)?.name;
+	const targetCustom = matchCustomProvider(targetModel)?.name;
+	const mainKey = mainCustom ? `custom:${mainCustom}` : detectProviderType(mainModel);
+	const targetKey = targetCustom ? `custom:${targetCustom}` : detectProviderType(targetModel);
+	if (mainKey === targetKey) return mainProvider;
+	try {
+		const cfg = resolveProviderConfig(targetModel, { explicit: true });
+		if (cfg.type === "custom" && !cfg.baseUrl) return mainProvider;
+		if (!cfg.apiKey && cfg.type !== "ollama") return mainProvider;
+		return createProviderChain(cfg);
+	} catch {
+		return mainProvider;
+	}
+}
+
 /** Build a ProviderConfig for (type, model), pulling shared knobs from env. */
 export function effectiveMaxTokens(model: string, base: number): number {
 	// Provider-specific output-budget semantics. DeepSeek and Ollama Cloud

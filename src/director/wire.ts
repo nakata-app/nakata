@@ -2,7 +2,7 @@
 // Fleet, Workflow) onto a ToolContext. Headless, the TUI and the peer-MCP
 // runtime used to carry three copies of this block; keeping it here stops them
 // drifting apart.
-import { zeusWorkerModel } from "../provider/index.ts";
+import { resolveWorkerProvider, zeusWorkerModel } from "../provider/index.ts";
 import type { ToolContext } from "../tools/types.ts";
 import { makeDispatchFleet } from "./fleet.ts";
 import { makeDispatchNest } from "./nest.ts";
@@ -48,13 +48,15 @@ export function wireDirectors(w: DirectorWiring): void {
 			: {};
 
 	const workerModel = zeusWorkerModel(model);
-	ctx.dispatchZeus = makeDispatchZeus({ ...base, model, workerModel, ...progress("zeus") });
+	const workerProvider = resolveWorkerProvider(w.provider, model, workerModel);
+	const workerBase = { ...base, provider: workerProvider };
+	ctx.dispatchZeus = makeDispatchZeus({ ...workerBase, model, workerModel, ...progress("zeus") });
 	// Background Zeus (DISPATCH EARLY, JOIN LATE): same workers, returns a
 	// session handle immediately so the main agent keeps working.
-	const zeusDeps = { ...base, model, workerModel, ...progress("zeus") };
+	const zeusDeps = { ...workerBase, model, workerModel, ...progress("zeus") };
 	ctx.dispatchZeusBackground = (tasks, options) => dispatchZeusInBackground(zeusDeps, tasks, options);
 	ctx.joinZeus = (sessionId) => joinZeusBackground(sessionId);
-	ctx.dispatchNest = makeDispatchNest({ ...base, model: workerModel, depth: 0, ...progress("nest") });
-	ctx.dispatchFleet = makeDispatchFleet({ ...base, workerModel, ...progress("fleet") });
+	ctx.dispatchNest = makeDispatchNest({ ...workerBase, model: workerModel, depth: 0, ...progress("nest") });
+	ctx.dispatchFleet = makeDispatchFleet({ ...workerBase, workerModel, ...progress("fleet") });
 	ctx.dispatchWorkflow = makeDispatchWorkflow({ ...base, model, ...progress("workflow") });
 }

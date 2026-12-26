@@ -28,9 +28,9 @@ const ZEUS_GENERATION_BACK: Record<string, string> = {
 };
 
 export function resolveZeusWorkerModel(mainModel: string, env: NodeJS.ProcessEnv = process.env): string {
-	const explicit = env.SVELKA_ZEUS_MODEL?.trim();
+	const explicit = (env.NAKATA_ZEUS_MODEL ?? env.SVELKA_ZEUS_MODEL)?.trim();
 	if (explicit) return explicit;
-	const small = env.SVELKA_SMALL_FAST_MODEL?.trim();
+	const small = (env.NAKATA_SMALL_FAST_MODEL ?? env.SVELKA_SMALL_FAST_MODEL)?.trim();
 	if (small) return small;
 	const lower = mainModel.toLowerCase();
 	if (ZEUS_GENERATION_BACK[lower]) return ZEUS_GENERATION_BACK[lower]!;

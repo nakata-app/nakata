@@ -21,7 +21,7 @@ import type { VerificationScope } from "./verification-receipts.ts";
 import { ToolRegistry, makeExecuteTool } from "../tools/registry.ts";
 import type { ToolContext } from "../tools/types.ts";
 import type { HookManager } from "../hooks/manager.ts";
-import { runtimeEffort, zeusWorkerModel } from "../provider/index.ts";
+import { resolveWorkerProvider, runtimeEffort, zeusWorkerModel } from "../provider/index.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type {
 	ConversationMessage,
@@ -293,9 +293,17 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 		const startedAt = Date.now();
 		const meta = session.meta;
 		deps.onPhase?.("start", meta, { startedAt });
+		const targetModel =
+			session.model ??
+			(session.readOnly ? zeusWorkerModel(deps.model) : deps.model);
+		const targetProvider = resolveWorkerProvider(
+			deps.provider,
+			deps.model,
+			targetModel,
+		);
 		const events = runQuery({
-			provider: deps.provider,
-			model: session.model ?? zeusWorkerModel(deps.model),
+			provider: targetProvider,
+			model: targetModel,
 			systemPrompt: session.systemPrompt,
 			maxTokens: deps.maxTokens,
 			reasoningEffort: runtimeEffort(),
