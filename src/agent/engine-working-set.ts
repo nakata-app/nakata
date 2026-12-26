@@ -66,6 +66,19 @@ export function resolveEngineRunLimits(opts: RunAgentOptions): ResolvedEngineLim
 	};
 }
 
+/** Measure raw character weight across conversation messages for delta calibration. */
+export function messageListChars(messages: readonly ConversationMessage[]): number {
+	let chars = 0;
+	for (const m of messages) {
+		chars += m.content.length;
+		if (m.type === "assistant") {
+			if (m.thinking) chars += m.thinking.length;
+			if (m.toolCalls) chars += JSON.stringify(m.toolCalls).length;
+		}
+	}
+	return chars;
+}
+
 export async function prepareProviderWorkingSet(deps: {
 	opts: RunAgentOptions;
 	messages: ConversationMessage[];
@@ -74,6 +87,7 @@ export async function prepareProviderWorkingSet(deps: {
 	deferredSteering: ConversationMessage[] | undefined;
 	deferredSystems: ConversationMessage[] | undefined;
 	lastInput: number;
+	lastMeasuredChars?: number;
 	inputBudgetFinalizing: boolean;
 	wallClockFinalizing: boolean;
 	turnBudgetFinalizing?: boolean;
@@ -192,7 +206,20 @@ export async function prepareProviderWorkingSet(deps: {
 	const revisionIndex = latestRevision(messages);
 	const budget = contextWindow - fixedTokens - (revisionIndex >= 0 ? revisionTokens : 0);
 	let outgoing = projectRepeatedReads(messages);
-	const fitted = fitContextBudget(outgoing, budget);
+	const outgoingChars = messageListChars(outgoing);
+	const measuredDeltaChars =
+		deps.lastMeasuredChars !== undefined && deps.lastMeasuredChars > 0
+			? Math.max(0, outgoingChars - deps.lastMeasuredChars)
+			: undefined;
+	const realFitsWindow =
+		lastInput > 0 &&
+		contextOverflowScale === 1 &&
+		measuredDeltaChars !== undefined &&
+		lastInput + Math.ceil(measuredDeltaChars / 2.5) + 512 <=
+			contextWindow - opts.maxTokens - 1024;
+	const fitted = realFitsWindow
+		? { messages: outgoing, changed: false }
+		: fitContextBudget(outgoing, budget);
 	if (fitted.changed) {
 		// Fitting may remove the referenced result. Fit original records and
 		// rebuild references only among the surviving full outputs.

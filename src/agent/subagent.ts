@@ -204,6 +204,9 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 		const subRegistry = new ToolRegistry();
 		for (const t of deps.baseRegistry.all()) {
 			if (SUBAGENT_ORCHESTRATION_TOOLS.has(t.name)) continue;
+			if (t.name.startsWith("Computer") && t.name !== "ComputerUse" && !allowedSet?.has(t.name)) {
+				continue;
+			}
 			if (opts.readOnly && !t.readOnly) continue;
 			if (allowedSet && !allowedSet.has(t.name)) continue;
 			if (disallowedSet && disallowedSet.has(t.name)) continue;
@@ -307,6 +310,7 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 			provider: targetProvider,
 			model: targetModel,
 			systemPrompt: session.systemPrompt,
+			cacheSessionId: session.subCtx.taskSessionId,
 			maxTokens: deps.maxTokens,
 			reasoningEffort: runtimeEffort(),
 			tools: session.subTools,

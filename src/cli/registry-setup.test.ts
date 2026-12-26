@@ -108,4 +108,16 @@ describe("model tool registry", () => {
 		expect(full.get("ComputerScreenshot")?.readOnly).toBe(true);
 		expect(full.get("ComputerStatus")?.readOnly).toBe(true);
 	});
+
+	test("interactiveCoreToolNames keeps orchestration/coding tools eager and Computer* sub-tools deferred", () => {
+		const eager = new Set(registrySetup.interactiveCoreToolNames());
+		for (const expected of [
+			"Read", "Edit", "Bash", "SwarmStart", "SwarmStatus", "WireSend",
+			"Zeus", "Fleet", "EnterPlanMode", "AskUserQuestion", "LSP", "Memory", "ComputerUse",
+		]) {
+			expect(eager.has(expected)).toBe(true);
+		}
+		expect(eager.has("ComputerScreenshot")).toBe(false);
+		expect(eager.has("ComputerAct")).toBe(false);
+	});
 });

@@ -115,10 +115,23 @@ export function isTieredToolsRequested(
 	return !(v === "0" || v === "false" || v === "no" || v === "off");
 }
 
-/** Names of the core surface: the eager set when tiering is on. */
+/** Names of the core surface: the eager set when tiering is on in --lean mode. */
 export function coreToolNames(): string[] {
 	return buildCoreRegistry()
 		.all()
+		.map((t) => t.name);
+}
+
+/**
+ * Interactive core surface: exposes all coding, agent, swarm, wire, plan,
+ * worktree, task, LSP, and memory tools from turn 1 while keeping bulky
+ * Computer* GUI sub-tools deferred behind ComputerUse / ToolSearch. This avoids
+ * mid-session tools[] mutations (which wipe 200K+ prompt caches on OpenRouter).
+ */
+export function interactiveCoreToolNames(): string[] {
+	return buildRegistry()
+		.all()
+		.filter((t) => t.name === "ComputerUse" || !t.name.startsWith("Computer"))
 		.map((t) => t.name);
 }
 

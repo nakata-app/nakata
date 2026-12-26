@@ -30,6 +30,7 @@ import {
 	wrapMalformedToolGuard,
 } from "./engine-stall-guards.ts";
 import {
+	messageListChars,
 	prepareProviderWorkingSet,
 	resolveEngineRunLimits,
 } from "./engine-working-set.ts";
@@ -70,6 +71,19 @@ export interface RunAgentOptions {
 	systemPrompt: string;
 	model: string;
 	maxTokens: number;
+	/** Stable conversation/session identifier forwarded to providers for sticky KV caching. */
+	cacheSessionId?: string;
+	/** Known real prompt token count from the preceding turn (avoids cold 2.5 chars/tok overestimate). */
+	initialContextTokens?: number;
+	/** Message character weight corresponding to initialContextTokens. */
+	initialContextChars?: number;
+	/** Optional observer invoked with the exact provider request payload right before dispatch. */
+	onProviderRequest?: (snapshot: {
+		model: string;
+		systemPrompt: string;
+		messages: ConversationMessage[];
+		tools: ToolDefinition[];
+	}) => void;
 	/** Total estimated context budget, including input and reserved output.
 	 * Defaults to SVELKA_CONTEXT_WINDOW_TOKENS or the local 150k safety limit. */
 	maxContextTokens?: number;
@@ -225,7 +239,14 @@ export async function* runAgent(
 		cacheHit: 0,
 		cacheMiss: 0,
 	};
-	let lastInput = 0;
+	let lastInput =
+		opts.initialContextTokens && opts.initialContextTokens > 0
+			? opts.initialContextTokens
+			: 0;
+	let lastMeasuredChars =
+		lastInput > 0 && opts.initialContextChars && opts.initialContextChars > 0
+			? opts.initialContextChars
+			: 0;
 	const providerLimits = readProviderAttemptLimits();
 
 	const runSpan = startSpan("agent.run", {
@@ -395,6 +416,7 @@ export async function* runAgent(
 					deferredSteering,
 					deferredSystems,
 					lastInput,
+					lastMeasuredChars: lastInput > 0 && lastMeasuredChars > 0 ? lastMeasuredChars : undefined,
 					inputBudgetFinalizing,
 					wallClockFinalizing: Boolean(wallClockBudget?.finalizing),
 					turnBudgetFinalizing,
@@ -420,6 +442,15 @@ export async function* runAgent(
 				? await opts.actionPolicy.select({ messages: providerMessages, tools: toolsForTurn, turn })
 				: null;
 			const directCall = !suppressTools ? resolveActionDecision(directDecision, toolsForTurn, turn) : null;
+			const sentChars = messageListChars(providerMessages);
+			if (!directCall) {
+				opts.onProviderRequest?.({
+					model: opts.model,
+					systemPrompt: opts.systemPrompt,
+					messages: providerMessages,
+					tools: toolsForTurn,
+				});
+			}
 			const response = directCall
 				? {
 						kind: "response" as const,
@@ -439,6 +470,7 @@ export async function* runAgent(
 							model: opts.model, systemPrompt: opts.systemPrompt, messages: providerMessages, tools: toolsForTurn,
 							toolChoice: toolChoiceForTurn,
 							maxTokens: guard.maxTokensForAttempt, reasoningEffort: opts.reasoningEffort, signal: opts.signal,
+							cacheSessionId: opts.cacheSessionId,
 						},
 						usage: totalUsage, contextTokens: lastInput,
 						steeringSignal: opts.steering?.signal(), deadline, maxMs: opts.maxMs,
@@ -487,6 +519,9 @@ export async function* runAgent(
 			resetRecoveryCountersOnResponse(recovery, { assistantText: response.text, endTurn: response.endTurn });
 			Object.assign(totalUsage, response.usage);
 			lastInput = response.contextTokens;
+			if (response.contextTokens > 0) {
+				lastMeasuredChars = sentChars;
+			}
 			const assistantText = response.text;
 			const pendingCalls = response.toolCalls;
 			const { stopReason, endTurn, thinkingCapped, leadThinking, leadThinkingSignature, truncatedByBudget, reasoning: postToolThinking } = response;

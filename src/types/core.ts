@@ -185,6 +185,9 @@ export interface CompletionRequest {
 	 *  Adapters and cache-guard treat this as ephemeral (does not advance
 	 *  conversation state or trigger cache-break alarms). */
 	isKeepalive?: boolean;
+	/** Optional stable conversation/session identifier for provider sticky cache
+	 *  routing and cache-guard isolation across concurrent sessions. */
+	cacheSessionId?: string;
 }
 
 /** Safe identity for an HTTP provider failure. Never includes credentials,

@@ -216,4 +216,43 @@ describe("engine-working-set", () => {
 			rmSync(tempHome, { recursive: true, force: true });
 		}
 	});
+
+	test("prepareProviderWorkingSet skips premature fitContextBudget when calibrated real usage fits window", async () => {
+		const { messageListChars } = await import("./engine-working-set.ts");
+		// 120K chars on default 150K window (~48K char-est, plus let's push past 150K char-est at 2.5 chars/tok = 400K chars)
+		const denseButShortReal: ConversationMessage[] = [{ type: "user", content: "start" }];
+		for (let i = 0; i < 10; i++) {
+			denseButShortReal.push({
+				type: "assistant",
+				content: `step ${i}`,
+				toolCalls: [{ id: `cal-${i}`, name: "Read", input: { path: `f${i}.ts` } }],
+			});
+			denseButShortReal.push({
+				type: "tool_result",
+				toolCallId: `cal-${i}`,
+				toolName: "Read",
+				content: `row-${i}-` + "abcdefg ".repeat(5_000), // ~40K chars each => ~400K chars (~160K est @ 2.5 > 150K!)
+			});
+		}
+		const measuredChars = messageListChars(denseButShortReal.slice(0, -1));
+		const prepared = await prepareProviderWorkingSet({
+			opts: makeBaseOpts({ model: "gpt-5", maxTokens: 4096, messages: denseButShortReal }),
+			messages: denseButShortReal.slice(),
+			guard: createTurnGuardState(4096),
+			operationManager: new LocalToolOperationManager(),
+			deferredSteering: undefined,
+			deferredSystems: undefined,
+			// Real tokens reported as 95K (< 150K - 4096 - 1024 = 144,880), even though 400K/2.5 = 160K!
+			lastInput: 95_000,
+			lastMeasuredChars: measuredChars,
+			inputBudgetFinalizing: false,
+			wallClockFinalizing: false,
+			reconcileOnlyNextAttempt: false,
+			contextOverflowScale: 1,
+			workingSetSummaryPending: false,
+			workingSetSummaryDisabled: false,
+		});
+		expect(prepared.messages.length).toBe(denseButShortReal.length);
+		expect(prepared.messages[0]?.content).toBe("start");
+	});
 });

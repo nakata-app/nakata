@@ -11,6 +11,7 @@ import { readManualVerdictFromEnv } from "../../advisor/manual-source.ts";
 import { createAdvisorRuntime } from "../../advisor/runtime.ts";
 import { compact, estimateTokens, shouldCompact } from "../../agent/compaction.ts";
 import type { EngineEvent } from "../../agent/engine.ts";
+import { messageListChars } from "../../agent/engine-working-set.ts";
 import { runQuery } from "../../agent/query.ts";
 import { detectUltrathink, ultrathinkMaxTokens } from "../../agent/ultrathink.ts";
 import {
@@ -55,6 +56,7 @@ import type {
 	ConversationMessage,
 	ImageContent,
 	ToolCall,
+	ToolDefinition,
 } from "../../types/core.ts";
 import { releaseTurnMemoryWithInk } from "../../utils/memory-pressure.ts";
 import { StreamingText } from "../../utils/streaming-text.ts";
@@ -83,6 +85,15 @@ export interface RunTurnDeps {
 	modelRef: { current: string };
 	providerRef: { current: LLMProvider };
 	systemPromptRef: { current: string };
+	keepaliveSnapshotRef?: {
+		current: {
+			sessionId: string;
+			model: string;
+			systemPrompt: string;
+			messages: ConversationMessage[];
+			tools: ToolDefinition[];
+		} | null;
+	};
 	turnAcRef: { current: AbortController | null };
 	pendingRef: { current: string[] };
 	pendingSystemRef?: { current: string[] };
@@ -351,7 +362,8 @@ export async function runTurn(
 	}
 	if (
 		!priorCapped &&
-		(footprintRequested || shouldCompact(prior, { actualTokens: deps.contextTokens }))
+		(footprintRequested ||
+			shouldCompact(prior, { actualTokens: deps.contextTokens, model: deps.model }))
 	) {
 		const compactId = `auto-compact-${Date.now()}`;
 		const settleCompact = (content: string, isError: boolean): void => {
@@ -514,6 +526,7 @@ export async function runTurn(
 	});
 
 	mark("before-runQuery");
+	const priorChars = messageListChars(prior);
 	const events = runQuery({
 		provider: liveProvider,
 		model: deps.model,
@@ -581,6 +594,13 @@ export async function runTurn(
 		turnAuthority,
 		// Compaction is handled (and persisted) above; don't double-compact.
 		compact: { enabled: false },
+		initialContextTokens: deps.contextTokens,
+		initialContextChars: priorChars,
+		onProviderRequest: deps.keepaliveSnapshotRef
+			? (snapshot) => {
+					deps.keepaliveSnapshotRef!.current = { sessionId: handle.id, ...snapshot };
+				}
+			: undefined,
 		signal: turnSignal,
 		// Soft steering: a message typed mid-turn is queued (no abort) and folded
 		// in HERE at the engine's next safe boundary, so the model answers it

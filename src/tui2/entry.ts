@@ -445,6 +445,15 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 	let lastActivity = Date.now();
 	let recapFired = false;
 	let cacheKeepalive: ReturnType<typeof createPromptCacheKeepaliveBridge> | null = null;
+	const keepaliveSnapshotRef: {
+		current: {
+			sessionId: string;
+			model: string;
+			systemPrompt: string;
+			messages: import("../types/core.ts").ConversationMessage[];
+			tools: import("../types/core.ts").ToolDefinition[];
+		} | null;
+	} = { current: null };
 	const runningToolIds = new Set<string>();
 	const markActivity = (): void => {
 		lastActivity = Date.now();
@@ -1168,6 +1177,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		modelRef: { current: runtime.model },
 		providerRef: { current: runtime.provider },
 		systemPromptRef: { current: runtime.systemPrompt },
+		keepaliveSnapshotRef,
 		turnAcRef,
 		pendingRef,
 		pendingSystemRef,
@@ -1230,6 +1240,12 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		getTools: () => runTurnDeps.registry.toVisibleDefinitions(),
 		getSessionId: () => runTurnDeps.sessionRef.current?.id,
 		getCwd: () => runtime.ctx.cwd,
+		getSnapshot: () => {
+			const snap = keepaliveSnapshotRef.current;
+			return snap && snap.sessionId === runTurnDeps.sessionRef.current?.id
+				? snap
+				: undefined;
+		},
 		isBusy: () => busy,
 		isToolRunning: () => runningToolIds.size > 0,
 	});

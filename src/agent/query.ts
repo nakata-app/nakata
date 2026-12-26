@@ -345,6 +345,19 @@ export interface QueryOptions {
 	/** Resolved user-turn execution authority from the instruction compiler.
 	 *  When authority === "NONE", autonomous task context/strategy prompts are withheld. */
 	turnAuthority?: UserTurnAuthority;
+	/** Stable conversation/session identifier for provider sticky KV caching. */
+	cacheSessionId?: string;
+	/** Known real prompt token count from the preceding turn in this session. */
+	initialContextTokens?: number;
+	/** Message character weight corresponding to initialContextTokens. */
+	initialContextChars?: number;
+	/** Observer invoked with exact wire-ready provider request payload before dispatch. */
+	onProviderRequest?: (snapshot: {
+		model: string;
+		systemPrompt: string;
+		messages: ConversationMessage[];
+		tools: ToolDefinition[];
+	}) => void;
 	/** Out-of-process Rust Execution Guard & Evidence Verification Engine config. */
 	executionGuard?: boolean | ExecutionGuardOptions;
 }
@@ -733,6 +746,10 @@ export async function* runQuery(
 			doomLoopPolicy: opts.doomLoopPolicy,
 			turnBudgetPolicy: opts.turnBudgetPolicy,
 			maxContextTokens: opts.maxContextTokens,
+			cacheSessionId: opts.cacheSessionId ?? opts.session?.handle.id,
+			initialContextTokens: opts.initialContextTokens ?? opts.compact?.knownContextTokens,
+			initialContextChars: opts.initialContextChars,
+			onProviderRequest: opts.onProviderRequest,
 			currentPlan: renderPlanForTurn,
 			summarizeWorkingSet: (opts.compact?.intraRun !== false && (opts.compact?.enabled || opts.compact?.intraRun === true))
 				? async (working) => {

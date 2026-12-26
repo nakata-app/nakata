@@ -35,6 +35,16 @@ export interface KeepaliveDeps {
 	getSystemPrompt: () => string;
 	getTools: () => ToolDefinition[];
 	getMessages: () => ConversationMessage[];
+	getCacheSessionId?: () => string | undefined;
+	getTemperature?: () => number | undefined;
+	getSnapshot?: () =>
+		| {
+				model: string;
+				systemPrompt: string;
+				messages: ConversationMessage[];
+				tools: ToolDefinition[];
+		  }
+		| undefined;
 	isBusy: () => boolean;
 	/**
 	 * True while a tool is executing inside a busy turn (build, test, fetch).
@@ -149,10 +159,11 @@ export class PromptCacheKeepalive {
 			return false;
 		}
 
-		const model = this.deps.getModel();
-		const systemPrompt = this.deps.getSystemPrompt();
-		const messages = this.deps.getMessages();
-		const tools = this.deps.getTools();
+		const snapshot = this.deps.getSnapshot?.();
+		const model = snapshot?.model ?? this.deps.getModel();
+		const systemPrompt = snapshot?.systemPrompt ?? this.deps.getSystemPrompt();
+		const messages = snapshot?.messages ?? this.deps.getMessages();
+		const tools = snapshot?.tools ?? this.deps.getTools();
 
 		// Prompt caching is only beneficial when there is an established conversation history
 		if (messages.length < 2) {
@@ -185,10 +196,11 @@ export class PromptCacheKeepalive {
 				messages: pingMessages,
 				tools,
 				maxTokens: 1,
-				temperature: 0,
+				temperature: this.deps.getTemperature?.(),
 				toolChoice: "none",
 				signal: ac.signal,
 				isKeepalive: true,
+				cacheSessionId: this.deps.getCacheSessionId?.(),
 			});
 			clearTimeout(timeoutId);
 			if (this.activeAbort === ac) this.activeAbort = null;

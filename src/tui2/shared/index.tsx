@@ -19,7 +19,7 @@ import { agentRegistry } from "../../agents/registry.ts";
 import {
 	buildCoreRegistry,
 	buildRegistry,
-	coreToolNames,
+	interactiveCoreToolNames,
 	isLeanRequested,
 	isTieredToolsRequested,
 	leanStartupNotice,
@@ -198,10 +198,10 @@ export async function buildTuiRuntime(
 	// permissions, deny rules, and audit keep the FULL registry.
 	const tiered = isTieredToolsRequested() && !lean;
 	if (tiered) {
-		registry.setVisible(coreToolNames());
+		registry.setVisible(interactiveCoreToolNames());
 		ctx.attachVisibleTools = (names: string[]) => registry.attachVisible(names);
 		setWireAttachHandler((names) => registry.attachVisible(names));
-		log(`[tiered] core surface only; rest via ToolSearch`);
+		log(`[tiered] interactive core surface; Computer* GUI subtools via ToolSearch`);
 	}
 	const commandRegistry = buildCommandRegistry();
 	// User-defined slash commands from .svelka/commands/*.md;

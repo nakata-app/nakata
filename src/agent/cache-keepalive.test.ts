@@ -247,4 +247,38 @@ describe("PromptCacheKeepalive", () => {
 		expect(loggedError).toBe("503 Service Unavailable");
 		expect(keepalive.pingCount).toBe(0);
 	});
+
+	test("uses live snapshot, forwards cacheSessionId, and preserves undefined temperature by default", async () => {
+		let captured: CompletionRequest | null = null;
+		const provider = fakeProvider((req) => { captured = req; });
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "stale-model",
+			getSystemPrompt: () => "stale-sys",
+			getTools: () => [],
+			getMessages: () => [{ type: "user", content: "stale" }],
+			getCacheSessionId: () => "session-xyz",
+			getSnapshot: () => ({
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "live system prompt".repeat(20),
+				messages: [
+					{ type: "user", content: "live user prompt" },
+					{ type: "assistant", content: "live assistant answer" },
+				],
+				tools: [{ name: "Read", description: "read", parametersJsonSchema: {} }],
+			}),
+			isBusy: () => false,
+			minPromptChars: 0,
+		});
+
+		expect(await keepalive.executePing()).toBe(true);
+		expect(captured).not.toBeNull();
+		const req = captured!;
+		expect(req.model).toBe("orcache/deepseek/deepseek-v4.1-flash-1214");
+		expect(req.cacheSessionId).toBe("session-xyz");
+		expect(req.temperature).toBeUndefined();
+		expect(req.tools.map((t) => t.name)).toEqual(["Read"]);
+		expect(req.messages.length).toBe(3);
+		expect(req.messages[0]?.content).toBe("live user prompt");
+	});
 });

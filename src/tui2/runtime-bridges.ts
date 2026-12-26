@@ -10,9 +10,9 @@ import type { ZeusProgressEvent } from "../director/zeus.ts";
 import type { TurnState } from "../interactive-core/turn-state.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { loadSessionMeta } from "../session/meta.ts";
-import { listSessions, readSessionWindow } from "../session/store.ts";
+import { listSessions, readSession } from "../session/store.ts";
 import type { ToolContext } from "../tools/types.ts";
-import type { ToolDefinition } from "../types/core.ts";
+import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
 import { boundDisplayMessage } from "./display-bridge.ts";
 import type { LoraPendingTurn } from "./engine-event-bridge.ts";
 import type { createFleetStore } from "./fleet-store.ts";
@@ -146,6 +146,14 @@ export function createPromptCacheKeepaliveBridge(deps: {
 	getTools: () => ToolDefinition[];
 	getSessionId: () => string | undefined;
 	getCwd: () => string;
+	getSnapshot?: () =>
+		| {
+				model: string;
+				systemPrompt: string;
+				messages: ConversationMessage[];
+				tools: ToolDefinition[];
+		  }
+		| undefined;
 	isBusy: () => boolean;
 	isToolRunning: () => boolean;
 }): PromptCacheKeepalive {
@@ -154,11 +162,13 @@ export function createPromptCacheKeepaliveBridge(deps: {
 		getModel: deps.getModel,
 		getSystemPrompt: deps.getSystemPrompt,
 		getTools: deps.getTools,
+		getCacheSessionId: deps.getSessionId,
+		getSnapshot: deps.getSnapshot,
 		getMessages: () => {
 			const id = deps.getSessionId();
 			if (!id) return [];
 			try {
-				return readSessionWindow(id, deps.getCwd(), undefined, 200).messages;
+				return readSession(id, deps.getCwd());
 			} catch {
 				return [];
 			}

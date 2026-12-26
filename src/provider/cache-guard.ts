@@ -63,8 +63,10 @@ export interface PromptSnapshot {
 	tools?: { name?: string }[];
 	thinking?: unknown;
 	temperature?: unknown;
-	/** First conversation message — the tracking-key anchor. */
+	/** First conversation message — fallback tracking-key anchor when sessionId is absent. */
 	firstMessage?: unknown;
+	/** Stable conversation/session identifier for collision-free cache-guard tracking. */
+	sessionId?: string;
 	/** Rough char size of the system prompt, for the explanation delta. */
 	systemChars?: number;
 	/** Conversation telemetry only; never changes the outgoing request. */
@@ -93,15 +95,16 @@ interface TrackedState {
 
 const tracked = new Map<string, TrackedState>();
 
-function trackingKey(model: string, firstMessage: unknown): string {
-	return `${model}:${hashOf(firstMessage ?? "")}`;
+function trackingKey(model: string, firstMessage: unknown, sessionId?: string): string {
+	const anchor = sessionId && sessionId.trim().length > 0 ? sessionId.trim() : (firstMessage ?? "");
+	return `${model}:${hashOf(anchor)}`;
 }
 
 // ── Phase 1: pre-call ───────────────────────────────────────────────────────
 
 /** Record the outgoing prompt state; returns the tracking key for phase 2. */
 export function recordPromptState(snap: PromptSnapshot): string {
-	const key = trackingKey(snap.model, snap.firstMessage);
+	const key = trackingKey(snap.model, snap.firstMessage, snap.sessionId);
 	const systemHash = hashOf(snap.system);
 	const tools = snap.tools ?? [];
 	const toolsHash = hashOf(tools);

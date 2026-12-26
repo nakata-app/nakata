@@ -157,6 +157,14 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 		// Non-OpenRouter endpoints and empty histories never receive OpenRouter routing fields.
 		expect(openRouterCacheKey("http://127.0.0.1:11434/v1", "deepseek-v4.1-flash", [{ type: "user", content: "hi" }])).toBeUndefined();
 		expect(openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [])).toBeUndefined();
+
+		// Explicit cacheSessionId prevents collisions even when sessions start identically or with empty content.
+		const sessA = openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [{ type: "user", content: "ee" }], "sess-aaa");
+		const sessB = openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [{ type: "user", content: "ee" }], "sess-bbb");
+		const sessAEmpty = openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [], "sess-aaa");
+		expect(typeof sessA).toBe("string");
+		expect(sessA).not.toBe(sessB);
+		expect(sessAEmpty).toBe(sessA);
 	});
 });
 

@@ -42,16 +42,29 @@ export function openRouterAttribution(baseUrl: string | undefined): Record<strin
 }
 
 // Deterministic per-conversation sticky key for OpenRouter provider & KV-cache
-// routing (session_id + prompt_cache_key). Anchored on the first non-empty user
-// message (stripped of dynamic task context) so the key stays identical across
-// turns and across fitContextBudget marker prepends, while isolating concurrent
-// sessions/subagents. Never emitted for non-OpenRouter endpoints.
+// routing (session_id + prompt_cache_key). Prefers an explicit cacheSessionId
+// so concurrent sessions with matching/empty opening messages never collide, and
+// otherwise anchors on the first non-empty user message (stripped of dynamic
+// task context) so the key stays identical across turns and fitContextBudget
+// marker prepends. Never emitted for non-OpenRouter endpoints.
 export function openRouterCacheKey(
 	baseUrl: string | undefined,
 	wireModel: string,
 	messages: readonly ConversationMessage[],
+	cacheSessionId?: string,
 ): string | undefined {
-	if (!baseUrl || !/^https:\/\/openrouter\.ai\//.test(baseUrl) || messages.length === 0) {
+	if (!baseUrl || !/^https:\/\/openrouter\.ai\//.test(baseUrl)) {
+		return undefined;
+	}
+	const trimmedSessionId = cacheSessionId?.trim();
+	if (trimmedSessionId) {
+		const digest = createHash("sha256")
+			.update(`${wireModel}\0sid\0${trimmedSessionId}`)
+			.digest("hex")
+			.slice(0, 16);
+		return `nk-${digest}`;
+	}
+	if (messages.length === 0) {
 		return undefined;
 	}
 	const anchorMsg =
@@ -567,7 +580,12 @@ export function prepareOpenAIWire(
 			// Pin OpenRouter multi-turn sessions to one upstream provider + KV replica
 			// from request #1 (prevents cross-provider/worker cache misses).
 			...(() => {
-				const cacheKey = openRouterCacheKey(options.baseURL, wireModel, request.messages);
+				const cacheKey = openRouterCacheKey(
+					options.baseURL,
+					wireModel,
+					request.messages,
+					request.cacheSessionId,
+				);
 				return cacheKey ? { session_id: cacheKey, prompt_cache_key: cacheKey } : {};
 			})(),
 			// Pass through OpenRouter provider routing rules (e.g. only/order/allow_fallbacks)

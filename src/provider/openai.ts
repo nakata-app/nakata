@@ -122,6 +122,7 @@ export class OpenAIProvider implements LLMProvider {
 			thinking: wire.effort ?? null,
 			temperature: request.temperature,
 			firstMessage: request.messages[0]?.content,
+			sessionId: request.cacheSessionId,
 			systemChars: wire.effectiveSystemPrompt.length,
 			messages: request.messages,
 			isKeepalive: request.isKeepalive,
