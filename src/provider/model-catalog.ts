@@ -35,6 +35,9 @@ const NVIDIA_MODELS = [
 export function detectProviderType(model: string): ProviderType {
 	const lower = model.toLowerCase();
 	if (lower.startsWith("claude-code/")) return "oauth";
+	// Refuseless abliterated/uncensored ids live under their own namespace and
+	// MUST be checked before the bare glm-/deepseek-/kimi- rules below.
+	if (lower.startsWith("refuseless/")) return "refuseless";
 	// OpenRouter's curated exact-match list MUST be checked before any prefix
 	// heuristic below: OpenRouter slugs are "vendor/model" and can legitimately
 	// start with another provider's own namespace (e.g. "nvidia/nemotron-3-
@@ -108,6 +111,7 @@ const PROVIDER_NAMESPACES: ReadonlyArray<readonly [string, ProviderType]> = [
 	["ollama/", "ollama"],
 	["nvidia/", "nvidia"],
 	["groq/", "groq"],
+	["refuseless/", "refuseless"],
 	["@cf/", "cloudflare"],
 ];
 
@@ -439,6 +443,30 @@ const GROQ_MODELS = [
 	"groq/llama-3.1-8b-instant", // 238ms, hala canli
 ];
 
+// Refuseless (OpenAI-compatible, REFUSELESS_API_KEY / REFUSELESS_BASE_URL). The
+// namespace is mandatory: bare ids like glm-5.3-abliterated or kimi-k3.1-pro-
+// abliterated would otherwise mis-route to z.ai / Moonshot. Verified against
+// the gateway's own /v1/models on 2026-12-26.
+const REFUSELESS_MODELS = [
+	"refuseless/glm-5.3-abliterated",
+	"refuseless/glm-5.3-flash-abliterated",
+	"refuseless/glm-5.4-abliterated",
+	"refuseless/deepseek-v4.1-flash-abliterated",
+	"refuseless/deepseek-v4.1-flash-abliterated-fast",
+	"refuseless/kimi-k3.1-pro-abliterated",
+	"refuseless/qwen4-35b-abliterated",
+	"refuseless/nano-qwen4-unc",
+	"refuseless/nano-qwen4-abl",
+	"refuseless/nano-glm-abl",
+	"refuseless/nano-ds-abl",
+	"refuseless/nano-kimi-abl",
+	"refuseless/abliterated-model",
+	"refuseless/abliterated-model-large",
+	"refuseless/abliterated-model-large-v2",
+	"refuseless/abliterated-model-large-flash",
+	"refuseless/abliterated-model-large-flash-v2",
+];
+
 /** Human label for picker/list output; the endpoint still receives the real id. */
 export function modelCatalogDisplayName(model: string): string {
 	return detectProviderType(model) === "anthropic" ? `${model}  · API / Console` : model;
@@ -482,6 +510,8 @@ export function providerDisplayLabel(type: string): string {
 			return "xAI";
 		case "groq":
 			return "Groq";
+		case "refuseless":
+			return "Refuseless";
 		case "custom":
 			return "Custom";
 		default:
@@ -505,6 +535,7 @@ export function modelCatalog(): string[] {
 		...NVIDIA_MODELS,
 		...XAI_MODELS,
 		...GROQ_MODELS,
+		...REFUSELESS_MODELS,
 	];
 	const custom = customProviderModels();
 	return custom.length === 0 ? curated : [...new Set([...curated, ...custom])];
@@ -582,6 +613,8 @@ export function catalogForType(type: ProviderType): string[] {
 			return OLLAMA_MODELS;
 		case "groq":
 			return GROQ_MODELS;
+		case "refuseless":
+			return REFUSELESS_MODELS;
 		default:
 			return [];
 	}

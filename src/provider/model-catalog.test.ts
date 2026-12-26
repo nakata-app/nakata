@@ -65,3 +65,58 @@ test("2026-12-21 frontier slugs are curated and routed via openrouter", () => {
  // The 402 fallback still picks the first curated :free route (nvidia), not a later one.
  expect(catalog.freeOpenRouterModel()).toBe("nvidia/nemotron-3-ultra-550b-a55b:free");
 });
+
+// 2026-12-26: the open-source source tree had no Refuseless provider, so every
+// abliterated/uncensored model disappeared from the picker. All ids live under
+// the "refuseless/" namespace (bare glm-/deepseek-/kimi- ids would mis-route)
+// and resolve through REFUSELESS_API_KEY / REFUSELESS_BASE_URL.
+test("refuseless abliterated models are curated and route via their namespace", () => {
+ const models = catalog.modelCatalog();
+ const ids = [
+  "refuseless/glm-5.3-abliterated",
+  "refuseless/glm-5.3-flash-abliterated",
+  "refuseless/glm-5.4-abliterated",
+  "refuseless/deepseek-v4.1-flash-abliterated",
+  "refuseless/deepseek-v4.1-flash-abliterated-fast",
+  "refuseless/kimi-k3.1-pro-abliterated",
+  "refuseless/qwen4-35b-abliterated",
+  "refuseless/nano-qwen4-unc",
+  "refuseless/nano-qwen4-abl",
+  "refuseless/nano-glm-abl",
+  "refuseless/nano-ds-abl",
+  "refuseless/nano-kimi-abl",
+  "refuseless/abliterated-model",
+  "refuseless/abliterated-model-large",
+  "refuseless/abliterated-model-large-v2",
+  "refuseless/abliterated-model-large-flash",
+  "refuseless/abliterated-model-large-flash-v2",
+ ];
+ for (const id of ids) {
+  expect(models).toContain(id);
+  expect(catalog.catalogForType("refuseless")).toContain(id);
+  expect(catalog.detectProviderType(id)).toBe("refuseless");
+  expect(catalog.namesProviderNamespace(id)).toBe(true);
+ }
+ expect(catalog.providerDisplayLabel("refuseless")).toBe("Refuseless");
+ // Native ids keep their own providers: the namespace must not leak.
+ expect(catalog.detectProviderType("glm-5.3")).toBe("glm");
+ expect(catalog.detectProviderType("kimi-k3")).toBe("moonshot");
+ // Isolate from the operator's ~/.nakata/custom-providers.json, which may also
+ // declare a "refuseless" entry (local gateway override); the curated provider
+ // itself must route without it.
+ const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+ const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+ process.env.NAKATA_RUNTIME_HOME = "/nonexistent-nakata-test-home";
+ process.env.SVELKA_RUNTIME_HOME = "/nonexistent-nakata-test-home";
+ try {
+  const cfg = factory.resolveProviderConfig("refuseless/glm-5.3-abliterated", { explicit: true });
+  expect(cfg.type).toBe("refuseless");
+  expect(cfg.model).toBe("refuseless/glm-5.3-abliterated");
+ } finally {
+  if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+  else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+  if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+  else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+ }
+ expect(factory.PRIMARY_KEY_ENV.refuseless).toBe("REFUSELESS_API_KEY");
+});

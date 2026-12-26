@@ -59,6 +59,16 @@ const VISION_CAPABLE_PATTERNS: RegExp[] = [
 	// glm-5.3 / glm-5.2 / glm-5.1 stay text-only — deliberately NOT matched here.
 	/^glm-5\.3-flash/i,
 	/^glm-ocr/i,
+	// Refuseless abliterated models flagged vision:true by its own live
+	// /v1/models (2026-12-26). glm-5.3-abliterated (no -flash) stays text-only,
+	// matching the API's vision:false.
+	/^glm-5\.4-abliterated/i,
+	/^deepseek-v4\.1-flash-abliterated/i,
+	/^kimi-k3\.1-pro-abliterated/i,
+	/^qwen4-35b-abliterated/i,
+	// Abliteration AI catalog, text+image input.
+	/^abliterated-model$/i,
+	/^abliterated-model-large-flash$/i,
 ];
 
 /** Routing namespaces that prefix a model id without changing its capabilities.
@@ -66,7 +76,7 @@ const VISION_CAPABLE_PATTERNS: RegExp[] = [
  *  so the namespace must be ignored when judging vision support; otherwise every
  *  anchored pattern fails against e.g. "ollama/gemma3" and the model is wrongly
  *  treated as text-only (images get captioned/skipped instead of sent). */
-const CAPABILITY_NAMESPACES = ["ollama/", "groq/", "openai/"];
+const CAPABILITY_NAMESPACES = ["ollama/", "groq/", "openai/", "refuseless/"];
 
 function stripCapabilityNamespace(model: string): string {
 	for (const ns of CAPABILITY_NAMESPACES) {

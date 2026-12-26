@@ -15,6 +15,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 	ollama: "Ollama Cloud",
 	oauth: "OAuth",
 	xai: "xAI",
+	refuseless: "Refuseless",
 	custom: "Other",
 };
 

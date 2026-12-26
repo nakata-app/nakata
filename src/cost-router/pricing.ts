@@ -417,6 +417,94 @@ const PRICE_TABLE: Record<string, ModelPrice | undefined> = {
 		output: 0.9,
 		label: "DeepSeek V4 Pro (NIM)",
 	},
+
+	// ── Refuseless (abliterated/uncensored) ──────────────────────────────
+	// Prices read from the provider gateway's live /v1/models pricing block
+	// 2026-12-26 (USD per 1M tokens).
+	"refuseless/glm-5.3-abliterated": {
+		provider: "refuseless",
+		input: 1.0,
+		output: 2.0,
+		cacheHit: 0.15,
+		label: "GLM-5.3 Abliterated (Refuseless)",
+	},
+	"refuseless/glm-5.3-flash-abliterated": {
+		provider: "refuseless",
+		input: 0.12,
+		output: 0.5,
+		cacheHit: 0.025,
+		label: "GLM-5.3 Flash Abliterated (Refuseless)",
+	},
+	"refuseless/glm-5.4-abliterated": {
+		provider: "refuseless",
+		input: 1.2,
+		output: 2.2,
+		cacheHit: 0.16,
+		label: "GLM-5.4 Abliterated (Refuseless)",
+	},
+	"refuseless/deepseek-v4.1-flash-abliterated": {
+		provider: "refuseless",
+		input: 0.1,
+		output: 0.38,
+		cacheHit: 0.013,
+		label: "DeepSeek V4.1 Flash Abliterated (Refuseless)",
+	},
+	"refuseless/deepseek-v4.1-flash-abliterated-fast": {
+		provider: "refuseless",
+		input: 0.12,
+		output: 0.45,
+		cacheHit: 0.025,
+		label: "DeepSeek V4.1 Flash Abliterated Fast (Refuseless)",
+	},
+	"refuseless/kimi-k3.1-pro-abliterated": {
+		provider: "refuseless",
+		input: 1.4,
+		output: 2.8,
+		cacheHit: 0.14,
+		label: "Kimi K3.1 Pro Abliterated (Refuseless)",
+	},
+	"refuseless/qwen4-35b-abliterated": {
+		provider: "refuseless",
+		input: 0.05,
+		output: 0.16,
+		cacheHit: 0.0075,
+		label: "Qwen4 35B Abliterated (Refuseless)",
+	},
+	"refuseless/abliterated-model": {
+		provider: "refuseless",
+		input: 1.0,
+		output: 3.0,
+		cacheHit: 0.1,
+		label: "Abliterated Model (Abliteration AI)",
+	},
+	"refuseless/abliterated-model-large": {
+		provider: "refuseless",
+		input: 3.0,
+		output: 5.0,
+		cacheHit: 0.3,
+		label: "Abliterated Large (Abliteration AI)",
+	},
+	"refuseless/abliterated-model-large-v2": {
+		provider: "refuseless",
+		input: 3.0,
+		output: 5.0,
+		cacheHit: 0.3,
+		label: "Abliterated Large v2 (Abliteration AI)",
+	},
+	"refuseless/abliterated-model-large-flash": {
+		provider: "refuseless",
+		input: 1.0,
+		output: 2.0,
+		cacheHit: 0.1,
+		label: "Abliterated Large Flash (Abliteration AI)",
+	},
+	"refuseless/abliterated-model-large-flash-v2": {
+		provider: "refuseless",
+		input: 1.0,
+		output: 2.0,
+		cacheHit: 0.1,
+		label: "Abliterated Large Flash v2 (Abliteration AI)",
+	},
 } as const;
 
 export function lookupModelPrice(

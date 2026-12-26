@@ -10,7 +10,7 @@ const MAX_PROVIDER_HEALTH_STORE_BYTES = 1024 * 1024;
 const MAX_REASON_CHARS = 4096;
 const PROVIDERS = new Set<ProviderType>([
 	"openai", "deepseek", "minimax", "anthropic", "glm", "gemini", "openrouter",
-	"moonshot", "ollama", "nvidia", "cloudflare", "oauth", "xai", "groq", "custom",
+	"moonshot", "ollama", "nvidia", "cloudflare", "oauth", "xai", "groq", "refuseless", "custom",
 ]);
 const FAILURE_KINDS = new Set<FailureKind>(["rate_limit", "quota_exhausted", "other"]);
 

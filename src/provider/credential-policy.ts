@@ -5,7 +5,7 @@ export const PRIMARY_KEY_ENV: Partial<Record<ProviderType, string>> = {
 	glm: "ZAI_API_KEY", gemini: "GEMINI_API_KEY", openrouter: "OPENROUTER_API_KEY",
 	moonshot: "MOONSHOT_API_KEY", ollama: "OLLAMA_API_KEY", nvidia: "NVIDIA_API_KEY",
 	cloudflare: "CLOUDFLARE_API_TOKEN", xai: "XAI_API_KEY",
-	groq: "GROQ_API_KEY", openai: "OPENAI_API_KEY", custom: "OPENAI_API_KEY",
+	groq: "GROQ_API_KEY", refuseless: "REFUSELESS_API_KEY", openai: "OPENAI_API_KEY", custom: "OPENAI_API_KEY",
 };
 
 const PROVIDER_KEY_VARS: Partial<Record<ProviderType, string[]>> = {
@@ -21,6 +21,7 @@ const PROVIDER_KEY_VARS: Partial<Record<ProviderType, string[]>> = {
 	cloudflare: ["CLOUDFLARE_API_TOKENS", "CLOUDFLARE_API_TOKEN"],
 	xai: ["XAI_API_KEYS", "XAI_API_KEY"],
 	groq: ["GROQ_API_KEYS", "GROQ_API_KEY"],
+	refuseless: ["REFUSELESS_API_KEYS", "REFUSELESS_API_KEY"],
 	oauth: [],
 	openai: ["OPENAI_API_KEYS", "OPENAI_API_KEY"],
 	custom: ["OPENAI_API_KEYS", "OPENAI_API_KEY"],

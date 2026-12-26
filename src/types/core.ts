@@ -122,6 +122,7 @@ export type ProviderType =
 	| "oauth"
 	| "xai"
 	| "groq"
+	| "refuseless"
 	| "custom";
 
 export type ProviderTransport = "openai-chat" | "anthropic-messages" | "responses" | "oauth" | "evolution-broker";

@@ -27,6 +27,7 @@ const KNOWN_PROVIDERS: readonly ProviderType[] = [
 	"cloudflare",
 	"xai",
 	"groq",
+	"refuseless",
 	"openai",
 ];
 const MAX_KEYSTORE_BYTES = 2 * 1024 * 1024;

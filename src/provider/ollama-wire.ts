@@ -64,7 +64,8 @@ export function ollamaWireModel(model: string): string {
  * reaches its provider endpoint. Native OpenAI model ids intentionally pass
  * through because slashes can be part of a real endpoint id. */
 export function openAICompatibleWireModel(model: string): string {
-	const ollamaModel = ollamaWireModel(model);
+	const stripped = model.startsWith("refuseless/") ? model.slice("refuseless/".length) : model;
+	const ollamaModel = ollamaWireModel(stripped);
 	return ollamaModel.startsWith("groq/")
 		? ollamaModel.slice("groq/".length)
 		: ollamaModel;

@@ -63,6 +63,7 @@ const KNOWN_PROVIDER_TYPES = new Set<ProviderType>([
 	"oauth",
 	"xai",
 	"groq",
+	"refuseless",
 	"custom",
 ]);
 
@@ -334,6 +335,7 @@ const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderType, string>> = {
 	glm: "glm-5.3-flash",
 	xai: "grok-4.6",
 	groq: "groq/llama-3.3-70b-versatile",
+	refuseless: "refuseless/glm-5.3-flash-abliterated",
 	minimax: "MiniMax-M3.1-Flash",
 	nvidia: "qwen/qwen3.5-122b-a10b",
 	ollama: "ollama/glm-5.4",
@@ -515,6 +517,8 @@ function resolveApiKey(type: ProviderType): string {
 
 		case "xai":
 			return process.env.XAI_API_KEY ?? "";
+		case "refuseless":
+			return process.env.REFUSELESS_API_KEY ?? "";
 		case "oauth":
 			return "oauth";
 		default:
@@ -590,6 +594,8 @@ function resolveBaseUrl(type: ProviderType): string | undefined {
 			return process.env.XAI_BASE_URL ?? "https://api.x.ai/v1";
 		case "groq":
 			return process.env.GROQ_BASE_URL ?? "https://api.groq.com/openai/v1";
+		case "refuseless":
+			return process.env.REFUSELESS_BASE_URL ?? "https://api.refuseless.com/v1";
 		case "openai":
 			return process.env.OPENAI_BASE_URL;
 		default:
@@ -843,6 +849,7 @@ export function createProvider(
 		case "cloudflare":
 		case "xai":
 		case "groq":
+		case "refuseless":
 		case "custom": {
 			const matchedCustom = matchCustomProvider(config.model);
 			provider = new OpenAIProvider(
