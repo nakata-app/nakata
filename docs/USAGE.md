@@ -90,7 +90,7 @@ TUI): `add-dir`, `agents`, `answer`, `artifacts`, `bashes`, `branch`, `btw`, `bu
 `key`, `memory`, `model`, `models`, `mouse`, `output-style`, `permissions`, `pr-comments`, `proof`, `r`,
 `recap`, `refine`, `release-notes`, `rename`, `resume`, `review-pr`, `rewind`, `sandbox`,
 `audit`, `schedule`, `security`, `security-review`, `sessions`, `shadow`, `share`, `skills`, `stats`, `status`, `subtitle`, `swarms`, `switch`, `taint`, `taste`, `terminal`, `terminal-setup`, `test`, `theme`, `tree`,
-`thinking`, `ultracode`, `undo`, `upgrade`, `usage`, `vim`, `voice`, `wake`,
+`thinking`, `ultracode`, `undo`, `upgrade`, `usage`, `vim`, `voice`, `wake`, `ye`,
 `coach`, `ctx`, `mcp-check`, `mesh`, `rag`, `sharp-edges`, `sycophancy`,
 `wire`, `workflow`.
 
