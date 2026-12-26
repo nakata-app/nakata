@@ -449,7 +449,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			requestRender();
 		},
 	});
-	let voiceInputEnabled = false;
+	let voiceInputEnabled = kanyeBoot;
 	let busy = false;
 	let loraBridge: ReturnType<typeof startLoraBridge> | null = null;
 	let loraPending: LoraPendingTurn | null = null;
@@ -1789,6 +1789,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 					loraPending = pending;
 				},
 				voiceOutRef,
+				getVoiceOutputVoice: () => voiceSpeaker.getVoice(),
 				setVoiceOutput: ({ enabled, voiceId, persona }) => {
 					voiceOutRef.current = enabled;
 					if (voiceId) voiceSpeaker.setVoice(voiceId);

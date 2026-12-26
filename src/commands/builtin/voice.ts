@@ -1,11 +1,24 @@
 import type { LocalCommand } from "../types.ts";
 import { loadVoiceConfig } from "../../voice/config.ts";
 
+export const yeCommand: LocalCommand = {
+	type: "local",
+	name: "ye",
+	description: "Toggle NakataYe (Kanye West voice + Space to talk) ON/OFF.",
+	async execute() {
+		return {
+			content:
+				"NakataYe: run /ye inside an interactive Nakata session to toggle Kanye West spoken replies ON/OFF (or launch from terminal with `ye`).",
+			isError: false,
+		};
+	},
+};
+
 export const voiceCommand: LocalCommand = {
 	type: "local",
 	name: "voice",
 	description:
-		"/voice: GPT Live dictation + NakataYe Kanye voice (/voice kanye | /voice output <voice>|off | /voice on|off).",
+		"/voice: GPT Live dictation + voice output (shortcut: /ye for Kanye mode).",
 	async execute(input) {
 		if (input.args[0] === "lora") {
 			return {
@@ -37,7 +50,7 @@ export const voiceCommand: LocalCommand = {
 					: "checked on use (SVELKA_LIVE_KEY / OPENAI_API_KEY / voice-commander env)"),
 			"  microphone: " + (c.inputDevice ? c.inputDevice : "system default device"),
 			"  local STT/wake-word input is retired; /listen and /wake point back to GPT Live voice.",
-			"  NakataYe (Kanye voice): /voice kanye enables Kanye West cloned spoken replies via local custom-tts-server (127.0.0.1:8885) + Ye persona + Space voice input. /voice kanye off or /voice off disables it.",
+			"  NakataYe (Kanye voice): /ye toggles Kanye West cloned spoken replies + Ye persona + Space voice input ON/OFF (terminal shortcut: `ye`).",
 			"  other custom voices: /voice output <voiceId> (e.g. /voice output sonji | /voice output kanye | /voice output off); /voice stop interrupts active playback.",
 			"  Enter sends the dictated draft; Esc cancels terminal recording/transcription and interrupts playback.",
 		];

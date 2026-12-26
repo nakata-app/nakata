@@ -134,6 +134,7 @@ export interface SlashDispatchDeps {
 	setLoraBridge: (bridge: ReturnType<typeof startLoraBridge> | null) => void;
 	setLoraPending: (pending: LoraPendingState | null) => void;
 	voiceOutRef: { current: boolean };
+	getVoiceOutputVoice?: () => string;
 	setVoiceOutput?: (opts: {
 		enabled: boolean;
 		voiceId?: string;
@@ -771,13 +772,24 @@ export function dispatchTuiSlashCommand(text: string, deps: SlashDispatchDeps): 
 		return true;
 	}
 
-	if (name === "voice" && args[0] && ["kanye", "ye", "nakataye", "claudeye"].includes(args[0].toLowerCase())) {
-		const turnOff = args[1]?.toLowerCase() === "off";
+	if (
+		name === "ye" ||
+		(name === "voice" && args[0] && ["kanye", "ye", "nakataye", "claudeye"].includes(args[0].toLowerCase()))
+	) {
+		const sub = (name === "ye" ? args[0] : args[1])?.toLowerCase();
+		if (sub === "stop") {
+			deps.stopVoicePlayback?.();
+			return emitSystem("Stopped voice playback.");
+		}
+		const isKanyeActive =
+			deps.voiceOutRef.current &&
+			(deps.getVoiceOutputVoice?.() ?? "kanye") === "kanye";
+		const turnOff = sub === "off" || (!sub && isKanyeActive);
 		if (turnOff) {
 			deps.stopVoicePlayback?.();
 			deps.setVoiceOutput?.({ enabled: false, persona: null });
 			deps.voiceOutRef.current = false;
-			return emitSystem("NakataYe (Kanye voice) spoken replies are off.");
+			return emitSystem("NakataYe OFF. Turn back on: /ye");
 		}
 		deps.pttCancelRecording();
 		deps.setVoiceOutput?.({ enabled: true, voiceId: "kanye", persona: "kanye" });
@@ -807,7 +819,7 @@ export function dispatchTuiSlashCommand(text: string, deps: SlashDispatchDeps): 
 		}
 		deps.speakVoiceGreeting?.("Yo, Nakata Ye is live. Talk to me.");
 		return emitSystem(
-			"NakataYe mode ON — Kanye voice replies active (127.0.0.1:8885). Press Space on an empty draft to talk, or type normally. Esc interrupts speech. Turn off: /voice kanye off or /voice off.",
+			"NakataYe ON — Kanye voice replies active. Space to talk, Esc to interrupt, /ye to turn off.",
 		);
 	}
 

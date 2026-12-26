@@ -72,7 +72,8 @@ export function buildCommandRegistry(): CommandRegistry {
 	registry.register(lazyLocal({ name: "key", description: "Manage BYOK provider keys (stored locally in ~/.nakata/keys.json, 0600). Usage: /key [<provider> <apikey> | remove <provider>]." }, () => import("./builtin/key.ts").then((m) => m.keyCommand)));
 	registry.register(lazyLocal({ name: "output-style", description: "Show or set the output style (default / Explanatory / Learning)." }, () => import("./builtin/output-style.ts").then((m) => m.outputStyleCommand)));
 	registry.register(lazyLocal({ name: "vim", description: "Toggle vim modal editing on the input line (TUI).", interactiveOnly: true }, () => import("./builtin/vim.ts").then((m) => m.vimCommand)));
-	registry.register(lazyLocal({ name: "voice", description: "/voice: GPT Live dictation + NakataYe Kanye voice (/voice kanye | /voice output <voice>|off | /voice on|off)." }, () => import("./builtin/voice.ts").then((m) => m.voiceCommand)));
+	registry.register(lazyLocal({ name: "ye", description: "Toggle NakataYe (Kanye West voice + Space to talk) ON/OFF." }, () => import("./builtin/voice.ts").then((m) => m.yeCommand)));
+	registry.register(lazyLocal({ name: "voice", description: "/voice: GPT Live dictation + voice output (shortcut: /ye for Kanye mode)." }, () => import("./builtin/voice.ts").then((m) => m.voiceCommand)));
 	registry.register(lazyLocal({ name: "listen", description: "Legacy alias; voice input now uses GPT Live via /voice on.", interactiveOnly: true }, () => import("./builtin/listen.ts").then((m) => m.listenCommand)));
 	registry.register(lazyLocal({ name: "wake", description: "Legacy alias; always-on local wake/STT is retired in favor of GPT Live voice." }, () => import("./builtin/wake.ts").then((m) => m.wakeCommand)));
 	registry.register(lazyLocal({ name: "bashes", description: "List background bash processes (run_in_background) and their status." }, () => import("./builtin/bashes.ts").then((m) => m.bashesCommand)));

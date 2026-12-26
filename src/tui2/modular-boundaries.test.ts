@@ -400,4 +400,159 @@ describe("dispatchTuiSlashCommand", () => {
 			["now"],
 		]);
 	});
+
+	test("toggles NakataYe mode cleanly with /ye and switches from another voice without turning off", () => {
+		const { turnState, runtime, runTurnDeps } = stubTurnEnv();
+		const editState: ComposerEditState = {
+			vimMode: "insert",
+			vimOperator: null,
+			undoStack: [],
+			redoStack: [],
+			killRing: null,
+		};
+		const modelCtl = createModelController({
+			runtime,
+			turnState,
+			runTurnDeps,
+			getEffort: () => "medium",
+			setEffort: () => {},
+			getModelPicker: () => null,
+			getModelPanel: () => null,
+			requestRender: () => {},
+		});
+		const sessionCtl = createSessionLifecycleController({
+			runtime,
+			turnState,
+			runTurnDeps,
+			closeOverlaysForConflict: () => {},
+			setSessionConflict: () => {},
+			getSessionConflict: () => null,
+			setContextTokens: () => {},
+			getSessionTabsOpen: () => false,
+			getSessionTabsCache: () => [],
+			setSessionTabsCache: () => {},
+			setSessionTabsSessionId: () => {},
+			resetViewStateForSessionSwap: () => {},
+			requestRender: () => {},
+		});
+		const voiceOutRef = { current: false };
+		let currentVoice = "sonji";
+		let currentPersona: string | null = null;
+		let voiceInput = false;
+		let stops = 0;
+		let greetings = 0;
+		type Deps = Parameters<typeof dispatchTuiSlashCommand>[1];
+		const deps: Deps = {
+			runtime,
+			turnState,
+			loopCtl: { configureLoop: () => {}, activeGoal: () => null, goalPaused: () => false, clearGoal: () => null, setGoalPaused: () => {}, armedFlag: () => false } as unknown as Deps["loopCtl"],
+			modelCtl,
+			sessionCtl,
+			sessionBrowser: {
+				getCwd: () => runtime.ctx.cwd,
+				requestRender: () => {},
+				isCurrentPicker: () => false,
+				isCurrentPanel: () => false,
+			},
+			editState,
+			themeNames: () => ["graphite"],
+			loadedThemeName: () => "graphite",
+			getEffort: () => "medium",
+			getMouseMode: () => "select" as const,
+			applyMouseMode: () => {},
+			applyTheme: () => {},
+			sessionId: () => "sess-ye",
+			isBusy: () => false,
+			setBusy: () => {},
+			isPttBusy: () => false,
+			pttCancelRecording: () => {},
+			submit: () => {},
+			delegateTerminal: async () => {},
+			startBtw: () => {},
+			runManualCompact: () => {},
+			runRecap: () => {},
+			openSwarmInspector: () => {},
+			openSessionPicker: () => {},
+			loadSessionPickerDetail: () => {},
+			loadSessionDetail: () => {},
+			openInsights: () => {},
+			refreshWirePresence: () => {},
+			getWireAgents: () => [],
+			getWireDockOpen: () => false,
+			setWireDockOpen: () => {},
+			setHoveredWirePeerId: () => {},
+			setWirePicker: () => {},
+			getSessionTabsOpen: () => false,
+			setSessionTabsOpen: () => {},
+			setHoveredSessionTabId: () => {},
+			setLastSessionTabsHitMap: () => {},
+			getVimEnabled: () => false,
+			setVimEnabled: () => {},
+			setAnswerOverlay: () => {},
+			getQuestion: () => null,
+			setQuestion: () => {},
+			setQuestionState: () => {},
+			getPendingScheduleWhen: () => null,
+			setPendingScheduleWhen: () => {},
+			setPendingCothinkModel: () => {},
+			setModelPicker: () => {},
+			setModelPanel: () => {},
+			setThemePicker: () => {},
+			setEffortPicker: () => {},
+			setSkillPicker: () => {},
+			setHelpPanel: () => {},
+			setDiffViewer: () => {},
+			getSessionPicker: () => null,
+			getSessionPanel: () => null,
+			setSessionPanel: () => {},
+			getVoiceInputEnabled: () => voiceInput,
+			setVoiceInputEnabled: (v: boolean) => {
+				voiceInput = v;
+			},
+			getLoraBridge: () => ({ stop: () => {} } as unknown as ReturnType<Deps["getLoraBridge"]>),
+			setLoraBridge: () => {},
+			setLoraPending: () => {},
+			voiceOutRef,
+			getVoiceOutputVoice: () => currentVoice,
+			setVoiceOutput: ({ enabled, voiceId, persona }) => {
+				voiceOutRef.current = enabled;
+				if (voiceId) currentVoice = voiceId;
+				currentPersona = enabled ? (persona ?? null) : null;
+			},
+			stopVoicePlayback: () => {
+				stops += 1;
+			},
+			speakVoiceGreeting: () => {
+				greetings += 1;
+			},
+			requestRender: () => {},
+		};
+
+		// 1. Voice is on with "sonji": /ye should switch to kanye (not toggle off).
+		voiceOutRef.current = true;
+		currentVoice = "sonji";
+		expect(dispatchTuiSlashCommand("/ye", deps)).toBe(true);
+		expect(voiceOutRef.current).toBe(true);
+		expect(currentVoice).toBe("kanye");
+		expect<string | null>(currentPersona).toBe("kanye");
+		expect(voiceInput).toBe(true);
+		expect(greetings).toBe(1);
+
+		// 2. /ye stop interrupts playback without turning mode off.
+		expect(dispatchTuiSlashCommand("/ye stop", deps)).toBe(true);
+		expect(stops).toBe(1);
+		expect(voiceOutRef.current).toBe(true);
+
+		// 3. /ye again toggles OFF cleanly.
+		expect(dispatchTuiSlashCommand("/ye", deps)).toBe(true);
+		expect(voiceOutRef.current).toBe(false);
+		expect(currentPersona).toBeNull();
+		expect(stops).toBe(2);
+
+		// 4. /ye from OFF turns ON again.
+		expect(dispatchTuiSlashCommand("/ye", deps)).toBe(true);
+		expect(voiceOutRef.current).toBe(true);
+		expect(currentVoice).toBe("kanye");
+		expect(greetings).toBe(2);
+	});
 });
