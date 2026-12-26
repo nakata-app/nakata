@@ -56,7 +56,7 @@ async function readDocument(path: string) {
 	try {
 		const info = await file.stat();
 		if (!info.isFile()) throw Error("Normal dosya seç");
-		const stamp = info.mtimeMs + "/" + info.size + "/" + info.ino;
+		const stamp = `${info.mtimeMs}/${info.size}/${info.ino}`;
 		const binary = image.test(path) || /\.pdf$/i.test(path);
 		if (info.size > (binary ? 16 : 1) * 1024 * 1024) throw Error("Önizleme sınırı aşıldı");
 		let text: string;
@@ -67,7 +67,7 @@ async function readDocument(path: string) {
 				["-layout", "-f", "1", "-l", "30", path, "-"];
 			const { stdout } = await execute(cmd, args, { encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 });
 			text = picture ? stdout.split(/(\x1b\[[0-9;]*m)/).map(s => /^\x1b\[[0-9;]*m$/.test(s) ? s : clean(s)).join("") :
-				"PDF · ilk 30 sayfa\n\n" + (clean(stdout).trim() || "Metin katmanı yok.");
+				`PDF · ilk 30 sayfa\n\n${clean(stdout).trim() || "Metin katmanı yok."}`;
 		} else {
 			text = clean(await file.readFile("utf8"));
 		}
@@ -108,7 +108,7 @@ function rowsFor(tab: Tab, width: number, theme: Theme) {
 		for (const [i, label] of labels.entries()) {
 			const value = values[i][column.i];
 			const n = Math.round((width - w - 10) * numbers[i] / max);
-			lines.push(fitAnsi(label, w) + " " + paint("█".repeat(Math.max(0, n)), theme.header) + " " + value);
+			lines.push(`${fitAnsi(label, w)} ${paint("█".repeat(Math.max(0, n)), theme.header)} ${value}`);
 		}
 	} else if (tab.mode === "source" || image.test(tab.path)) {
 		lines = tab.text.split("\n");
@@ -164,7 +164,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		polling = true;
 		try {
 			const info = await stat(tab.path);
-			if (tab.stamp === info.mtimeMs + "/" + info.size + "/" + info.ino) return;
+			if (tab.stamp === `${info.mtimeMs}/${info.size}/${info.ino}`) return;
 			const data = await readDocument(tab.path);
 			if (tab !== current()) return;
 			Object.assign(tab, data, { cache: undefined });
@@ -208,7 +208,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 			const target = resolve(cwd(), arg.slice(7).trim());
 			const tab = current();
 			if (!tab || extname(target) !== extname(tab.path)) notice("Açık dosyayla aynı uzantıyı kullan");
-			else void copyFile(tab.path, target, constants.COPYFILE_EXCL).then(() => notice("Kaydedildi · " + clean(basename(target))), fail);
+			else void copyFile(tab.path, target, constants.COPYFILE_EXCL).then(() => notice(`Kaydedildi · ${clean(basename(target))}`), fail);
 		} else if (!arg && current()) { narrowHidden = false; refresh(); }
 		else void show(arg || "benchmark").catch(() => {});
 		return true;
@@ -315,15 +315,15 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		max = Math.max(0, body.length - page);
 		tab.offset = Math.max(0, Math.min(tab.offset, max));
 		const badge = tab.stamp === "missing" ? "ESKİ" : tab.mode === "chart" ? "GRAFİK" : tab.mode === "source" ? "KAYNAK" : "ÖNİZLEME";
-		const title = paintBold(badge, theme.header) + "  " + paint((active + 1) + "/" + tabs.length, theme.system) + "  " + clean(basename(tab.path));
+		const title = `${paintBold(badge, theme.header)}  ${paint(`${active + 1}/${tabs.length}`, theme.system)}  ${clean(basename(tab.path))}`;
 		let foot = "";
 		const button = (label: string, action: string) => {
 			const start = ansiVisibleWidth(foot);
-			const text = "[" + label + "]";
+			const text = `[${label}]`;
 			const end = start + ansiVisibleWidth(text);
 			if (end > w) return;
 			controls.push({ first: left + 3 + start, last: left + 2 + end, action });
-			foot += text + " ";
+			foot += `${text} `;
 		};
 		if (full) button("Sohbet", "back");
 		if (tab.mode === "chart") {
@@ -339,11 +339,11 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		if (tabs.length > 1) button("Sekme", "tab");
 		const percent = Math.round(100 * (tab.offset + page) / Math.max(page, body.length));
 		const rule = paint("─".repeat(w), theme.system);
-		const panel = [fitAnsi(title, w - 3) + "  ×", rule, ...body.slice(tab.offset, tab.offset + page)];
+		const panel = [`${fitAnsi(title, w - 3)}  ×`, rule, ...body.slice(tab.offset, tab.offset + page)];
 		while (panel.length < height - 2) panel.push("");
-		panel.push(paint((focused ? "F6 sohbet · " : "") + percent + "%   " + (tab.stamp === "missing" ? "Güncelleme durdu" : "● Canlı"), theme.system), paint(foot, theme.header));
+		panel.push(paint(`${(focused ? "F6 sohbet · " : "") + percent}%   ${tab.stamp === "missing" ? "Güncelleme durdu" : "● Canlı"}`, theme.system), paint(foot, theme.header));
 		const divider = paint("│", focused ? theme.header : theme.system);
-		return panel.map((line, i) => fitAnsi(chat[i] ?? "", left) + RESET + divider + " " + truncateAnsi(line, w) + RESET);
+		return panel.map((line, i) => `${fitAnsi(chat[i] ?? "", left) + RESET + divider} ${truncateAnsi(line, w)}${RESET}`);
 	}
 
 	function mouse(m: ParsedMouse, lines: string[], range: {first: number; last: number} | null) {
@@ -399,7 +399,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		for (const match of matches) {
 			const path = match[2] ?? match[0];
 			if (!local(path) || (rendered && match[1])) continue;
-			const token = match[1] ? match[1] + " (" + path + ")" : path;
+			const token = match[1] ? `${match[1]} (${path})` : path;
 			for (let at = line.indexOf(token); at >= 0; at = line.indexOf(token, at + token.length)) {
 				const pos = ansiVisibleWidth(line.slice(0, at));
 				if (m.col > pos && m.col <= pos + ansiVisibleWidth(token)) {

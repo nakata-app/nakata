@@ -1,4 +1,3 @@
-import { createReportPanel } from "./report-panel.ts";
 import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
@@ -130,6 +129,7 @@ import { createOverlayStore } from "./overlay-store.ts";
 import { createPeerComposer } from "./peer-composer.ts";
 import { createTuiPeerPollers } from "./peer-pollers.ts";
 import { createTuiPreferencesController } from "./preferences-controller.ts";
+import { createReportPanel } from "./report-panel.ts";
 import {
 	createFleetProgressBridge,
 	createPromptCacheKeepaliveBridge,

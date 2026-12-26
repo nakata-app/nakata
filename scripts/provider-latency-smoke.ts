@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OpenAIProvider } from "../src/provider/openai.ts";
 import { AnthropicProvider } from "../src/provider/anthropic.ts";
+import { OpenAIProvider } from "../src/provider/openai.ts";
 import type { CompletionRequest } from "../src/types/core.ts";
 
 // Run the real ledger writer in a disposable home. No remote calls.
@@ -29,7 +29,7 @@ export async function run() {
 		tools: [], maxTokens: 64,
 	};
 	const stream = (...events: object[]) => new Response(
-		events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""),
+		events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
 		{ headers: { "content-type": "text/event-stream" } },
 	);
 	let mode = "normal";

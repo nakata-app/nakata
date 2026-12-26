@@ -1,5 +1,6 @@
-import { pinnedSkill, inspectSkill, pinSkill, checkedSkill } from "../src/skills/defense.ts";
 import { join } from "node:path";
+import { checkedSkill, inspectSkill, pinnedSkill, pinSkill } from "../src/skills/defense.ts";
+
 const [action, dir, expected] = process.argv.slice(2);
 try {
 	if (!dir) throw new Error("usage: nakata-skill-check scan|verify|pin DIR [reviewed-sha256]");

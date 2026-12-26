@@ -20,7 +20,7 @@ function setup() {
 	const write = (file: string, text: string) => { writeFileSync(join(dir, file), text); return file; };
 	const theme = getTheme("eva");
 	const draw = (width = 130, id = "a", overlay = false) => {
-		const rows = panel.draw({} as ViewState, { width, height: 16, theme }, (_, v) => ["CHAT " + v.width], overlay, id);
+		const rows = panel.draw({} as ViewState, { width, height: 16, theme }, (_, v) => [`CHAT ${v.width}`], overlay, id);
 		expect(rows.every(row => ansiVisibleWidth(row) <= width)).toBe(true);
 		return stripAnsi(rows.join("\n"));
 	};
@@ -52,7 +52,7 @@ test("chart, focus, narrow screen, overlay, source and session switch", async ()
 
 test("live refresh, scrolling, tabs and close", async () => {
 	const t = setup();
-	await t.panel.show(t.write("a.txt", "one\n".repeat(24) + "end-of-file"));
+	await t.panel.show(t.write("a.txt", `${"one\n".repeat(24)}end-of-file`));
 	expect(t.draw()).not.toContain("end-of-file");
 	t.key("f6");
 	t.key("end");
@@ -76,11 +76,11 @@ test("local Markdown link click, file URL and workspace boundary", async () => {
 	const file = t.write("my report.md", "# Local result");
 	const url = pathToFileURL(join(t.dir, file)).href;
 	t.panel.draw({} as ViewState, { width: 130, height: 16, theme: getTheme("eva") }, (_, v) => {
-		v.onAssistantLine?.(1, "[Rapor](" + url + ")");
+		v.onAssistantLine?.(1, `[Rapor](${url})`);
 		return [];
 	}, false, "a");
 	for (const action of ["press", "release"]) {
-		t.panel.mouse({ button: 0, action, row: 1, col: 2 } as ParsedMouse, ["Rapor (" + url + ")"], {first: 1, last: 1});
+		t.panel.mouse({ button: 0, action, row: 1, col: 2 } as ParsedMouse, [`Rapor (${url})`], {first: 1, last: 1});
 	}
 	for (let i = 0; i < 50 && !t.draw().includes("Local result"); i++) await Bun.sleep(10);
 	expect(t.draw()).toContain("Local result");
@@ -127,7 +127,7 @@ test("mouse controls never take the composer keyboard", async () => {
 
 test("SGR wheel follows the pointer without a focus change", async () => {
 	const t = setup();
-	await t.panel.show(t.write("long.txt", "Top line\n" + "Body\n".repeat(40)));
+	await t.panel.show(t.write("long.txt", `Top line\n${"Body\n".repeat(40)}`));
 	expect(t.draw()).toContain("Top line");
 	const wheel = (x: number) => t.panel.key({ name: "wheeldown", sequence: `\x1b[<65;${x};6M` } as ParsedKey);
 	expect(wheel(12)).toBe(false);
