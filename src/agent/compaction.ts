@@ -22,6 +22,7 @@
 
 import { recentUserTurns } from "./task-intent.ts";
 export { recentUserTurns } from "./task-intent.ts";
+import { matchCustomProvider } from "../provider/custom-providers.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type { ConversationMessage } from "../types/core.ts";
 import {
@@ -364,6 +365,14 @@ export function resolveCompactionThreshold(opts?: {
 	const window =
 		(typeof opts?.modelWindow === "number" && opts.modelWindow > 0 ? opts.modelWindow : undefined) ??
 		(opts?.model ? learnedContextWindow(opts.model) : undefined);
+	const customThreshold = opts?.model
+		? matchCustomProvider(opts.model)?.config.compactThreshold
+		: undefined;
+	if (typeof customThreshold === "number" && Number.isFinite(customThreshold) && customThreshold > 0) {
+		return window && Number.isFinite(window) && window > 0
+			? Math.min(customThreshold, Math.floor(window * SUMMARIZE_AT_WINDOW_FRACTION))
+			: customThreshold;
+	}
 	if (window && Number.isFinite(window) && window > 0) {
 		return Math.min(DEFAULT_THRESHOLD_TOKENS, Math.floor(window * SUMMARIZE_AT_WINDOW_FRACTION));
 	}

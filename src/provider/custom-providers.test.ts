@@ -15,6 +15,12 @@ import {
 	resolveProviderConfig,
 } from "./index.ts";
 import { prepareOpenAIWire } from "./openai-wire.ts";
+import { resolveCompactionThreshold } from "../agent/compaction.ts";
+import { prepareProviderWorkingSet } from "../agent/engine-working-set.ts";
+import { LocalToolOperationManager } from "../agent/operation-runtime.ts";
+import { createTurnGuardState } from "../agent/turn-guard.ts";
+import type { LLMProvider } from "./provider.ts";
+import type { ConversationMessage } from "../types/core.ts";
 
 const tempDirs: string[] = [];
 const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
@@ -197,5 +203,105 @@ describe("custom-providers", () => {
 			{ providerType: "custom", baseURL: "https://openrouter.ai/api/v1" },
 		);
 		expect("provider" in (plainWire.buildBody(undefined) as unknown as Record<string, unknown>)).toBe(false);
+	});
+
+	test("honors contextWindow and compactThreshold from custom-providers.json across working-set and compaction seams", async () => {
+		const home = makeTempHome();
+		writeFileSync(
+			join(home, "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					orcache: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						contextWindow: 360_000,
+						compactThreshold: 280_000,
+						models: ["deepseek/deepseek-v4.1-flash-1214"],
+					},
+					badwin: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						contextWindow: -5,
+						compactThreshold: "nope",
+						models: ["deepseek/deepseek-v4.1-flash-1214"],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_CUSTOM_GW_KEY = "sk-test-or";
+		resetCustomProvidersCacheForTest();
+
+		const match = matchCustomProvider("orcache/deepseek/deepseek-v4.1-flash-1214");
+		expect(match?.config.contextWindow).toBe(360_000);
+		expect(match?.config.compactThreshold).toBe(280_000);
+		expect(matchCustomProvider("badwin/deepseek/deepseek-v4.1-flash-1214")?.config.contextWindow).toBeUndefined();
+		expect(matchCustomProvider("badwin/deepseek/deepseek-v4.1-flash-1214")?.config.compactThreshold).toBeUndefined();
+
+		// resolveCompactionThreshold uses custom compactThreshold, but still clamps to a smaller modelWindow
+		expect(resolveCompactionThreshold({ model: "orcache/deepseek/deepseek-v4.1-flash-1214" })).toBe(280_000);
+		expect(
+			resolveCompactionThreshold({
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				modelWindow: 64_000,
+			}),
+		).toBe(Math.floor(64_000 * 0.85));
+		expect(
+			resolveCompactionThreshold({
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				thresholdTokens: 50_000,
+			}),
+		).toBe(50_000);
+
+		// Seam check: ~160k-token working set (400k chars / 2.5) fits untouched on 360k orcache,
+		// whereas the same history gets evicted on a default 150k provider.
+		const messages: ConversationMessage[] = [{ type: "user", content: "initial request" }];
+		for (let i = 0; i < 8; i++) {
+			messages.push({
+				type: "assistant",
+				content: `step ${i}`,
+				toolCalls: [{ id: `c${i}`, name: "Read", input: { file_path: `/f${i}.ts` } }],
+			});
+			messages.push({
+				type: "tool_result",
+				toolCallId: `c${i}`,
+				toolName: "Read",
+				content: `chunk-${i}-` + "x".repeat(50_000),
+			});
+		}
+		const fakeProvider = {} as LLMProvider;
+		const runSeam = async (model: string) =>
+			prepareProviderWorkingSet({
+				opts: {
+					provider: fakeProvider,
+					systemPrompt: "sys",
+					model,
+					maxTokens: 16_384,
+					tools: [],
+					messages,
+					executeTool: async () => ({ content: "" }),
+				},
+				messages: messages.slice(),
+				guard: createTurnGuardState(16_384),
+				operationManager: new LocalToolOperationManager(),
+				deferredSteering: undefined,
+				deferredSystems: undefined,
+				lastInput: 100_000,
+				inputBudgetFinalizing: false,
+				wallClockFinalizing: false,
+				reconcileOnlyNextAttempt: false,
+				contextOverflowScale: 1,
+				workingSetSummaryPending: false,
+				workingSetSummaryDisabled: false,
+			});
+
+		const orcacheOut = await runSeam("orcache/deepseek/deepseek-v4.1-flash-1214");
+		expect(orcacheOut.messages.length).toBe(messages.length);
+		expect(orcacheOut.messages[0]?.content).toBe("initial request");
+
+		const defaultOut = await runSeam("badwin/deepseek/deepseek-v4.1-flash-1214");
+		expect(defaultOut.messages[0]?.content).toContain("[Context budget:");
 	});
 });

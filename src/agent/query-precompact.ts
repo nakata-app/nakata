@@ -3,6 +3,7 @@
 // a failure is returned instead of yielded so the generator emits it in place.
 import type { ConversationMessage } from "../types/core.ts";
 import { notifyCompaction } from "../provider/cache-guard.ts";
+import { matchCustomProvider } from "../provider/custom-providers.ts";
 import { smallFastModel } from "../provider/index.ts";
 import { loadPreviousSummary, savePreviousSummary } from "../session/summary.ts";
 import { compact, fitContextBudget, shouldCompact } from "./compaction.ts";
@@ -22,7 +23,13 @@ export async function precompactMessages(
 	if (opts.compact?.enabled) {
 		const thresholdTokens = opts.compact.thresholdTokens;
 		// Bound summary input without splitting tool groups or losing user intent.
-		const MAX_CTX = 150_000;
+		const envWindow = Number(
+			process.env.NAKATA_CONTEXT_WINDOW_TOKENS ?? process.env.SVELKA_CONTEXT_WINDOW_TOKENS,
+		);
+		const MAX_CTX =
+			(Number.isFinite(envWindow) && envWindow > 0 ? envWindow : undefined) ??
+			matchCustomProvider(opts.model)?.config.contextWindow ??
+			150_000;
 		const known = opts.compact.knownContextTokens;
 		if (known === undefined || known > MAX_CTX) {
 			try {

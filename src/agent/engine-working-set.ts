@@ -5,6 +5,7 @@ import { DEFAULT_MAX_TURNS } from "../constants/common.ts";
 import { latestRevision, projectRevision, revisionTokens } from "./task-intent.ts";
 import { projectRepeatedReads } from "./read-context.ts";
 import { notifyCompaction } from "../provider/cache-guard.ts";
+import { matchCustomProvider } from "../provider/custom-providers.ts";
 import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
 import {
 	fitContextBudget,
@@ -129,9 +130,15 @@ export async function prepareProviderWorkingSet(deps: {
 		toolChoiceForTurn = suppressTools ? "none" : opts.toolChoice;
 	}
 
-	const configuredWindow = opts.maxContextTokens ?? Number(process.env.SVELKA_CONTEXT_WINDOW_TOKENS);
+	const envWindow = Number(
+		process.env.NAKATA_CONTEXT_WINDOW_TOKENS ?? process.env.SVELKA_CONTEXT_WINDOW_TOKENS,
+	);
+	const configuredWindow =
+		opts.maxContextTokens ??
+		(Number.isFinite(envWindow) && envWindow > 0 ? envWindow : undefined) ??
+		matchCustomProvider(opts.model)?.config.contextWindow;
 	const baseWindow = Math.min(
-		Number.isFinite(configuredWindow) && configuredWindow > 0 ? configuredWindow : 150_000,
+		Number.isFinite(configuredWindow) && configuredWindow! > 0 ? configuredWindow! : 150_000,
 		learnedContextWindow(opts.model) ?? Infinity,
 	);
 	const explicitRecentCap = Number(

@@ -8,6 +8,8 @@ export interface CustomProviderEntry {
 	apiKey?: string;
 	stripPrefix?: boolean;
 	provider?: Record<string, unknown>;
+	contextWindow?: number;
+	compactThreshold?: number;
 	models: string[];
 }
 
@@ -68,6 +70,16 @@ function parseEntry(raw: unknown): CustomProviderEntry | null {
 	}
 	if (obj.provider && typeof obj.provider === "object" && !Array.isArray(obj.provider)) {
 		entry.provider = obj.provider as Record<string, unknown>;
+	}
+	if (typeof obj.contextWindow === "number" && Number.isFinite(obj.contextWindow) && obj.contextWindow > 0) {
+		entry.contextWindow = Math.floor(obj.contextWindow);
+	}
+	if (
+		typeof obj.compactThreshold === "number" &&
+		Number.isFinite(obj.compactThreshold) &&
+		obj.compactThreshold > 0
+	) {
+		entry.compactThreshold = Math.floor(obj.compactThreshold);
 	}
 	return entry;
 }

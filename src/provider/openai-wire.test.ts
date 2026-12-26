@@ -3,6 +3,7 @@ import {
 	buildProviderFailureEvent,
 	clearToolUnsupportedCacheForTest,
 	isLocalOllamaEndpoint,
+	openRouterCacheKey,
 	parseRetryAfterMs,
 	prepareOpenAIWire,
 	retryFieldsFromError,
@@ -100,6 +101,62 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 		expect(wire.wireModel).toBe("deepseek-flash");
 		const body = wire.buildBody(wire.activeTools);
 		expect(body.tool_choice).toBe("auto");
+		expect("session_id" in body).toBe(false);
+		expect("prompt_cache_key" in body).toBe(false);
+	});
+
+	test("emits stable OpenRouter session_id and prompt_cache_key across turns, dynamic context, and compaction markers", () => {
+		const orBase = "https://openrouter.ai/api/v1";
+		const turn1 = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [
+					{
+						type: "user",
+						content: "Fix prompt cache hit rate\n\n[dynamic task context]\n# Current date\n2026-12-26",
+					},
+				],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "openrouter", baseURL: orBase },
+		).buildBody(undefined);
+
+		const turn2Compacted = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [
+					{ type: "system", content: "[Context budget: older assistant/tool history omitted]" },
+					{ type: "user", content: "Fix prompt cache hit rate" },
+					{ type: "assistant", content: "working on it" },
+				],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "openrouter", baseURL: orBase },
+		).buildBody(undefined);
+
+		const otherSession = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "Different task altogether" }],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "openrouter", baseURL: orBase },
+		).buildBody(undefined);
+
+		expect(typeof turn1.session_id).toBe("string");
+		expect(turn1.session_id).toBe(turn1.prompt_cache_key);
+		expect(turn2Compacted.session_id).toBe(turn1.session_id);
+		expect(otherSession.session_id).not.toBe(turn1.session_id);
+
+		// Non-OpenRouter endpoints and empty histories never receive OpenRouter routing fields.
+		expect(openRouterCacheKey("http://127.0.0.1:11434/v1", "deepseek-v4.1-flash", [{ type: "user", content: "hi" }])).toBeUndefined();
+		expect(openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [])).toBeUndefined();
 	});
 });
 

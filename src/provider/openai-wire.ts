@@ -1,5 +1,6 @@
 // OpenAI-compatible wire serialization, model capability gating, toolless fallback cache,
 // and provider error normalization.
+import { createHash } from "node:crypto";
 import type {
 	ChatCompletionContentPart,
 	ChatCompletionCreateParamsStreaming,
@@ -9,6 +10,7 @@ import type {
 import type {
 	CompletionEvent,
 	CompletionRequest,
+	ConversationMessage,
 	ImageContent,
 	ProviderType,
 	ToolDefinition,
@@ -37,6 +39,32 @@ export function openRouterAttribution(baseUrl: string | undefined): Record<strin
 		"X-OpenRouter-Title": "Nakata",
 		"X-OpenRouter-Categories": "cli-agent",
 	};
+}
+
+// Deterministic per-conversation sticky key for OpenRouter provider & KV-cache
+// routing (session_id + prompt_cache_key). Anchored on the first non-empty user
+// message (stripped of dynamic task context) so the key stays identical across
+// turns and across fitContextBudget marker prepends, while isolating concurrent
+// sessions/subagents. Never emitted for non-OpenRouter endpoints.
+export function openRouterCacheKey(
+	baseUrl: string | undefined,
+	wireModel: string,
+	messages: readonly ConversationMessage[],
+): string | undefined {
+	if (!baseUrl || !/^https:\/\/openrouter\.ai\//.test(baseUrl) || messages.length === 0) {
+		return undefined;
+	}
+	const anchorMsg =
+		messages.find((m) => m.type === "user" && m.content.trim().length > 0) ?? messages[0];
+	const raw = anchorMsg?.content ?? "";
+	const dynIdx = raw.indexOf("\n\n[dynamic task context]");
+	const stable = (dynIdx > 0 ? raw.slice(0, dynIdx) : raw).slice(0, 512);
+	if (!stable.trim()) return undefined;
+	const digest = createHash("sha256")
+		.update(`${wireModel}\0${stable}`)
+		.digest("hex")
+		.slice(0, 16);
+	return `nk-${digest}`;
 }
 
 // A fresh OpenRouter account has no credits, so the landing-page quickstart
@@ -536,6 +564,12 @@ export function prepareOpenAIWire(
 			// OpenAI/DeepSeek only stream usage when this is set; it arrives on a
 			// trailing choices-less chunk after finish_reason.
 			stream_options: { include_usage: true },
+			// Pin OpenRouter multi-turn sessions to one upstream provider + KV replica
+			// from request #1 (prevents cross-provider/worker cache misses).
+			...(() => {
+				const cacheKey = openRouterCacheKey(options.baseURL, wireModel, request.messages);
+				return cacheKey ? { session_id: cacheKey, prompt_cache_key: cacheKey } : {};
+			})(),
 			// Pass through OpenRouter provider routing rules (e.g. only/order/allow_fallbacks)
 			// configured on a custom-providers.json entry.
 			...(customMatch?.config.provider ? { provider: customMatch.config.provider } : {}),
