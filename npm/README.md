@@ -24,9 +24,22 @@ Works on macOS, Linux, and Windows (64-bit).
 
 ## Start in 2 steps
 
+**Option A — Nakata Go ($10/month, no API key needed):**
+
+Subscribe at [nakata.app/pricing](https://nakata.app/pricing) for hosted **DeepSeek V4.1 Flash** (1M context, sticky KV-cache, ~1B cached tokens/month), then run:
+
+```bash
+nakata
+/login go
+```
+
+Check your 5h / weekly / monthly usage anytime with `/login usage`.
+
+**Option B — Bring Your Own Key (free forever, Apache-2.0):**
+
 ```bash
 export OPENROUTER_API_KEY=sk-or-...
-# or DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / ...
+# or DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OLLAMA_BASE_URL
 nakata
 ```
 
