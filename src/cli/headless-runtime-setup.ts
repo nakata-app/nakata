@@ -38,7 +38,10 @@ import {
 	isTieredToolsRequested,
 	leanStartupNotice,
 	minimalEagerToolNames,
+	parseToolProfile,
+	resolveToolProfileNames,
 	tieredToolsNotice,
+	type ToolProfileName,
 } from "./registry-setup.ts";
 
 export interface BuildHeadlessToolSurfaceOptions {
@@ -46,6 +49,7 @@ export interface BuildHeadlessToolSurfaceOptions {
 	developmentChild: boolean;
 	permFlags: ReturnType<typeof resolvePermissionFlags>;
 	ctx: ToolContext;
+	toolProfile?: ToolProfileName;
 	writeStderr?: (chunk: string) => void;
 }
 
@@ -73,8 +77,24 @@ export function buildHeadlessToolSurface(
 	if (opts.lean) {
 		writeStderr(`[lean] ${leanStartupNotice(registry.toDefinitions().length)}\n`);
 	}
-	const tiered = !opts.lean || isTieredToolsRequested();
-	if (tiered) {
+	const explicitProfile =
+		opts.toolProfile ?? parseToolProfile(process.env.NAKATA_TOOL_PROFILE ?? process.env.SVELKA_TOOL_PROFILE);
+	let tiered = !opts.lean || isTieredToolsRequested();
+	if (explicitProfile) {
+		const profileNames = resolveToolProfileNames(explicitProfile);
+		if (profileNames === null) {
+			registry.clearVisible();
+			tiered = false;
+		} else {
+			registry.setVisible(profileNames);
+			tiered = true;
+			opts.ctx.attachVisibleTools = (names: string[]) => registry.attachVisible(names);
+			setWireAttachHandler((names) => registry.attachVisible(names));
+			writeStderr(
+				`[tiered] profile=${explicitProfile} · ${tieredToolsNotice(registry.toVisibleDefinitions().length, registry.toDefinitions().length)}\n`,
+			);
+		}
+	} else if (tiered) {
 		registry.setVisible(opts.lean ? coreToolNames() : minimalEagerToolNames());
 		opts.ctx.attachVisibleTools = (names: string[]) => registry.attachVisible(names);
 		setWireAttachHandler((names) => registry.attachVisible(names));

@@ -56,8 +56,11 @@
 		"lint": "sh -c 'if [ \"$1\" = \"--write=false\" ]; then exec biome check; else exec biome check \"$@\"; fi' --",
 		"lint:write": "biome check --write --unsafe",
 		"quality": "bun run typecheck && bun run lint",
+		"check:ratchet": "bun run scripts/ratchet-guard.ts --check-tools",
+		"check:perf": "bun run scripts/ratchet-guard.ts --check-perf",
+		"ratchet:update": "bun run scripts/ratchet-guard.ts --update-tools",
 		"test:refactor": "node --test scripts/refactor-integrity.test.mjs && node scripts/refactor-integrity.mjs --repository-policy",
-		"verify": "bun run typecheck && bun run lint && bun run test:refactor && bun run test:build-isolation && bun run test && bun run build"
+		"verify": "bun run typecheck && bun run lint && bun run check:ratchet && bun run test:refactor && bun run test:build-isolation && bun run test && bun run build"
 	},
 	"dependencies": {
 		"@alcalzone/ansi-tokenize": "^0.3.1",

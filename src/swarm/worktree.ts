@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -172,6 +172,94 @@ async function withRepoMergeLock<T>(repoRoot: string, fn: () => Promise<T> | T):
 	}
 }
 
+const MAX_CONFLICT_SCAN_BYTES = 2 * 1024 * 1024;
+const CONFLICT_START_RE = /^(?:<{7,}(?: |$)|\|{7,}(?: |$))/;
+const CONFLICT_MID_RE = /^={7,}$/;
+const CONFLICT_END_RE = /^>{7,}(?: |$)/;
+
+/**
+ * Scan file text line-by-line for unresolved git conflict markers.
+ *
+ * CRLF-safe and supports `merge.conflictMarkerSize > 7` (`{7,}`). Requires a
+ * `<<<<<<<` or `|||||||` opening marker before treating `=======` or `>>>>>>>`
+ * as a conflict divider, so legitimate Markdown setext heading underlines
+ * (`Title\n=======`) never trigger a false positive.
+ */
+export function hasUnresolvedConflictMarkers(content: string): boolean {
+	let inConflict = false;
+	for (const rawLine of content.split("\n")) {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (CONFLICT_START_RE.test(line)) {
+			inConflict = true;
+			continue;
+		}
+		if (inConflict && (CONFLICT_MID_RE.test(line) || CONFLICT_END_RE.test(line))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Return relative paths among `relPaths` that contain unresolved git conflict markers. */
+export function findConflictMarkedFiles(repoDir: string, relPaths: readonly string[]): string[] {
+	const marked: string[] = [];
+	for (const rel of relPaths) {
+		if (!rel) continue;
+		const abs = join(repoDir, rel);
+		try {
+			const st = statSync(abs);
+			if (!st.isFile() || st.size === 0 || st.size > MAX_CONFLICT_SCAN_BYTES) continue;
+			const buf = readFileSync(abs);
+			// Skip binary files containing NUL bytes
+			if (buf.includes(0)) continue;
+			if (hasUnresolvedConflictMarkers(buf.toString("utf8"))) {
+				marked.push(rel);
+			}
+		} catch {
+			/* deleted or unreadable path — skip */
+		}
+	}
+	return marked;
+}
+
+function parsePorcelainPaths(porcelainStdout: string): string[] {
+	const paths: string[] = [];
+	for (const raw of porcelainStdout.split("\n")) {
+		if (raw.length < 4) continue;
+		let p = raw.slice(3).trim();
+		const arrow = p.indexOf(" -> ");
+		if (arrow !== -1) p = p.slice(arrow + 4).trim();
+		if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
+		if (p) paths.push(p);
+	}
+	return paths;
+}
+
+/**
+ * Identify untracked directories in the worktree that themselves contain a
+ * `.git` entry (embedded nested repositories / worktrees). Excluding them from
+ * `git add -A` prevents accidentally staging mode-160000 gitlinks.
+ */
+export function listEmbeddedGitRepos(worktreePath: string, porcelainStdout: string): string[] {
+	const embedded: string[] = [];
+	for (const raw of porcelainStdout.split("\n")) {
+		if (!raw.startsWith("?? ")) continue;
+		let rel = raw.slice(3).trim();
+		if (rel.startsWith('"') && rel.endsWith('"')) rel = rel.slice(1, -1);
+		const clean = rel.replace(/\/+$/, "");
+		if (!clean) continue;
+		const abs = join(worktreePath, clean);
+		try {
+			if (statSync(abs).isDirectory() && existsSync(join(abs, ".git"))) {
+				embedded.push(clean);
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+	return embedded;
+}
+
 type DirtyCommitResult =
 	| { ok: true; commits: number }
 	| { ok: false; detail: string };
@@ -185,21 +273,49 @@ function commitDirtyWorktreeChanges(
 	if (!status.ok) {
 		return { ok: false, detail: `git status failed in worktree: ${status.stderr || status.stdout}` };
 	}
-	if (status.stdout.length > 0) {
-		const staged = runGit(handle.path, ["add", "-A", "--", ".", ":!.nakata", ":!.svelka"]);
-		if (!staged.ok) {
-			return { ok: false, detail: `git add failed in worktree: ${staged.stderr || staged.stdout}` };
+	const embeddedRepos = status.stdout.length > 0 ? listEmbeddedGitRepos(handle.path, status.stdout) : [];
+	const excludeSpecs = [":!.nakata", ":!.svelka", ...embeddedRepos.map((dir) => `:!${dir}`)];
+
+	if (!noVerify) {
+		// Verified merge path: refuse to merge files that still carry unresolved
+		// conflict markers (whether uncommitted or committed inside the worktree).
+		const dirtyPaths = status.stdout.length > 0 ? parsePorcelainPaths(status.stdout) : [];
+		const committedDiff = runGit(handle.path, ["diff", "--name-only", `HEAD...${handle.branch}`]);
+		const baseDiff = runGit(handle.repoRoot, ["diff", "--name-only", `HEAD..${handle.branch}`]);
+		const candidates = Array.from(
+			new Set([
+				...dirtyPaths.filter((p) => !embeddedRepos.some((d) => p === d || p === `${d}/` || p.startsWith(`${d}/`))),
+				...(committedDiff.ok && committedDiff.stdout ? committedDiff.stdout.split("\n") : []),
+				...(baseDiff.ok && baseDiff.stdout ? baseDiff.stdout.split("\n") : []),
+			]),
+		);
+		const marked = findConflictMarkedFiles(handle.path, candidates);
+		if (marked.length > 0) {
+			return {
+				ok: false,
+				detail: `Unresolved git conflict markers in worktree file(s): ${marked.join(", ")}`,
+			};
 		}
-		const commitArgs = [
-			"-c", "user.name=nakata-swarm",
-			"-c", "user.email=swarm@nakata.local",
-			"commit",
-			...(noVerify ? ["--no-verify"] : []),
-			"-m", commitMessage,
-		];
-		const committed = runGit(handle.path, commitArgs);
-		if (!committed.ok) {
-			return { ok: false, detail: `git commit failed in worktree: ${committed.stderr || committed.stdout}` };
+	}
+
+	if (status.stdout.length > 0) {
+		const filteredStatus = runGit(handle.path, ["status", "--porcelain", "--", ".", ...excludeSpecs]);
+		if (filteredStatus.ok && filteredStatus.stdout.length > 0) {
+			const staged = runGit(handle.path, ["add", "-A", "--", ".", ...excludeSpecs]);
+			if (!staged.ok) {
+				return { ok: false, detail: `git add failed in worktree: ${staged.stderr || staged.stdout}` };
+			}
+			const commitArgs = [
+				"-c", "user.name=nakata-swarm",
+				"-c", "user.email=swarm@nakata.local",
+				"commit",
+				...(noVerify ? ["--no-verify"] : []),
+				"-m", commitMessage,
+			];
+			const committed = runGit(handle.path, commitArgs);
+			if (!committed.ok) {
+				return { ok: false, detail: `git commit failed in worktree: ${committed.stderr || committed.stdout}` };
+			}
 		}
 	}
 	const countRes = runGit(handle.repoRoot, ["rev-list", "--count", `HEAD..${handle.branch}`]);
@@ -273,12 +389,16 @@ export async function commitAndMergeWorktree(
 			"merge", "--no-ff", "--no-edit", handle.branch,
 		]);
 		if (!merged.ok) {
+			const unmerged = runGit(handle.repoRoot, ["diff", "--name-only", "--diff-filter=U"]);
+			const conflictList = unmerged.ok && unmerged.stdout ? unmerged.stdout.split("\n").filter(Boolean) : [];
 			runGit(handle.repoRoot, ["merge", "--abort"]);
+			const rawDetail = (merged.stderr || merged.stdout || "merge conflict").slice(0, 500);
+			const suffix = conflictList.length > 0 ? ` [conflicted: ${conflictList.join(", ")}]` : "";
 			return {
 				status: "conflict",
 				branch: handle.branch,
 				path: handle.path,
-				detail: (merged.stderr || merged.stdout || "merge conflict").slice(0, 600),
+				detail: `${rawDetail}${suffix}`.slice(0, 600),
 			};
 		}
 

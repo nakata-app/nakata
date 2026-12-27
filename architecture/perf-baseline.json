@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "thresholdPct": 35,
+  "minSlackMs": 25,
+  "runs": 5,
+  "warmup": 1,
+  "entries": [
+    {
+      "id": "cli.cold-start",
+      "label": "nakata --version native binary cold start",
+      "metric": "cold-start-ms",
+      "valueMs": 12.8,
+      "recordedAt": "2026-12-27T09:29:45.943Z",
+      "platform": "darwin/arm64"
+    }
+  ]
+}

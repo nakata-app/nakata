@@ -151,6 +151,49 @@ describe("Anthropic prompt-cache breakpoints and TTL", () => {
 		expect(tailBlocks[tailBlocks.length - 1]?.cache_control).toEqual(plain);
 		expect(headers["anthropic-beta"]).toBeUndefined();
 	});
+
+	test("multi-turn native request stays within Anthropic 4-breakpoint cap while marking two newest message boundaries", async () => {
+		let captured: Record<string, unknown> | undefined;
+		globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+			captured = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			return sse([
+				{ type: "message_start", message: { usage: { input_tokens: 10 } } },
+				{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			]);
+		}) as unknown as typeof fetch;
+		const provider = new AnthropicProvider({
+			type: "anthropic",
+			model: "claude-sonnet-4-5",
+			apiKey: "test-placeholder-not-real",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const tool = { name: "Read", description: "read", parametersJsonSchema: { type: "object" } };
+		for await (const _ev of provider.complete(
+			makeRequest({
+				tools: [tool],
+				messages: [
+					{ type: "user", content: "turn 1" },
+					{ type: "assistant", content: "reply 1" },
+					{ type: "user", content: "turn 2" },
+					{ type: "assistant", content: "reply 2" },
+				],
+			}),
+		)) { /* drain */ }
+		const body = captured!;
+		const msgs = body.messages as { content: string | Record<string, unknown>[] }[];
+		let totalMarkers = 0;
+		for (const t of (body.tools as Record<string, unknown>[]) ?? []) if (t.cache_control) totalMarkers += 1;
+		for (const s of (body.system as Record<string, unknown>[]) ?? []) if (s.cache_control) totalMarkers += 1;
+		for (const m of msgs) {
+			if (Array.isArray(m.content)) {
+				for (const b of m.content) if (b.cache_control) totalMarkers += 1;
+			}
+		}
+		expect(totalMarkers).toBeLessThanOrEqual(4);
+		expect(Array.isArray(msgs[2]!.content) && msgs[2]!.content[0]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		expect(Array.isArray(msgs[3]!.content) && msgs[3]!.content[0]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+	});
 });
 
 describe("Anthropic broken tool_use guard", () => {

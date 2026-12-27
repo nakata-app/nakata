@@ -185,6 +185,45 @@ export function buildCoreRegistry(): ToolRegistry {
 }
 
 /**
+ * Ultra-lean read-only exploration profile (5 tools) for scout/research runs.
+ * Keeps initial wire tool-schema payload minimal while ToolSearch allows
+ * on-demand expansion if needed.
+ */
+export function scoutToolNames(): string[] {
+  return ["Read", "Glob", "Grep", "LS", "ToolSearch"];
+}
+
+export const TOOL_PROFILE_NAMES = ["scout", "minimal", "lean", "interactive", "full"] as const;
+export type ToolProfileName = (typeof TOOL_PROFILE_NAMES)[number];
+
+export function parseToolProfile(raw: string | undefined): ToolProfileName | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  return (TOOL_PROFILE_NAMES as readonly string[]).includes(v)
+    ? (v as ToolProfileName)
+    : undefined;
+}
+
+/**
+ * Resolve a named tool-visibility profile into its initial visible tool names,
+ * or `null` for `"full"` (unrestricted surface).
+ */
+export function resolveToolProfileNames(profile: ToolProfileName): string[] | null {
+  switch (profile) {
+    case "scout":
+      return scoutToolNames();
+    case "minimal":
+      return minimalEagerToolNames();
+    case "lean":
+      return coreToolNames();
+    case "interactive":
+      return interactiveCoreToolNames();
+    case "full":
+      return null;
+  }
+}
+
+/**
  * Minimal coding core kept visible on turn 1 in lazy-full mode.
  * All other tools (105+) stay registered and reachable via ToolSearch / EnableMcp.
  */

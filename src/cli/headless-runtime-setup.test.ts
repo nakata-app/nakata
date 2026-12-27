@@ -39,6 +39,42 @@ describe("headless-runtime-setup", () => {
 		expect(visibleNames).not.toContain("Bash");
 	});
 
+	test("buildHeadlessToolSurface honors explicit toolProfile ('scout' restricts visible tools to 5 while keeping full registry; 'full' unrestricts)", () => {
+		const scoutStderr: string[] = [];
+		const scoutSurface = buildHeadlessToolSurface({
+			lean: false,
+			developmentChild: false,
+			permFlags: { allow: [], deny: [], mode: undefined },
+			ctx: makeCtx(),
+			toolProfile: "scout",
+			writeStderr: (chunk) => scoutStderr.push(chunk),
+		});
+		expect(scoutSurface.tiered).toBe(true);
+		expect(scoutStderr.join("")).toContain("profile=scout");
+		expect(scoutSurface.registry.toVisibleDefinitions().map((d) => d.name).sort()).toEqual([
+			"Glob",
+			"Grep",
+			"LS",
+			"Read",
+			"ToolSearch",
+		]);
+		// Execution registry stays complete for permissions/ToolSearch expansion
+		expect(scoutSurface.registry.get("Bash")).toBeDefined();
+
+		const fullSurface = buildHeadlessToolSurface({
+			lean: false,
+			developmentChild: false,
+			permFlags: { allow: [], deny: [], mode: undefined },
+			ctx: makeCtx(),
+			toolProfile: "full",
+			writeStderr: () => {},
+		});
+		expect(fullSurface.tiered).toBe(false);
+		expect(fullSurface.registry.toVisibleDefinitions().length).toBe(
+			fullSurface.registry.toDefinitions().length,
+		);
+	});
+
 	test("wireHeadlessContextTools wires SlashCommand and Skill loading with truthful errors", async () => {
 		const ctx = makeCtx();
 		const commandRegistry = buildCommandRegistry();

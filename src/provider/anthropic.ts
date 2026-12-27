@@ -23,6 +23,11 @@ import { recordPromptState, checkCacheBreak, startRequestTiming } from "./cache-
 import { normalizeStopReason } from "./stop-reason.ts";
 import { collectCompletionText, maxToolArgumentChars } from "./stream-collect.ts";
 import { condenseErrorBody } from "./error-body.ts";
+import {
+	ANTHROPIC_MAX_BREAKPOINTS,
+	applyRollingMessageCacheBreakpoints,
+	capAnthropicCacheBreakpoints,
+} from "./anthropic-cache-breakpoints.ts";
 import { readChunkWithIdleTimeout } from "./stream-idle-timeout.ts";
 
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -286,21 +291,13 @@ export class AnthropicProvider implements LLMProvider {
 			messages: toAnthropicMessages(sanitizeToolPairing(request.messages)),
 			stream: true,
 		};
-		// Rolling conversation breakpoint (Claude Code parity): system+tools marks
-		// alone leave the growing agent-loop history billed at full price every
-		// turn. Marking the tail block of the newest message caches the whole
-		// conversation prefix; the mark advances one turn per request, so each
-		// turn pays full price only for its new suffix.
-		{
-			const msgs = body.messages as { role: string; content: string | AnthropicContentBlock[] }[];
-			const tailMsg = msgs[msgs.length - 1];
-			type Cacheable = AnthropicContentBlock & { cache_control?: { type: "ephemeral"; ttl?: string } };
-			if (tailMsg && Array.isArray(tailMsg.content) && tailMsg.content.length > 0) {
-				(tailMsg.content[tailMsg.content.length - 1] as Cacheable).cache_control = cacheMark();
-			} else if (tailMsg && typeof tailMsg.content === "string" && tailMsg.content.length > 0) {
-				tailMsg.content = [{ type: "text", text: tailMsg.content, cache_control: cacheMark() } as Cacheable];
-			}
-		}
+		// Rolling two-boundary conversation breakpoints: mark both the newest turn
+		// and the previous turn boundary so turns with many parallel tool calls do
+		// not overrun Anthropic's bounded automatic look-back window.
+		applyRollingMessageCacheBreakpoints(
+			body.messages as { role: string; content: string | Record<string, unknown>[] }[],
+			cacheMark,
+		);
 		if (request.tools.length > 0) {
 			const tools = request.tools.map(toAnthropicTool);
 			// Cache the tool definitions too: cache_control on the LAST tool so the
@@ -312,6 +309,10 @@ export class AnthropicProvider implements LLMProvider {
 			last.cache_control = cacheMark();
 			body.tools = tools;
 		}
+		// Single chokepoint: Anthropic rejects >4 global cache_control markers with
+		// HTTP 400. Cap right before snapshotting and serialization so cache-guard
+		// and wire payload stay identical.
+		capAnthropicCacheBreakpoints(body, ANTHROPIC_MAX_BREAKPOINTS);
 		if (request.toolChoice && request.tools.length > 0) {
 			body.tool_choice =
 				request.toolChoice === "required"
