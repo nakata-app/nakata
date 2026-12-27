@@ -255,4 +255,89 @@ describe("engine-working-set", () => {
 		expect(prepared.messages.length).toBe(denseButShortReal.length);
 		expect(prepared.messages[0]?.content).toBe("start");
 	});
+
+	test("prepareProviderWorkingSet triggers summarizeWorkingSet at custom-provider compactThreshold on 1M window", async () => {
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevKey = process.env.TEST_WS_THRESH_KEY;
+		const tempHome = mkdtempSync(join(tmpdir(), "nakata-ws-thresh-"));
+		const model = "ws-thresh/deepseek-v4.1";
+		try {
+			writeFileSync(
+				join(tempHome, "custom-providers.json"),
+				JSON.stringify({
+					providers: {
+						"ws-thresh": {
+							baseUrl: "https://openrouter.ai/api/v1",
+							apiKeyEnv: "TEST_WS_THRESH_KEY",
+							stripPrefix: true,
+							contextWindow: 1_048_576,
+							compactThreshold: 280_000,
+							models: ["deepseek-v4.1"],
+						},
+					},
+				}),
+			);
+			process.env.NAKATA_RUNTIME_HOME = tempHome;
+			process.env.SVELKA_RUNTIME_HOME = tempHome;
+			process.env.TEST_WS_THRESH_KEY = "sk-test-thresh";
+			resetCustomProvidersCacheForTest();
+
+			let summarizeCalls = 0;
+			const summarizeWorkingSet = async (msgs: ConversationMessage[]) => {
+				summarizeCalls++;
+				return [{ type: "system" as const, content: "[Earlier conversation summary]\nCompacted." }, ...msgs.slice(-1)];
+			};
+			const baseMsgs: ConversationMessage[] = [
+				{ type: "user", content: "goal" },
+				{ type: "assistant", content: "step 1" },
+				{ type: "user", content: "continue" },
+			];
+
+			const under = await prepareProviderWorkingSet({
+				opts: makeBaseOpts({ model, maxTokens: 8192, messages: baseMsgs, summarizeWorkingSet }),
+				messages: baseMsgs.slice(),
+				guard: createTurnGuardState(8192),
+				operationManager: new LocalToolOperationManager(),
+				deferredSteering: undefined,
+				deferredSystems: undefined,
+				lastInput: 250_000,
+				inputBudgetFinalizing: false,
+				wallClockFinalizing: false,
+				reconcileOnlyNextAttempt: false,
+				contextOverflowScale: 1,
+				workingSetSummaryPending: false,
+				workingSetSummaryDisabled: false,
+			});
+			expect(summarizeCalls).toBe(0);
+			expect(under.messages.length).toBe(3);
+
+			const over = await prepareProviderWorkingSet({
+				opts: makeBaseOpts({ model, maxTokens: 8192, messages: baseMsgs, summarizeWorkingSet }),
+				messages: baseMsgs.slice(),
+				guard: createTurnGuardState(8192),
+				operationManager: new LocalToolOperationManager(),
+				deferredSteering: undefined,
+				deferredSystems: undefined,
+				lastInput: 290_000,
+				inputBudgetFinalizing: false,
+				wallClockFinalizing: false,
+				reconcileOnlyNextAttempt: false,
+				contextOverflowScale: 1,
+				workingSetSummaryPending: false,
+				workingSetSummaryDisabled: false,
+			});
+			expect(summarizeCalls).toBe(1);
+			expect(over.messages[0]?.content).toContain("[Earlier conversation summary]");
+		} finally {
+			resetCustomProvidersCacheForTest();
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevKey === undefined) delete process.env.TEST_WS_THRESH_KEY;
+			else process.env.TEST_WS_THRESH_KEY = prevKey;
+			rmSync(tempHome, { recursive: true, force: true });
+		}
+	});
 });

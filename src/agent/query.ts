@@ -219,9 +219,14 @@ export interface QueryOptions {
 		knownContextTokens?: number;
 		/**
 		 * Whether to allow mid-run working set summarization in the engine loop during
-		 * long single runs when context exceeds SUMMARIZE_AT_WINDOW_FRACTION. Default: true when compact is present.
+		 * long single runs when context exceeds resolveCompactionThreshold(). Default: true when compact is present.
 		 */
 		intraRun?: boolean;
+		/**
+		 * True when initial `messages` is only a bounded tail window of a larger session
+		 * on disk, so intra-run compaction must remain in-memory instead of rewriting disk.
+		 */
+		priorCapped?: boolean;
 	};
 
 	// Optional: retry
@@ -724,6 +729,7 @@ export async function* runQuery(
 			})
 		: () => {};
 	let lastRecordedLifecycle = "";
+	let intraRunCompacted = false;
 	try {
 		if (process.env.SVELKA_DEBUG_RENDERLOOP === "1") {
 			const fs = await import("node:fs");
@@ -757,6 +763,9 @@ export async function* runQuery(
 						{ ...opts, compact: { ...opts.compact, enabled: true, thresholdTokens: 0, knownContextTokens: undefined } },
 						working,
 					);
+					if (summarized.ok && summarized.messages !== working) {
+						intraRunCompacted = true;
+					}
 					return summarized.ok ? summarized.messages : working;
 				}
 				: undefined,
@@ -945,7 +954,7 @@ export async function* runQuery(
 						yield { ...released, content: sanitizeUntrustedModelOutput(released.content ?? "") };
 					}
 					streamGuard.clearNarrationBuffer();
-					yield* handleQueryDone({ event, opts, turn, accumulatedText, accumulatedThinking, pendingToolCalls, guardedPrompt, drainGreetingFilter, guardPersisted, guardValue, guardedToolCalls, turnStart, gitBaseline, actMirror, evolutionObserver, finishEpisode, injection, originalUserText, retrievedMemoryIdsForFeedback });
+					yield* handleQueryDone({ event, opts, turn, accumulatedText, accumulatedThinking, pendingToolCalls, guardedPrompt, drainGreetingFilter, guardPersisted, guardValue, guardedToolCalls, turnStart, gitBaseline, actMirror, evolutionObserver, finishEpisode, injection, originalUserText, retrievedMemoryIdsForFeedback, intraRunCompacted });
 					break;
 				}
 

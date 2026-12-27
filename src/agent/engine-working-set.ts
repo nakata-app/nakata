@@ -12,11 +12,12 @@ import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
 import {
 	fitContextBudget,
 	parseToolResultTrimMode,
+	resolveCompactionThreshold,
 	resolveRecentToolOutputCap,
 	trimAgedToolResults,
 	trimAgedToolResultsDependencyAware,
 } from "./compaction.ts";
-import { learnedContextWindow, SUMMARIZE_AT_WINDOW_FRACTION } from "./context-window.ts";
+import { learnedContextWindow } from "./context-window.ts";
 import type { RunAgentOptions } from "./engine.ts";
 import type { ToolOperationManager } from "./operation-runtime.ts";
 import type { TurnGuardState } from "./turn-guard.ts";
@@ -195,7 +196,13 @@ export async function prepareProviderWorkingSet(deps: {
 	}
 
 	const contextWindow = Math.floor(baseWindow * contextOverflowScale);
-	if (lastInput > contextWindow * SUMMARIZE_AT_WINDOW_FRACTION) {
+	const summaryThreshold = Math.floor(
+		resolveCompactionThreshold({
+			model: opts.model,
+			modelWindow: baseWindow,
+		}) * contextOverflowScale,
+	);
+	if (lastInput > summaryThreshold) {
 		if (workingSetSummaryPending) workingSetSummaryDisabled = true;
 		else if (opts.summarizeWorkingSet && !workingSetSummaryDisabled && !guard.asyncPending) {
 			messages = await opts.summarizeWorkingSet(messages);

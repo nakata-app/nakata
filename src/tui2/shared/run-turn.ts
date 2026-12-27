@@ -9,7 +9,7 @@ import { existsSync, readFileSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { readManualVerdictFromEnv } from "../../advisor/manual-source.ts";
 import { createAdvisorRuntime } from "../../advisor/runtime.ts";
-import { compact, estimateTokens, shouldCompact } from "../../agent/compaction.ts";
+import { compact, estimateTokens, resolveCompactionThreshold, shouldCompact } from "../../agent/compaction.ts";
 import type { EngineEvent } from "../../agent/engine.ts";
 import { messageListChars } from "../../agent/engine-working-set.ts";
 import { runQuery } from "../../agent/query.ts";
@@ -106,6 +106,10 @@ export interface RunTurnDeps {
 	isCommandAttempt: (prompt: string) => boolean;
 	setQueued: (q: string[]) => void;
 	steering: { signal: () => AbortSignal; acknowledge: () => void } | null;
+	rolloverCompactedSession?: (
+		previous: SessionHandle,
+		compacted: ConversationMessage[],
+	) => SessionHandle;
 	/** Optional raw engine-event sink for the immediate-mode TUI. The React TUI
 	 *  renders via setMessages; the core TUI feeds these events into its own
 	 *  bounded TurnState instead. When set, setMessages is still called (the
@@ -121,7 +125,7 @@ export async function runTurn(
 	internalSystem = false,
 ): Promise<void> {
 	// Capture before hooks/compiler await: /clear or /resume cannot retarget this turn.
-	const handle = deps.sessionRef.current;
+	let handle = deps.sessionRef.current;
 	// Preflight is part of the turn: Esc must cancel interpretation and Git too.
 	const turnAc = new AbortController();
 	deps.turnAcRef.current = turnAc;
@@ -333,16 +337,17 @@ export async function runTurn(
 	);
 	let prior = priorWindow.messages as ConversationMessage[];
 	// If the on-disk history was larger than our bounded read, the view is
-	// truncated: we must NOT persist-compact it (rewriteSession would drop the
-	// earlier history permanently). RAM is already capped by the bounded read, so
-	// skip the persist pass and let runQuery's in-memory compaction bound context.
-	const priorCapped = priorWindow.truncated;
+	// truncated: never overwrite the prior session in place, roll over cleanly
+	// onto a new compacted continuation session when supported (archiving the
+	// old >1200 session untouched for /resume), or fall back to in-memory compaction.
+	let priorCapped = priorWindow.truncated;
 	mark("after-read-session");
 	// Auto-compaction must PERSIST: the next turn reloads from disk, so an
 	// in-memory-only compaction (runQuery's) would be undone. When the history
 	// is large, summarise + rewrite the session here, before the turn. The gate
 	// uses the provider's REAL last-turn input count (deps.contextTokens) when known,
-	// not the char estimate, so it does not compact early and shed history.
+	// unless an interrupted in-memory compaction left deps.contextTokens far below
+	// the uncompacted disk history.
 	// --- 2026-08-06: footprint-tetikli compact istegi ---
 	// swap-guard.sh, hedef surecin footprint'i FOOT_COMPACT_MB esigini asinca
 	// ~/.svelka/compact-request dosyasini yazar (jetsam footprint'e gore oldurur;
@@ -360,10 +365,20 @@ export async function runTurn(
 	} catch {
 		/* dosya okunamazsa sessiz gec — compact zaten token esigiyle de tetiklenir */
 	}
+	const estPriorTokens = estimateTokens(prior);
+	const compactThreshold = resolveCompactionThreshold({ model: deps.model });
+	const effectiveActualTokens =
+		deps.contextTokens > 0 &&
+		!(estPriorTokens > compactThreshold && deps.contextTokens < estPriorTokens * 0.35)
+			? deps.contextTokens
+			: undefined;
+	const canPersistCompaction = !priorCapped || Boolean(deps.rolloverCompactedSession);
+	let preTurnCompacted = false;
 	if (
-		!priorCapped &&
-		(footprintRequested ||
-			shouldCompact(prior, { actualTokens: deps.contextTokens, model: deps.model }))
+		canPersistCompaction &&
+		(priorCapped ||
+			footprintRequested ||
+			shouldCompact(prior, { actualTokens: effectiveActualTokens, model: deps.model }))
 	) {
 		const compactId = `auto-compact-${Date.now()}`;
 		const settleCompact = (content: string, isError: boolean): void => {
@@ -409,9 +424,15 @@ export async function runTurn(
 				},
 			);
 			turnSignal.throwIfAborted();
-			rewriteSession(handle, compacted);
-			const priorTokens = estimateTokens(prior);
+			if (priorCapped && deps.rolloverCompactedSession) {
+				handle = deps.rolloverCompactedSession(handle, compacted);
+				priorCapped = false;
+			} else {
+				rewriteSession(handle, compacted);
+			}
+			const priorTokens = estPriorTokens;
 			prior = compacted;
+			preTurnCompacted = true;
 			settleCompact(
 				`Context compacted (${priorTokens.toLocaleString("tr-TR")} → ${estimateTokens(compacted).toLocaleString("tr-TR")} tokens estimate; prior session retained for /resume).`,
 				false,
@@ -592,9 +613,16 @@ export async function runTurn(
 		retry: { maxRetries: 3 },
 		doomLoopPolicy: process.env.SVELKA_DOOM_LOOP_POLICY === "stop" ? "stop" : "recover",
 		turnAuthority,
-		// Compaction is handled (and persisted) above; don't double-compact.
-		compact: { enabled: false },
-		initialContextTokens: deps.contextTokens,
+		// Pre-turn compaction already ran (and persisted) above when needed; keep
+		// intraRun enabled so long /goal or multi-tool turns still compact mid-run
+		// at compactThreshold. If prior was capped without rollover, let runQuery compact in-memory.
+		compact: {
+			enabled: priorCapped && !preTurnCompacted,
+			intraRun: true,
+			priorCapped,
+			...(priorCapped && effectiveActualTokens ? { knownContextTokens: effectiveActualTokens } : {}),
+		},
+		initialContextTokens: preTurnCompacted ? estimateTokens(prior) : deps.contextTokens,
 		initialContextChars: priorChars,
 		onProviderRequest: deps.keepaliveSnapshotRef
 			? (snapshot) => {

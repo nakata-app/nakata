@@ -59,7 +59,7 @@ import { createStdinAsker } from "./stream-ask.ts";
 import { createStreamInput } from "./stream-input.ts";
 import { loadSettings, persistUserAllowRule } from "../config/settings.ts";
 import {
-	readSession,
+	readSessionWindow,
 	setSessionClosedAt,
 } from "../session/store.ts";
 import { activateProfileFromArgv, runtimeHome } from "../profile/runtime.ts";
@@ -720,17 +720,20 @@ async function main(): Promise<void> {
 	// rewrite the disk with the truncated view — that would permanently drop the
 	// earlier history. The bounded read already keeps RAM flat, so we skip the
 	// persist pass and let runQuery's in-memory compaction bound the context.
-	const priorBase = streamTurn === 0 ? started.prior : readSession(session.id, ctx.cwd, runtimeHome(), 1200);
-	const { messages: priorMessages, compacted: priorCompacted } =
-		streamTurn === 0 && started.priorCapped
-			? { messages: priorBase, compacted: false }
-			: await compactAndPersist(
-					priorBase,
-					provider,
-					providerConfig.model,
-					session,
-					{ signal: ac.signal, cwd: ctx.cwd },
-				);
+	const tailWindow = streamTurn === 0
+		? null
+		: readSessionWindow(session.id, ctx.cwd, runtimeHome(), 1200);
+	const priorBase = streamTurn === 0 ? started.prior : tailWindow!.messages;
+	const priorCapped = streamTurn === 0 ? started.priorCapped : tailWindow!.truncated;
+	const { messages: priorMessages, compacted: priorCompacted } = priorCapped
+		? { messages: priorBase, compacted: false }
+		: await compactAndPersist(
+				priorBase,
+				provider,
+				providerConfig.model,
+				session,
+				{ signal: ac.signal, cwd: ctx.cwd },
+			);
 
 	// runQuery wraps the ONE engine (runAgent): retry decorator + permission
 	// gating + session persistence + optional compaction.
@@ -861,6 +864,7 @@ async function main(): Promise<void> {
 		compact: {
 			enabled: !priorCompacted,
 			intraRun: true,
+			priorCapped,
 			knownContextTokens: loadUsage(ctx.cwd, session.id).context || undefined,
 		},
 		signal: ac.signal,

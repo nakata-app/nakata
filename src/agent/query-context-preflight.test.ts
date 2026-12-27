@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetCustomProvidersCacheForTest } from "../provider/custom-providers.ts";
+import { createSession, readSession } from "../session/store.ts";
 import { rememberContextWindow } from "./context-window.ts";
 import { runQuery } from "./query.ts";
 import { compact, estimateTokens, sanitizeToolPairs } from "./compaction.ts";
@@ -224,5 +225,103 @@ test("runQuery preserves custom-provider compactThreshold and contextWindow when
 		else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
 		if (prevKey === undefined) delete process.env.TEST_PREFLIGHT_OR_KEY;
 		else process.env.TEST_PREFLIGHT_OR_KEY = prevKey;
+	}
+});
+
+test("runQuery intraRun summarizes at custom compactThreshold and persists only when session is not priorCapped", async () => {
+	const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+	const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+	const prevKey = process.env.TEST_INTRARUN_OR_KEY;
+	const model = "orcache-intrarun/deepseek-v4.1";
+	try {
+		writeFileSync(
+			join(home, "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					"orcache-intrarun": {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_INTRARUN_OR_KEY",
+						stripPrefix: true,
+						contextWindow: 1_048_576,
+						compactThreshold: 280_000,
+						models: ["deepseek-v4.1"],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_INTRARUN_OR_KEY = "sk-test-intrarun";
+		resetCustomProvidersCacheForTest();
+
+		const runScenario = async (priorCapped: boolean) => {
+			const session = createSession(home, home);
+			const requests: CompletionRequest[] = [];
+			const summaries: CompletionRequest[] = [];
+			let turnCount = 0;
+			const provider: LLMProvider = {
+				type: "openai",
+				model,
+				async *complete(request) {
+					requests.push({ ...request, messages: structuredClone(request.messages) });
+					turnCount++;
+					if (turnCount === 1) {
+						yield { type: "tool_call", toolCall: { id: "t1", name: "Echo", input: {} } };
+						yield { type: "done", stopReason: "tool_use", usage: { input: 290_000, output: 20 } };
+						return;
+					}
+					yield { type: "text", content: "All done." };
+					yield { type: "done", stopReason: "end_turn", usage: { input: 25_000, output: 15 } };
+				},
+				async completeSync(request) {
+					summaries.push({ ...request, messages: structuredClone(request.messages) });
+					return "<summary>Mid-run goal summary</summary>";
+				},
+				async healthCheck() { return true; },
+				async listModels() { return [model]; },
+			};
+			const prior = history(200);
+			for (const m of prior.slice(0, -1)) {
+				const { appendMessage } = await import("../session/store.ts");
+				appendMessage(session, m);
+			}
+			for await (const _ of runQuery({
+				provider,
+				model,
+				systemPrompt: "sys",
+				messages: prior,
+				session: { handle: session, cwd: home },
+				evolution: { home, cwd: home },
+				executionGuard: false,
+				maxTokens: 100,
+				maxTurns: 4,
+				tools: [{ name: "Echo", description: "echo", parametersJsonSchema: { type: "object" } }],
+				executeTool: async () => ({ content: "ok" }),
+				compact: { enabled: false, intraRun: true, priorCapped, keepRecent: 2 },
+			})) {
+				/* consume */
+			}
+			return { requests, summaries, disk: readSession(session.id, home, home) };
+		};
+
+		const normal = await runScenario(false);
+		expect(normal.summaries).toHaveLength(1);
+		expect(normal.requests).toHaveLength(2);
+		expect(normal.requests[1]!.messages.some((m) => m.content.includes("Mid-run goal summary"))).toBe(true);
+		expect(normal.disk.some((m) => m.content.includes("Mid-run goal summary"))).toBe(true);
+		expect(normal.disk.some((m) => m.type === "tool_result" && m.toolCallId === "old")).toBe(false);
+
+		const capped = await runScenario(true);
+		expect(capped.summaries).toHaveLength(1);
+		expect(capped.disk.some((m) => m.type === "tool_result" && m.toolCallId === "old")).toBe(true);
+		expect(capped.disk.some((m) => m.content.includes("Mid-run goal summary"))).toBe(false);
+	} finally {
+		resetCustomProvidersCacheForTest();
+		if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+		else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+		if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+		else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+		if (prevKey === undefined) delete process.env.TEST_INTRARUN_OR_KEY;
+		else process.env.TEST_INTRARUN_OR_KEY = prevKey;
 	}
 });

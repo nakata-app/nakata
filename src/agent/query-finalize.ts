@@ -13,7 +13,7 @@ import { type EvolutionObserver, terminalOutcomeForError } from "../evolution/ob
 import { feedbackSuccessForOutcome, recordMemoryFeedback } from "../memory/mnemonics-feedback.ts";
 import { writeTurnMemory } from "../memory/mnemonics-writeback.ts";
 import { writeSemanticFacts } from "../memory/semantic-facts.ts";
-import { appendMessage } from "../session/store.ts";
+import { appendMessage, rewriteSession } from "../session/store.ts";
 import { addUsage, estimateCost } from "../session/usage.ts";
 import type { ConversationMessage, ProviderFailure, ToolCall } from "../types/core.ts";
 import type { StreamingText } from "../utils/streaming-text.ts";
@@ -89,10 +89,11 @@ export interface QueryDoneInput {
 	injection: { flagged: boolean };
 	originalUserText: string | undefined;
 	retrievedMemoryIdsForFeedback: number[];
+	intraRunCompacted?: boolean;
 }
 
 export async function* handleQueryDone(input: QueryDoneInput): AsyncGenerator<EngineEvent, void> {
-	const { event, opts, turn, accumulatedText, accumulatedThinking, pendingToolCalls, guardedPrompt, drainGreetingFilter, guardPersisted, guardValue, guardedToolCalls, turnStart, gitBaseline, actMirror, evolutionObserver, finishEpisode, injection, originalUserText, retrievedMemoryIdsForFeedback } = input;
+	const { event, opts, turn, accumulatedText, accumulatedThinking, pendingToolCalls, guardedPrompt, drainGreetingFilter, guardPersisted, guardValue, guardedToolCalls, turnStart, gitBaseline, actMirror, evolutionObserver, finishEpisode, injection, originalUserText, retrievedMemoryIdsForFeedback, intraRunCompacted } = input;
 	// StreamGuard may be holding the last <= 7 words. Flush before constructing
 	// either the session transcript or the episodic memory; accumulatedText
 	// already contains RAW input (before streamGuard.push), so avoid appending a
@@ -174,6 +175,19 @@ export async function* handleQueryDone(input: QueryDoneInput): AsyncGenerator<En
 			costUsd: cost,
 			codeChanges,
 		}, sessionHome);
+	}
+	if (
+		intraRunCompacted &&
+		opts.session &&
+		!opts.compact?.priorCapped &&
+		Array.isArray(event.messages) &&
+		event.messages.length > 0
+	) {
+		try {
+			rewriteSession(opts.session.handle, event.messages);
+		} catch {
+			/* best-effort persistence; session transcript remains valid */
+		}
 	}
 	accumulatedText.clear();
 	accumulatedThinking.clear();

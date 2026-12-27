@@ -5,6 +5,7 @@
  */
 
 import { type compact, estimateTokens } from "../agent/compaction.ts";
+import { isWorkStateEmpty, loadTaskState, saveWorkState } from "../agent/workstate.ts";
 import type { TurnState } from "../interactive-core/turn-state.ts";
 import { importExternalSession } from "../session/external-import.ts";
 import {
@@ -28,6 +29,7 @@ import type { SessionHandle } from "../session/types.ts";
 import { loadUsage } from "../session/usage.ts";
 import { copySessionTasks } from "../tasks/store.ts";
 import { configureWireIdentityContext } from "../tools/wire.ts";
+import type { ConversationMessage } from "../types/core.ts";
 import { restoreCompletedCompactRow } from "./compact-transcript.ts";
 import { applyDisplayMessage } from "./display-bridge.ts";
 import { extractSessionSummary } from "./session-panel-model.ts";
@@ -81,6 +83,10 @@ export interface SessionLifecycleController {
 		truncated: boolean,
 		compactRow: { id: string; startedAt: number },
 	) => void;
+	rolloverCompactedSession: (
+		previous: SessionHandle,
+		compacted: ConversationMessage[],
+	) => SessionHandle;
 }
 
 /** Create the TUI2 session lifecycle controller. */
@@ -345,6 +351,33 @@ export function createSessionLifecycleController(
 		}
 	};
 
+	const rolloverCompactedSession = (
+		previous: SessionHandle,
+		compacted: ConversationMessage[],
+	): SessionHandle => {
+		const fresh = createSession(runtime.ctx.cwd);
+		installSessionHandle(fresh, runtime.ctx.cwd, loadSessionMeta(runtime.ctx.cwd, previous.id).title);
+		copySessionTasks(
+			{ cwd: runtime.ctx.cwd, sessionId: previous.id },
+			{ cwd: runtime.ctx.cwd, sessionId: fresh.id },
+		);
+		try {
+			const prevState = loadTaskState(runtime.ctx.cwd, previous.id);
+			if (!isWorkStateEmpty(prevState)) {
+				saveWorkState(runtime.ctx.cwd, prevState, fresh.id);
+			}
+		} catch {
+			/* best-effort workstate carry-over */
+		}
+		for (const message of compacted) appendMessage(fresh, message);
+		const tokens = estimateTokens(compacted);
+		deps.setContextTokens(tokens);
+		runTurnDeps.contextTokens = tokens;
+		syncTabsIfOpen(fresh.id);
+		requestRender();
+		return fresh;
+	};
+
 	const installCompactedSession = (
 		messages: Awaited<ReturnType<typeof compact>>,
 		truncated: boolean,
@@ -389,5 +422,6 @@ export function createSessionLifecycleController(
 		startFreshSession,
 		branchSession,
 		installCompactedSession,
+		rolloverCompactedSession,
 	};
 }

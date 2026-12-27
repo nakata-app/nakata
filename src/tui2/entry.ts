@@ -164,7 +164,7 @@ import { appendHistory, loadHistory } from "./shared/history.ts";
 import { buildTuiRuntime } from "./shared/index.tsx";
 import { loadModelName, saveModelName } from "./shared/modelPersist.ts";
 import { createOverlayKeyHandler } from "./shared/overlay-keys.ts";
-import { runTurn } from "./shared/run-turn.ts";
+import { type RunTurnDeps, runTurn } from "./shared/run-turn.ts";
 import { showStartupPicker } from "./shared/StartupPicker.ts";
 import {
 	applyStartupSelection,
@@ -1173,7 +1173,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		},
 	};
 	const suppressedEngineSystems = new Map<string, number>();
-	const runTurnDeps = {
+	const runTurnDeps: RunTurnDeps = {
 		ctx: runtime.ctx,
 		model: runtime.model,
 		maxTokens: runtime.maxTokens,
@@ -1235,6 +1235,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			queued = bounded;
 		},
 		steering,
+		rolloverCompactedSession: (previous, compacted) =>
+			sessionCtl.rolloverCompactedSession(previous, compacted),
 		onEngineEvent: createEngineEventHandler({
 			getLoraPending: () => loraPending,
 			toolOverlayCtl,
