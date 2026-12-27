@@ -1,4 +1,5 @@
-import { basename } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, join } from "node:path";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { redactSecrets } from "../agent/secret-guard.ts";
 import { profileMemoryNamespace } from "../profile/runtime.ts";
@@ -87,6 +88,24 @@ export function projectHintsForCwd(cwd: string): string[] {
 	if (!normalized) return [];
 	const leaf = basename(normalized);
 	return [...new Set([normalized, leaf].filter(Boolean))];
+}
+
+/** Resolve `proj:<repo>` when cwd is a real git repository on disk (keeps synthetic test paths unchanged). */
+export function projectNamespaceForCwd(cwd: string): string | null {
+	const normalized = cwd.trim().replace(/\/+$/, "");
+	if (!normalized || normalized === "/" || normalized === "/tmp" || normalized === "/private/tmp") {
+		return null;
+	}
+	const leaf = basename(normalized);
+	if (!leaf || leaf === "macmini" || leaf === "root" || leaf.includes(",")) return null;
+	try {
+		if (existsSync(join(normalized, ".git"))) {
+			return `proj:${leaf}`;
+		}
+	} catch {
+		return null;
+	}
+	return null;
 }
 
 function boundedText(value: string, max = MAX_ENTRY_CHARS): string {
@@ -359,10 +378,15 @@ export async function retrieveTurnMemory(
 	options.signal?.addEventListener("abort", onAbort, { once: true });
 
 	const root = configuredUrl.replace(/\/+$/, "");
+	const baseNs = profileMemoryNamespace();
+	const repoNs = options.namespace === undefined ? projectNamespaceForCwd(options.cwd) : null;
+	const resolvedNs = options.namespace ?? (repoNs && repoNs !== baseNs ? `${baseNs},${repoNs}` : baseNs);
 	const body = {
 		query: options.query.slice(0, 6_000),
-		ns: options.namespace ?? profileMemoryNamespace(),
+		ns: resolvedNs,
 		top_k: MAX_RETRIEVAL_CANDIDATES,
+		touch_top_k: DEFAULT_TOP_K,
+		source: "nakata",
 		candidate_k: 50,
 		max_queries: 4,
 		decay: true,

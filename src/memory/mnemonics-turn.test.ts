@@ -421,4 +421,31 @@ describe("mnemonics circuit breaker backoff", () => {
 		expect(recovered?.entries[0]?.id).toBe(10);
 		expect(calls).toBe(2);
 	});
+
+	it("includes proj:<repo>, source=nakata, and touch_top_k=5 inside real git repositories", async () => {
+		const repo = mkdtempSync(join(tmpdir(), "mnx-proj-repo-"));
+		const { mkdirSync } = await import("node:fs");
+		mkdirSync(join(repo, ".git"));
+		try {
+			let sentBody: Record<string, unknown> | null = null;
+			const fakeFetch: FetchLike = (async (_input, init) => {
+				sentBody = JSON.parse(String(init?.body));
+				return new Response(
+					JSON.stringify({ results: [{ id: 77, text: "Build 21 Neon Medium took 10.3s" }] }),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}) as FetchLike;
+			const res = await retrieveTurnMemory({
+				query: "Build 21 latency",
+				cwd: repo,
+				fetchImpl: fakeFetch,
+			});
+			expect(res).not.toBeNull();
+			expect(sentBody?.source).toBe("nakata");
+			expect(sentBody?.touch_top_k).toBe(5);
+			expect(String(sentBody?.ns)).toContain("sessions,proj:mnx-proj-repo-");
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+		}
+	});
 });

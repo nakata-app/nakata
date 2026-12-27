@@ -195,4 +195,33 @@ describe("writeTurnMemory", () => {
 		expect(result).toBeNull();
 		expect(called).toBe(false);
 	});
+
+	it("blocks goal-check, system-reminder, and trivial ack pollution from writeback", () => {
+		for (const noisy of [
+			"[goal check] The stop condition is NOT met yet: Parite açığı hâlâ açık",
+			"<system-reminder>Background process bg_0009 exited cleanly</system-reminder>",
+			"?",
+			"başla",
+			"evet",
+		]) {
+			const payload = buildTurnMemoryPayload({
+				userText: noisy,
+				assistantText: "Still waiting on background verifier.",
+				cwd: "/Users/test/project",
+				sessionId: "noise-1",
+				outcome: "INCONCLUSIVE",
+			});
+			expect(payload).toBeNull();
+		}
+		// Even VERIFIED must never persist internal [goal check] or <system-reminder> wrappers
+		expect(
+			buildTurnMemoryPayload({
+				userText: "[goal check] The stop condition is NOT met yet",
+				assistantText: "Checked state.",
+				cwd: "/Users/test/project",
+				sessionId: "noise-2",
+				outcome: "VERIFIED",
+			}),
+		).toBeNull();
+	});
 });

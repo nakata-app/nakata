@@ -67,7 +67,7 @@ async function recordMemoryFeedbackRequest(
 		const response = await (options.fetchImpl ?? fetch)(`${root}/feedback`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ ids: ids.slice(0, 100), success: options.success }),
+			body: JSON.stringify({ ids: ids.slice(0, 100), success: options.success, source: "nakata" }),
 			signal: controller.signal,
 		});
 		if (!response.ok) return null;

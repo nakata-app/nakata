@@ -82,17 +82,35 @@ export function turnMemoryCanonicalKey(
 	return `${prefix}:${sessionId.slice(0, 48)}:${digest}`;
 }
 
+const SYSTEM_BOILERPLATE_RE =
+	/^(?:\[goal\s+check\]|<(?:system-reminder|command-message|local-command-[a-z-]+)>)/i;
+const TRIVIAL_ACK_RE =
+	/^(?:ok|okay|evet|hayır|hayir|tamam|devam|continue|başla|basla|başlayalım|baslayalim|yes|no|h|y|n|süper|super|harika|güzel|guzel|olur|oldu|sağol|sagol|teşekkürler|tesekkurler|thanks|\?+|\.+|\d{1,2})$/i;
+
+/** Reject internal control prompts, system-reminder wrappers, and trivial acks from polluting memory. */
+export function isLowSignalEpisodeUserText(user: string, verified: boolean): boolean {
+	const trimmed = user.trim();
+	if (!trimmed) return true;
+	if (SYSTEM_BOILERPLATE_RE.test(trimmed)) return true;
+	if (!verified) {
+		const stripped = trimmed.replace(/[?!.,\s]+/g, " ").trim();
+		if (!stripped || TRIVIAL_ACK_RE.test(stripped)) return true;
+	}
+	return false;
+}
+
 export function buildTurnMemoryPayload(options: WriteTurnMemoryOptions) {
 	const user = bounded(options.userText, MAX_USER_CHARS);
 	const assistant = boundedOutcome(options.assistantText);
 	if (!user || !assistant) return null;
+	const verified = options.outcome === "VERIFIED";
+	if (isLowSignalEpisodeUserText(user, verified)) return null;
 	const project = basename(options.cwd.replace(/\/+$/, "")) || options.cwd;
 	const text = [
 		`Nakata episode for project ${project}.`,
 		`User request: ${user}`,
 		`Outcome: ${assistant}`,
 	].join("\n");
-	const verified = options.outcome === "VERIFIED";
 	return {
 		texts: [text],
 		ns: profileMemoryNamespace(),
