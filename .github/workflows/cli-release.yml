@@ -1,0 +1,74 @@
+name: CLI Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish CLI archives to (e.g. v0.1.41)
+        required: true
+        type: string
+      ref:
+        description: Git ref to build (defaults to current branch/tag)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build cross-platform CLI binaries
+        run: bun run scripts/build-dist.ts darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64
+
+      - name: Smoke-test Linux binary
+        run: |
+          chmod +x dist/nakata-linux-x64/nakata
+          ./dist/nakata-linux-x64/nakata --version
+
+      - name: Package archives and SHA256SUMS.txt
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/cli-release-assets"
+          mkdir -p "$OUT"
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            chmod +x "dist/nakata-${target}/nakata"
+            tar -czf "$OUT/nakata-${TAG}-${target}.tar.gz" -C "dist/nakata-${target}" nakata
+          done
+          (cd dist/nakata-win32-x64 && zip -q "$OUT/nakata-${TAG}-win32-x64.zip" nakata.exe)
+          (cd "$OUT" && sha256sum nakata-${TAG}-*.tar.gz nakata-${TAG}-*.zip > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/cli-release-assets"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" \
+            "$OUT/nakata-${TAG}-darwin-arm64.tar.gz" \
+            "$OUT/nakata-${TAG}-darwin-x64.tar.gz" \
+            "$OUT/nakata-${TAG}-linux-arm64.tar.gz" \
+            "$OUT/nakata-${TAG}-linux-x64.tar.gz" \
+            "$OUT/nakata-${TAG}-win32-x64.zip" \
+            "$OUT/SHA256SUMS.txt" \
+            --clobber
