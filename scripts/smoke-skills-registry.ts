@@ -71,7 +71,7 @@ function main(): void {
 	// ── load(): reads + frontmatter-strips + trims the body ──────────────────
 	{
 		const dir = mkdtempSync(join(tmpdir(), "skreg-"));
-		const path = join(dir, "skill.md");
+		const path = join(dir, "SKILL.md");
 		writeFileSync(path, "---\nname: doc\ndescription: d\n---\n\n  Body line.  \n");
 		const r = new SkillRegistry();
 		const m = meta("doc", "d", path);

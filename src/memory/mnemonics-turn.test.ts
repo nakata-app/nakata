@@ -427,9 +427,9 @@ describe("mnemonics circuit breaker backoff", () => {
 		const { mkdirSync } = await import("node:fs");
 		mkdirSync(join(repo, ".git"));
 		try {
-			let sentBody: Record<string, unknown> | null = null;
+			const sentBodies: Record<string, unknown>[] = [];
 			const fakeFetch: FetchLike = (async (_input, init) => {
-				sentBody = JSON.parse(String(init?.body));
+				sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
 				return new Response(
 					JSON.stringify({ results: [{ id: 77, text: "Build 21 Neon Medium took 10.3s" }] }),
 					{ status: 200, headers: { "content-type": "application/json" } },
@@ -441,6 +441,8 @@ describe("mnemonics circuit breaker backoff", () => {
 				fetchImpl: fakeFetch,
 			});
 			expect(res).not.toBeNull();
+			const sentBody = sentBodies[0];
+			expect(sentBody).toBeDefined();
 			expect(sentBody?.source).toBe("nakata");
 			expect(sentBody?.touch_top_k).toBe(5);
 			expect(String(sentBody?.ns)).toContain("sessions,proj:mnx-proj-repo-");
