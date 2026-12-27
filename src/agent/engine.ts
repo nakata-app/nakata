@@ -524,7 +524,7 @@ export async function* runAgent(
 			}
 			const assistantText = response.text;
 			const pendingCalls = response.toolCalls;
-			const { stopReason, endTurn, thinkingCapped, leadThinking, leadThinkingSignature, truncatedByBudget, reasoning: postToolThinking } = response;
+			const { stopReason, endTurn, thinkingCapped, leadThinking, leadThinkingSignature, truncatedByBudget, droppedToolCallNames, reasoning: postToolThinking } = response;
 			if (assistantText.trim() !== "" || pendingCalls.length > 0) {
 				guard.emptyStopProviderRecoveries = 0;
 			}
@@ -552,6 +552,7 @@ export async function* runAgent(
 					state: recovery,
 					guard,
 					assistantText,
+					droppedToolCallNames,
 					messages,
 					totalUsage,
 					attemptMetadata,

@@ -169,6 +169,7 @@ export function handleLengthContinuation(deps: {
 	state: EngineRecoveryState;
 	guard: TurnGuardState;
 	assistantText: string;
+	droppedToolCallNames?: string[];
 	messages: ConversationMessage[];
 	totalUsage: TokenUsage;
 	attemptMetadata: ProviderAttemptMetadata;
@@ -179,6 +180,7 @@ export function handleLengthContinuation(deps: {
 		state,
 		guard,
 		assistantText,
+		droppedToolCallNames,
 		messages,
 		totalUsage,
 		attemptMetadata,
@@ -244,9 +246,13 @@ export function handleLengthContinuation(deps: {
 		reason: "output_truncated",
 	});
 	const steerText =
-		state.lengthContinuations >= 2
-			? "[system] Your previous answer was cut off again. Do NOT reproduce or continue the long text. Wrap up now: state only the final answer or, if an artifact is needed, write it to a file with a tool call instead of printing it. Finish in a few sentences."
-			: "[system] Your previous answer was cut off. Continue from exactly where it ended, complete the interrupted sentence, then finish. Do not repeat anything already written.";
+		droppedToolCallNames && droppedToolCallNames.length > 0
+			? state.lengthContinuations >= 2
+				? `[system] Your previous tool call(s) (${droppedToolCallNames.join(", ")}) were cut off again by the output token limit and were NOT executed. Stop sending large tool payloads. Perform the minimal change in small chunks (under ~120 lines per call) or report the concrete blocker.`
+				: `[system] Your previous tool call(s) (${droppedToolCallNames.join(", ")}) were cut off by the output token limit (length) and were NOT executed. Do not resend the same oversized call in one piece. Split the change into smaller Edit/Write calls or briefly shorten reasoning before calling the tool.`
+			: state.lengthContinuations >= 2
+				? "[system] Your previous answer was cut off again. Do NOT reproduce or continue the long text. Wrap up now: state only the final answer or, if an artifact is needed, write it to a file with a tool call instead of printing it. Finish in a few sentences."
+				: "[system] Your previous answer was cut off. Continue from exactly where it ended, complete the interrupted sentence, then finish. Do not repeat anything already written.";
 	if (!trySteer(steerText)) {
 		return {
 			outcome: "abort",

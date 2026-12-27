@@ -27,6 +27,8 @@ type AttemptResponse = {
 	thinkingCapped: boolean;
 	/** The response hit the output-token budget with nothing usable to salvage. */
 	truncatedByBudget?: boolean;
+	/** Tool names dropped because the response hit `length`/`max_tokens` mid-call. */
+	droppedToolCallNames?: string[];
 	usage: TokenUsage;
 	contextTokens: number;
 };
@@ -553,27 +555,24 @@ export async function* runProviderAttempt(opts: ProviderAttemptOptions): AsyncGe
 		!steeringInterrupted &&
 		(stopReason === undefined || ["length", "max_tokens", "content_filter"].includes(stopReason))
 	) {
-		// Length truncation with recoverable text: salvage the partial text
-		// but DROP any tool calls — half-built arguments must never execute
-		// (the engine steers a continuation pass, and the model re-issues a
-		// complete call there if needed). content_filter stays a hard error.
-		//
-		// A truncation with NO text is not an empty answer, it is an exhausted
-		// output budget: a reasoning model can spend every completion token on
-		// its thinking channel and stop with content="" and finish_reason=length.
-		// Return it flagged so the engine grows the budget on the retry instead
-		// of re-sending the identical request into the identical wall.
-		if (
-			(stopReason === "length" || stopReason === "max_tokens") &&
-			(assistantText.value().trim().length > 0 || pendingCalls.length === 0)
-		) {
+		// Length truncation with text, reasoning-only budget exhaustion, OR a
+		// mid-tool-call cutoff: always DROP every pending tool call (half-built
+		// JSON must never execute) and hand control to the engine's bounded
+		// length-continuation / budget-escalation loop. content_filter stays a
+		// hard error.
+		if (stopReason === "length" || stopReason === "max_tokens") {
 			const salvaged = assistantText.value();
+			const droppedToolCallNames =
+				pendingCalls.length > 0
+					? [...new Set(pendingCalls.map((call) => call.name || "tool"))]
+					: undefined;
 			return {
 				kind: "response",
 				text: salvaged, toolCalls: [],
 				leadThinking, reasoning: postToolThinking,
 				stopReason, endTurn, thinkingCapped,
 				truncatedByBudget: salvaged.trim().length === 0,
+				...(droppedToolCallNames ? { droppedToolCallNames } : {}),
 				usage: totalUsage, contextTokens: lastInput,
 			};
 		}

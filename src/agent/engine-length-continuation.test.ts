@@ -77,4 +77,45 @@ describe("robust length continuation", () => {
 		// (first resume is still continue-verbatim).
 		expect(steerTexts.indexOf(steerTexts.find((t) => t.includes("Wrap up now"))!)).toBeGreaterThanOrEqual(1);
 	});
+
+	test("mid-tool-call length truncation drops unsafe calls, escalates budget, steers split-retry, and recovers", async () => {
+		let turn = 0;
+		let executed = 0;
+		const budgets: number[] = [];
+		const seenSteers: string[] = [];
+		const events: EngineEvent[] = [];
+		for await (const event of runAgent(options(async function* (request) {
+			budgets.push(request.maxTokens);
+			const steer = [...request.messages].reverse().find(
+				(m) => m.type === "user" && typeof m.content === "string" && m.content.startsWith("[system]"),
+			);
+			if (steer && typeof steer.content === "string") seenSteers.push(steer.content);
+			turn++;
+			if (turn === 1) {
+				yield { type: "tool_call", toolCall: { id: "cut-1", name: "Write", input: { file_path: "big.ts", content: "partial" } } };
+				yield { type: "done", stopReason: "length" };
+			} else if (turn === 2) {
+				yield { type: "tool_call", toolCall: { id: "ok-1", name: "Edit", input: { file_path: "big.ts" } } };
+				yield { type: "done", stopReason: "tool_calls" };
+			} else {
+				yield { type: "text", content: "split edit complete." };
+				yield stop;
+			}
+		}, {
+			tools: [{ name: "Write", description: "w", parametersJsonSchema: { type: "object" } }, { name: "Edit", description: "e", parametersJsonSchema: { type: "object" } }],
+			executeTool: async (call) => {
+				executed++;
+				expect(call.id).toBe("ok-1");
+				return { content: "ok" };
+			},
+		}))) events.push(event);
+		expect(turn).toBe(3);
+		expect(executed).toBe(1);
+		expect(budgets[1]).toBeGreaterThan(budgets[0]!);
+		expect(seenSteers[0]).toContain("Write");
+		expect(seenSteers[0]).toContain("NOT executed");
+		expect(events.some((e) => e.type === "tool_call" && e.toolCall?.id === "cut-1")).toBe(false);
+		expect(events.some((e) => e.type === "done")).toBe(true);
+		expect(events.some((e) => e.type === "error")).toBe(false);
+	});
 });
