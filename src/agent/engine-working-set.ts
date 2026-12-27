@@ -5,6 +5,8 @@ import { DEFAULT_MAX_TURNS } from "../constants/common.ts";
 import { latestRevision, projectRevision, revisionTokens } from "./task-intent.ts";
 import { projectRepeatedReads } from "./read-context.ts";
 import { notifyCompaction } from "../provider/cache-guard.ts";
+import { resolveNakataGoModelWindow } from "../auth/oauth.ts";
+import { readStoredGatewayBaseUrl } from "../auth/store.ts";
 import { matchCustomProvider } from "../provider/custom-providers.ts";
 import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
 import {
@@ -150,7 +152,11 @@ export async function prepareProviderWorkingSet(deps: {
 	const configuredWindow =
 		opts.maxContextTokens ??
 		(Number.isFinite(envWindow) && envWindow > 0 ? envWindow : undefined) ??
-		matchCustomProvider(opts.model)?.config.contextWindow;
+		matchCustomProvider(opts.model)?.config.contextWindow ??
+		resolveNakataGoModelWindow(
+			opts.model,
+			process.env.SVELKA_GATEWAY_BASE_URL?.trim() || readStoredGatewayBaseUrl(),
+		)?.contextWindow;
 	const baseWindow = Math.min(
 		Number.isFinite(configuredWindow) && configuredWindow! > 0 ? configuredWindow! : 150_000,
 		learnedContextWindow(opts.model) ?? Infinity,

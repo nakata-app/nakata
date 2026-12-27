@@ -1,6 +1,7 @@
 // OpenAI-compatible wire serialization, model capability gating, toolless fallback cache,
 // and provider error normalization.
 import { createHash } from "node:crypto";
+import { isNakataGoGatewayUrl } from "../auth/oauth.ts";
 import type {
 	ChatCompletionContentPart,
 	ChatCompletionCreateParamsStreaming,
@@ -53,7 +54,7 @@ export function openRouterCacheKey(
 	messages: readonly ConversationMessage[],
 	cacheSessionId?: string,
 ): string | undefined {
-	if (!baseUrl || !/^https:\/\/openrouter\.ai\//.test(baseUrl)) {
+	if (!baseUrl || (!/^https:\/\/openrouter\.ai\//.test(baseUrl) && !isNakataGoGatewayUrl(baseUrl))) {
 		return undefined;
 	}
 	const trimmedSessionId = cacheSessionId?.trim();

@@ -82,6 +82,42 @@ export function oauthGatewayBaseUrl(_config: OAuthConfig): string | undefined {
 	return undefined;
 }
 
+export const NAKATA_GO_GATEWAY_BASE_URL = "https://nakata.app/cli-v1";
+const NAKATA_GO_GATEWAY_RE = /^https:\/\/(?:[\w-]+\.)?nakata\.app\/cli-v1(?:\/|$)/i;
+
+export function isNakataGoGatewayUrl(url: string | null | undefined): boolean {
+	return typeof url === "string" && NAKATA_GO_GATEWAY_RE.test(url.trim());
+}
+
+export function resolveNakataGoModelWindow(
+	model: string | undefined,
+	gatewayUrl?: string | null,
+): { contextWindow: number; compactThreshold: number } | undefined {
+	if (!model) return undefined;
+	const gw = gatewayUrl ?? process.env.SVELKA_GATEWAY_BASE_URL?.trim();
+	if (!isNakataGoGatewayUrl(gw)) return undefined;
+	const normalized = model.trim().toLowerCase();
+	if (
+		normalized === "deepseek-v4-flash" ||
+		normalized === "deepseek-v4.1-flash" ||
+		normalized === "deepseek/deepseek-v4.1-flash-1214"
+	) {
+		return { contextWindow: 1_048_576, compactThreshold: 280_000 };
+	}
+	return undefined;
+}
+
+export function loadNakataGoOAuthConfig(): OAuthConfig {
+	return {
+		authorizeUrl: "https://nakata.app/cli-authorize",
+		tokenUrl: "https://nakata.app/cli-token",
+		clientId: "nakata-cli",
+		redirectUri:
+			process.env.SVELKA_OAUTH_REDIRECT_URI ?? "http://127.0.0.1:8765/callback",
+		scopes: ["inference", "offline_access"],
+	};
+}
+
 export function loadOAuthConfig(): OAuthConfig {
 	return {
 		authorizeUrl: process.env.SVELKA_OAUTH_AUTHORIZE_URL?.trim() ?? "",

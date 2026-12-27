@@ -22,6 +22,8 @@
 
 import { recentUserTurns } from "./task-intent.ts";
 export { recentUserTurns } from "./task-intent.ts";
+import { resolveNakataGoModelWindow } from "../auth/oauth.ts";
+import { readStoredGatewayBaseUrl } from "../auth/store.ts";
 import { matchCustomProvider } from "../provider/custom-providers.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type { ConversationMessage } from "../types/core.ts";
@@ -366,7 +368,11 @@ export function resolveCompactionThreshold(opts?: {
 		(typeof opts?.modelWindow === "number" && opts.modelWindow > 0 ? opts.modelWindow : undefined) ??
 		(opts?.model ? learnedContextWindow(opts.model) : undefined);
 	const customThreshold = opts?.model
-		? matchCustomProvider(opts.model)?.config.compactThreshold
+		? (matchCustomProvider(opts.model)?.config.compactThreshold ??
+			resolveNakataGoModelWindow(
+				opts.model,
+				process.env.SVELKA_GATEWAY_BASE_URL?.trim() || readStoredGatewayBaseUrl(),
+			)?.compactThreshold)
 		: undefined;
 	if (typeof customThreshold === "number" && Number.isFinite(customThreshold) && customThreshold > 0) {
 		return window && Number.isFinite(window) && window > 0

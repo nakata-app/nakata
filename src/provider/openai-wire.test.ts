@@ -158,6 +158,14 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 		expect(openRouterCacheKey("http://127.0.0.1:11434/v1", "deepseek-v4.1-flash", [{ type: "user", content: "hi" }])).toBeUndefined();
 		expect(openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [])).toBeUndefined();
 
+		// Nakata Go gateway (/cli-v1) also emits sticky session_id + prompt_cache_key for OpenRouter KV caching.
+		const goKey = openRouterCacheKey("https://nakata.app/cli-v1", "deepseek-v4.1-flash", [{ type: "user", content: "Refactor auth" }], "sess-go-1");
+		const goKeySame = openRouterCacheKey("https://nakata.app/cli-v1", "deepseek-v4.1-flash", [{ type: "user", content: "Refactor auth" }], "sess-go-1");
+		const goKeyOther = openRouterCacheKey("https://nakata.app/cli-v1", "deepseek-v4.1-flash", [{ type: "user", content: "Refactor auth" }], "sess-go-2");
+		expect(typeof goKey).toBe("string");
+		expect(goKey).toBe(goKeySame);
+		expect(goKey).not.toBe(goKeyOther);
+
 		// Explicit cacheSessionId prevents collisions even when sessions start identically or with empty content.
 		const sessA = openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [{ type: "user", content: "ee" }], "sess-aaa");
 		const sessB = openRouterCacheKey(orBase, "deepseek/deepseek-v4.1-flash-1214", [{ type: "user", content: "ee" }], "sess-bbb");

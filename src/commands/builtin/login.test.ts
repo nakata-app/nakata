@@ -73,3 +73,68 @@ describe("/login status", () => {
 		expect(parsed.expired).toBe(true);
 	});
 });
+
+describe("/login usage & Nakata Go model window", () => {
+	test("reports signed-out error when running /login usage without tokens", async () => {
+		const result = await execute(["usage"]);
+		expect(result.isError).toBe(true);
+		expect(result.content).toContain("/login go");
+	});
+
+	test("fetches and formats 5h/weekly/monthly percentages from gateway /usage", async () => {
+		writeTokens({
+			access_token: "pst_go_test",
+			expires_at: Date.now() + 3_600_000,
+			gateway_base_url: "https://nakata.app/cli-v1",
+		});
+		const origFetch = globalThis.fetch;
+		let calledUrl = "";
+		let authHeader = "";
+		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+			calledUrl = String(url);
+			authHeader = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+			return new Response(
+				JSON.stringify({
+					plan: "coding",
+					model: "deepseek-v4.1-flash",
+					context_window: 1_048_576,
+					windows: {
+						five_hour: { pct: 12.5 },
+						weekly: { pct: 28.0 },
+						monthly: { pct: 14.0 },
+					},
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		}) as typeof fetch;
+		try {
+			const result = await execute(["usage"]);
+			expect(result.isError).toBeFalsy();
+			expect(calledUrl).toBe("https://nakata.app/cli-v1/usage");
+			expect(authHeader).toBe("Bearer pst_go_test");
+			expect(result.content).toContain("Nakata Go (coding)");
+			expect(result.content).toContain("1024k ctx");
+			expect(result.content).toContain("12.5%");
+			expect(result.content).toContain("28.0%");
+			expect(result.content).toContain("14.0%");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	test("resolves 1M contextWindow and 280k compactThreshold when signed into Nakata Go", async () => {
+		const { resolveCompactionThreshold } = await import("../../agent/compaction.ts");
+		const { resolveNakataGoModelWindow } = await import("../../auth/oauth.ts");
+		writeTokens({
+			access_token: "pst_go_test",
+			expires_at: Date.now() + 3_600_000,
+			gateway_base_url: "https://nakata.app/cli-v1",
+		});
+		expect(resolveNakataGoModelWindow("deepseek-v4.1-flash", "https://nakata.app/cli-v1")).toEqual({
+			contextWindow: 1_048_576,
+			compactThreshold: 280_000,
+		});
+		expect(resolveCompactionThreshold({ model: "deepseek-v4.1-flash", modelWindow: 1_048_576 })).toBe(280_000);
+		expect(resolveNakataGoModelWindow("deepseek-v4.1-flash", "https://other.example/v1")).toBeUndefined();
+	});
+});
