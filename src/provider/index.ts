@@ -32,6 +32,7 @@ import {
 	readStoredGatewayBaseUrl,
 } from "../auth/store.ts";
 import { withFallback } from "../agent/fallback.ts";
+import { withRetry } from "../agent/retry.ts";
 import { withCredentialPool } from "./credential-pool.ts";
 import { withConcurrencyLimit, concurrencyKey } from "./concurrency-limit.ts";
 import { customBaseUrlSet, keystoreKeys } from "./keystore.ts";
@@ -372,6 +373,20 @@ function defaultModel(): string {
 	return DEFAULT_MODEL;
 }
 
+function customProviderConfig(
+	model: string,
+	matched: NonNullable<ReturnType<typeof matchCustomProvider>>,
+): ProviderConfig {
+	const apiKey = resolveCustomProviderKeys(matched.name, matched.config)[0];
+	return {
+		type: "custom",
+		model,
+		apiKey,
+		baseUrl: matched.config.baseUrl,
+		explicit: true,
+	};
+}
+
 export function resolveProviderConfig(
 	model?: string,
 	opts?: { explicit?: boolean },
@@ -381,16 +396,7 @@ export function resolveProviderConfig(
 	const rawModel = model ?? process.env.SVELKA_MODEL ?? defaultModel();
 	const resolvedModel = canonicalModelId(rawModel);
 	const matchedCustom = matchCustomProvider(resolvedModel);
-	if (matchedCustom) {
-		const apiKey = resolveCustomProviderKeys(matchedCustom.name, matchedCustom.config)[0];
-		return {
-			type: "custom",
-			model: resolvedModel,
-			apiKey,
-			baseUrl: matchedCustom.config.baseUrl,
-			explicit: true,
-		};
-	}
+	if (matchedCustom) return customProviderConfig(resolvedModel, matchedCustom);
 	// An id that names its provider ("groq/…", "ollama/…", "nvidia/…") is a
 	// self-identifying explicit choice, exactly like a /model pick. Treating it
 	// that way keeps providerOverride()/SVELKA_PROVIDER from re-routing it AND
@@ -434,6 +440,15 @@ export function resolveFallbackConfigs(primaryModel: string): ProviderConfig[] {
 		const model = entry.trim();
 		if (!model || seen.has(model)) continue;
 		seen.add(model);
+		// A custom-providers.json entry carries its own baseUrl/apiKey. Plain
+		// buildConfig("custom") would fall back to OPENAI_BASE_URL/OPENAI_API_KEY
+		// (e.g. a Bedrock endpoint), sending a fallback leg to the wrong host.
+		const matchedCustom = matchCustomProvider(model);
+		if (matchedCustom) {
+			const cfg = customProviderConfig(model, matchedCustom);
+			if (cfg.apiKey) configs.push(cfg);
+			continue;
+		}
 		const cfg = buildConfig(detectProviderType(model), model);
 		if (
 			!cfg.apiKey &&
@@ -656,7 +671,11 @@ export function createProviderChain(config: ProviderConfig): LLMProvider {
 	const chain = resolveProviderChainConfigs(config);
 	const primary = createProviderPool(chain[0]);
 	if (chain.length === 1) return primary;
-	return withFallback(chain.map(createProviderPool));
+	// Each leg owns its retry budget (429/5xx backoff) before the chain moves on.
+	// The query-level withRetry cannot replay a FallbackProvider (it marks a
+	// chain failure retryExhausted), so without this a transient 429 skipped
+	// straight to the next model instead of waiting for the provider window.
+	return withFallback(chain.map((cfg) => withRetry(createProviderPool(cfg))));
 }
 
 /**
