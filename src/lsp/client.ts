@@ -9,6 +9,8 @@
 // Wiring it into the agent loop is a separate, later step.
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { LspTransport } from "./transport.ts";
 import type {
 	Diagnostic,
@@ -38,6 +40,41 @@ const SAFE_ENV_KEYS = [
 	"SystemRoot", "SystemDrive", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 	"ComSpec", "PATHEXT",
 ];
+
+function isExecutableFile(filePath: string): boolean {
+	try {
+		if (!statSync(filePath).isFile()) return false;
+		if (process.platform !== "win32") accessSync(filePath, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Verify that `command` resolves to an executable file before spawning.
+ * Prevents Bun's synchronous-null-stdin ENOENT race from surfacing as the
+ * misleading `"LSP server '<cmd>' is not writable"` error.
+ */
+export function resolveLspCommand(command: string, pathEnv: string | undefined): string | null {
+	if (!command) return null;
+	if (command.includes("/") || command.includes("\\")) {
+		return isExecutableFile(command) ? command : null;
+	}
+	if (!pathEnv) return command;
+	const dirs = pathEnv.split(delimiter).filter(Boolean);
+	const exts =
+		process.platform === "win32"
+			? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+			: [""];
+	for (const dir of dirs) {
+		for (const ext of exts) {
+			const candidate = join(dir, `${command}${ext}`);
+			if (isExecutableFile(candidate)) return candidate;
+		}
+	}
+	return null;
+}
 
 function safeChildEnv(configEnv: Record<string, string>): Record<string, string> {
 	const out: Record<string, string> = {};
@@ -100,9 +137,18 @@ export class LspClient {
 
 	/** Spawn the server and run the LSP initialize handshake. Throws on failure. */
 	async start(): Promise<void> {
+		const env = safeChildEnv(this.config.env);
+		if (!resolveLspCommand(this.config.command, env.PATH)) {
+			const err = Object.assign(
+				new Error(`LSP server binary '${this.config.command}' not found on PATH`),
+				{ code: "ENOENT" },
+			);
+			this.startError = err;
+			throw err;
+		}
 		const proc = spawn(this.config.command, this.config.args, {
 			stdio: ["pipe", "pipe", "pipe"],
-			env: safeChildEnv(this.config.env),
+			env,
 		});
 		this.proc = proc;
 
@@ -215,6 +261,7 @@ export class LspClient {
 	}
 
 	private send(obj: unknown): void {
+		if (this.startError) throw this.startError;
 		const proc = this.proc;
 		if (!proc || !proc.stdin || proc.stdin.destroyed) {
 			throw new Error(`LSP server '${this.config.command}' is not writable`);

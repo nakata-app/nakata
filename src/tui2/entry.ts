@@ -403,10 +403,15 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		tasteTimer.unref();
 		ac.signal.addEventListener("abort", () => clearTimeout(tasteTimer), { once: true });
 	}
+	let startupLogOpen = true;
 	const runtime = await buildTuiRuntime(ac, (msg) => {
-		if (shouldSurfaceStartupLog(msg))
+		if (startupLogOpen && shouldSurfaceStartupLog(msg))
 			process.stderr.write(`${msg}\n`);
 	});
+	// Lazy subsystems (LspManager, McpManager) keep the startup logger and may
+	// emit mid-session while the full-screen TUI owns the terminal. Close raw
+	// stderr output once bootstrap finishes so late errors never bleed into UI.
+	startupLogOpen = false;
 	const startupConflictLease = readActiveSessionLease(runtime.ctx.cwd, runtime.session.id);
 	if (!startupConflictLease) {
 		setSessionClosedAt(runtime.session.id, runtime.ctx.cwd, undefined);

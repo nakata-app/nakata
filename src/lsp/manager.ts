@@ -68,6 +68,8 @@ export class LspManager {
 	private readonly opened = new Set<string>();
 	/** extension (lowercase, with dot) → server config. */
 	private readonly byExt = new Map<string, LspServerConfig>();
+	/** Built-in default server names that were not explicitly configured by the user. */
+	private readonly defaultOnly = new Set<string>();
 	private configs: LspServerConfig[] = [];
 	private started = false;
 	private log: (msg: string) => void = () => {};
@@ -96,7 +98,12 @@ export class LspManager {
 			this.configs = configsOverride;
 		} else {
 			const explicit = loadLspServers(this.cwd);
+			const explicitNames = new Set(explicit.map((s) => s.name as string));
 			this.configs = process.env.SVELKA_LSP_NO_DEFAULTS ? explicit : withDefaultServers(explicit);
+			for (const cfg of this.configs) {
+				const name = cfg.name as string;
+				if (!explicitNames.has(name)) this.defaultOnly.add(name);
+			}
 		}
 		for (const cfg of this.configs) {
 			for (const ext of cfg.extensions ?? []) {
@@ -319,7 +326,14 @@ export class LspManager {
 				await client.start();
 			} catch (err) {
 				const why = err instanceof Error ? err.message : String(err);
-				this.log(`[lsp] server '${name}' failed to start: ${why}`);
+				const code = (err as NodeJS.ErrnoException | undefined)?.code;
+				// Uninstalled optional built-in default servers (e.g. gopls when Go
+				// isn't installed) fail quietly unless debug logging is requested.
+				const silentMissingDefault =
+					code === "ENOENT" && this.defaultOnly.has(name) && process.env.SVELKA_DEBUG !== "1";
+				if (!silentMissingDefault) {
+					this.log(`[lsp] server '${name}' failed to start: ${why}`);
+				}
 				client.close();
 				this.failed.add(name);
 				return null;
