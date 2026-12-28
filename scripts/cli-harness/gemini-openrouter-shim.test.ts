@@ -40,10 +40,11 @@ describe("gemini-openrouter shim", () => {
 		expect(messages[0]).toEqual({ role: "system", content: "sys" });
 		expect(messages[2]?.role).toBe("assistant");
 		const call = messages[2]?.role === "assistant" ? messages[2].tool_calls?.[0] : undefined;
-		expect(call?.function.name).toBe("read_file");
-		expect(JSON.parse(call?.function.arguments ?? "{}")).toEqual({ file_path: "README.md" });
+		if (!call) throw new Error("expected assistant tool call");
+		expect(call.function.name).toBe("read_file");
+		expect(JSON.parse(call.function.arguments)).toEqual({ file_path: "README.md" });
 		expect(messages[3]?.role).toBe("tool");
-		if (messages[3]?.role === "tool") expect(messages[3].tool_call_id).toBe(call?.id);
+		if (messages[3]?.role === "tool") expect(messages[3].tool_call_id).toBe(call.id);
 		expect(tools[0]?.function.parameters).toEqual({
 			type: "object",
 			properties: { file_path: { type: "string" } },
