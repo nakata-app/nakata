@@ -8,9 +8,15 @@ import { spawnSync } from "node:child_process";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { nakataStateHome } from "../compat/nakata-storage.ts";
+import { parseCronExpression } from "../tasks/session-scheduler.ts";
 
 const LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_PROMPT_CHARS = 100_000;
+const MAX_LAUNCHD_CALENDAR_ENTRIES = 120;
+
+export type LaunchdSchedule =
+	| { kind: "calendar"; entries: Record<string, number>[] }
+	| { kind: "interval"; seconds: number };
 
 export function cronHeadlessArgs(prompt: string): string[] {
 	return ["-p", prompt, "--output-format", "json"];
@@ -108,21 +114,124 @@ export function cronToLaunchdInterval(
 	return entry;
 }
 
+export function cronToLaunchdSchedule(cron: string): LaunchdSchedule | null {
+	const trimmed = cron.trim();
+	const fields = trimmed.split(/\s+/);
+	if (fields.length !== 5) return null;
+	const parsed = parseCronExpression(trimmed);
+	if (!parsed) return null;
+
+	const [minRaw, hourRaw, domRaw, monRaw, dowRaw] = fields as [string, string, string, string, string];
+
+	// Pure every-minute (* * * * *) or stepped minutes (*/N * * * *)
+	if (hourRaw === "*" && domRaw === "*" && monRaw === "*" && dowRaw === "*") {
+		if (minRaw === "*") return { kind: "interval", seconds: 60 };
+		const stepMatch = /^\*\/(\d+)$/.exec(minRaw);
+		if (stepMatch) {
+			const step = Number.parseInt(stepMatch[1]!, 10);
+			if (step >= 1 && step <= 59) {
+				if (60 % step === 0) {
+					const entries: Record<string, number>[] = [];
+					for (let m = 0; m < 60; m += step) entries.push({ Minute: m });
+					return { kind: "calendar", entries };
+				}
+				return { kind: "interval", seconds: step * 60 };
+			}
+		}
+	}
+
+	const mins = minRaw === "*" ? [null] : [...parsed.minutes].sort((a, b) => a - b);
+	const hours = hourRaw === "*" ? [null] : [...parsed.hours].sort((a, b) => a - b);
+	const mons = monRaw === "*" ? [null] : [...parsed.months].sort((a, b) => a - b);
+	const doms = domRaw === "*" ? [null] : [...parsed.doms].sort((a, b) => a - b);
+	const dows = dowRaw === "*" ? [null] : [...parsed.dows].sort((a, b) => a - b);
+
+	const buildCombos = (
+		dayList: (number | null)[],
+		dowList: (number | null)[],
+	): Record<string, number>[] | null => {
+		const out: Record<string, number>[] = [];
+		for (const mon of mons) {
+			for (const day of dayList) {
+				for (const dow of dowList) {
+					for (const hour of hours) {
+						for (const min of mins) {
+							const entry: Record<string, number> = {};
+							if (mon !== null) entry.Month = mon;
+							if (day !== null) entry.Day = day;
+							if (dow !== null) entry.Weekday = dow;
+							if (hour !== null) entry.Hour = hour;
+							if (min !== null) entry.Minute = min;
+							out.push(entry);
+							if (out.length > MAX_LAUNCHD_CALENDAR_ENTRIES) return null;
+						}
+					}
+				}
+			}
+		}
+		return out;
+	};
+
+	let entries: Record<string, number>[] | null;
+	if (parsed.domRestricted && parsed.dowRestricted) {
+		// POSIX Vixie cron unions DOM and DOW when both are restricted.
+		const byDom = buildCombos(doms, [null]);
+		const byDow = buildCombos([null], dows);
+		if (!byDom || !byDow || byDom.length + byDow.length > MAX_LAUNCHD_CALENDAR_ENTRIES) {
+			return null;
+		}
+		entries = [...byDom, ...byDow];
+	} else {
+		entries = buildCombos(doms, dows);
+	}
+
+	if (!entries || entries.length === 0) return null;
+	return { kind: "calendar", entries };
+}
+
+function renderCalendarDict(entry: Record<string, unknown>, indent: string): string {
+	const inner = Object.entries(entry)
+		.map(
+			([key, value]) =>
+				`${indent}\t<key>${escapeXml(key)}</key>\n${indent}\t<integer>${value}</integer>`,
+		)
+		.join("\n");
+	return `${indent}<dict>\n${inner}\n${indent}</dict>`;
+}
+
+function isLaunchdSchedule(
+	value: Record<string, unknown> | LaunchdSchedule,
+): value is LaunchdSchedule {
+	return (
+		(value.kind === "interval" && typeof value.seconds === "number") ||
+		(value.kind === "calendar" && Array.isArray(value.entries))
+	);
+}
+
 export function buildPlist(
 	label: string,
 	args: string[],
-	calendarInterval: Record<string, unknown>,
+	calendarInterval: Record<string, unknown> | LaunchdSchedule,
 	env?: Record<string, string>,
 ): string {
 	const argXml = args
 		.map((arg) => `\t\t<string>${escapeXml(arg)}</string>`)
 		.join("\n");
-	const intervalXml = Object.entries(calendarInterval)
-		.map(
-			([key, value]) =>
-				`\t\t\t<key>${escapeXml(key)}</key>\n\t\t\t<integer>${value}</integer>`,
-		)
-		.join("\n");
+	let scheduleXml: string;
+	if (isLaunchdSchedule(calendarInterval) && calendarInterval.kind === "interval") {
+		scheduleXml = `\t<key>StartInterval</key>\n\t<integer>${calendarInterval.seconds}</integer>`;
+	} else if (isLaunchdSchedule(calendarInterval) && calendarInterval.kind === "calendar") {
+		if (calendarInterval.entries.length === 1) {
+			scheduleXml = `\t<key>StartCalendarInterval</key>\n${renderCalendarDict(calendarInterval.entries[0]!, "\t")}`;
+		} else {
+			const dicts = calendarInterval.entries
+				.map((entry) => renderCalendarDict(entry, "\t\t"))
+				.join("\n");
+			scheduleXml = `\t<key>StartCalendarInterval</key>\n\t<array>\n${dicts}\n\t</array>`;
+		}
+	} else {
+		scheduleXml = `\t<key>StartCalendarInterval</key>\n${renderCalendarDict(calendarInterval, "\t")}`;
+	}
 	const envXml = env
 		? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${Object.entries(env)
 				.map(
@@ -141,10 +250,7 @@ export function buildPlist(
 	<array>
 ${argXml}
 	</array>
-${envXml}	<key>StartCalendarInterval</key>
-	<dict>
-${intervalXml}
-	</dict>
+${envXml}${scheduleXml}
 	<key>StandardOutPath</key>
 	<string>${escapeXml(join(nakataStateHome(homedir()), `cron-${label}.log`))}</string>
 	<key>StandardErrorPath</key>
@@ -261,11 +367,11 @@ export const cronCreateTool: Tool = {
 		}
 
 		if (platform() === "darwin") {
-			const calInterval = cronToLaunchdInterval(cronExpr);
-			if (!calInterval) {
+			const launchdSchedule = cronToLaunchdSchedule(cronExpr);
+			if (!launchdSchedule) {
 				return {
 					content:
-						"macOS launchd supports only simple 'min hour * * *' or 'min hour * * weekday' schedules.",
+						`macOS launchd could not represent "${cronExpr}" (exceeds ${MAX_LAUNCHD_CALENDAR_ENTRIES} calendar slots). Simplify the expression or use a stepped interval like '*/5 * * * *'.`,
 					isError: true,
 				};
 			}
@@ -281,7 +387,7 @@ export const cronCreateTool: Tool = {
 					buildPlist(
 						agentLabel,
 						[nakataBin, ...cronHeadlessArgs(prompt)],
-						calInterval,
+						launchdSchedule,
 						{ NAKATA_CRON: "1" },
 					),
 					{ encoding: "utf8", mode: 0o600 },

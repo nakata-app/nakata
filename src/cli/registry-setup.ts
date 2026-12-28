@@ -51,6 +51,7 @@ import { cronCreateTool } from "../tools/cron-create.ts";
 import { cronListTool } from "../tools/cron-list.ts";
 import { cronDeleteTool } from "../tools/cron-delete.ts";
 import { scheduleWakeupTool } from "../tools/schedule-wakeup.ts";
+import { scheduleTool } from "../tools/schedule.ts";
 import { verifyPlanExecutionTool } from "../tools/verify-plan-execution.ts";
 import { replTool } from "../tools/repl.ts";
 import { pushNotificationTool } from "../tools/push-notification.ts";
@@ -173,6 +174,7 @@ export function buildCoreRegistry(): ToolRegistry {
   registry.register(bashOutputTool);
   registry.register(killBashTool);
   registry.register(toolSearchTool);
+  registry.register(scheduleTool);
   registry.register(scheduleTaskTool);
   registry.register(enableMcpTool);
   registry.register(skillTool);
@@ -318,6 +320,7 @@ export function buildRegistry(): ToolRegistry {
   registry.register(cronCreateTool);
   registry.register(cronListTool);
   registry.register(cronDeleteTool);
+  registry.register(scheduleTool);
   registry.register(scheduleWakeupTool);
   registry.register(verifyPlanExecutionTool);
   registry.register(replTool);

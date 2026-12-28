@@ -65,6 +65,15 @@ import {
 } from "../session/store.ts";
 import { loadUsage } from "../session/usage.ts";
 import {
+	clearAllSchedules,
+	formatLocalClock,
+	formatScheduleFireReminder,
+	listSessionSchedules,
+	notifySessionActivity,
+	setScheduleChangeListener,
+	setScheduleFireListener,
+} from "../tasks/session-scheduler.ts";
+import {
 	type ParsedMouse,
 } from "../termio/parse-keypress.ts";
 import { requestBackground } from "../tools/background-requests.ts";
@@ -812,6 +821,12 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			sessionTabs,
 			hoveredSessionTabId,
 			bgShells,
+			activeScheduleBadge: (() => {
+				const scheds = listSessionSchedules();
+				if (scheds.length === 0) return undefined;
+				const nextAt = formatLocalClock(scheds[0]!.nextFireAt).slice(0, 5);
+				return scheds.length === 1 ? `1 sched @${nextAt}` : `${scheds.length} scheds @${nextAt}`;
+			})(),
 			customStatus: customStatusText,
 			wireStatus: (() => {
 				const w = wireListenerStatus();
@@ -1585,6 +1600,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		internalSystem = false,
 	) => {
 		if (!text.trim()) return;
+		if (!internalSystem) notifySessionActivity("user");
 		// A submission must never leave a late transcript in a different turn.
 		if (pttCtl.isBusy()) pttCancelRecording();
 		markActivity();
@@ -1937,11 +1953,19 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
    + " This message was delivered directly; do not read an inbox.";
   // Every inbound message wakes the session, whatever its kind. Busy turns use
   // the same system steering path as other live inputs; no Wire FIFO or inbox read is used.
+  notifySessionActivity("peer");
   submit(content, undefined, true);
   }).catch(() => {});
  });
  setWireWakeHandler(null);
+	setScheduleFireListener((ev) => {
+		submit(formatScheduleFireReminder(ev), undefined, true);
+	});
+	setScheduleChangeListener(() => {
+		requestRender();
+	});
 	setBackgroundExitListener((info: BgExitInfo) => {
+		notifySessionActivity("background");
 		const status = info.exitCode === 0 ? "completed successfully" : info.exitCode !== null ? `exited with code ${info.exitCode}` : info.exitSignal ? `killed by ${info.exitSignal}` : "ended";
 		const duration = Math.round(info.durationMs / 1000);
 		const stripVt = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
@@ -1957,6 +1981,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		submit(`<system-reminder>Background process ${info.id} ${status} after ${duration}s. Command: ${info.command.slice(0, 200)}.${body}${truncNote}</system-reminder>`, undefined, true);
 	});
 	runtime.bgSubagentCompleteRef.current = (info) => {
+		notifySessionActivity("background");
 		const status = info.isError ? "failed" : "completed";
 		const preview = info.content.length > 6_000 ? `${info.content.slice(0, 6_000)}\n…(truncated; use Read("agent://${info.agentId}") for full output)` : info.content;
 		submit(`<system-reminder>Background sub-agent ${info.agentId} (${info.type}: ${info.task.slice(0, 120)}) ${status}.\n\n${preview}\n\nUse SendMessage({ agent_id: "${info.agentId}", prompt }) if you need follow-up work.</system-reminder>`, undefined, true);
@@ -2401,6 +2426,9 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		cacheKeepalive?.dispose();
 		cacheKeepalive = null;
 		loopCtl.dispose();
+		setScheduleFireListener(null);
+		setScheduleChangeListener(null);
+		clearAllSchedules();
 		setBackgroundExitListener(null);
 		setWireInboundHandler(null);
 		setWireWakeHandler(null);

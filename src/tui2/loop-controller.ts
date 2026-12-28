@@ -28,6 +28,7 @@ import {
 	readSession,
 	readSessionWindow,
 } from "../session/store.ts";
+import { clearWakeup, consumeWakeup } from "../tasks/wakeup-store.ts";
 import {
 	installWatchdogCron,
 	removeWatchdogCron,
@@ -126,6 +127,7 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 	let activeGoal: ActiveGoal | null = null;
 	let goalPaused = false;
 	let loopState: LoopState | null = null;
+	let wakeupTimer: ReturnType<typeof setTimeout> | null = null;
 	let watchdogHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
 	// Orphan-watchdog cleanup (TUI1 parity). A previous autonomous session that
@@ -149,6 +151,11 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 	const stopLoop = (): boolean => {
 		const active = loopState;
 		if (active?.timer) clearInterval(active.timer);
+		if (wakeupTimer) {
+			clearTimeout(wakeupTimer);
+			wakeupTimer = null;
+		}
+		clearWakeup();
 		loopState = null;
 		autonomousContinuationArmed = false;
 		if (active?.autonomous) {
@@ -241,9 +248,18 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 			return;
 		}
 		if (active.intervalMs === null) {
-			setTimeout(() => {
-				if (loopState === active && !isBusy()) submit(active.prompt);
-			}, 0);
+			const wakeup = consumeWakeup();
+			const delayMs = wakeup ? Math.max(0, wakeup.delayMs) : 0;
+			const nextPrompt = wakeup?.prompt?.trim() ? wakeup.prompt : active.prompt;
+			if (wakeupTimer) {
+				clearTimeout(wakeupTimer);
+				wakeupTimer = null;
+			}
+			wakeupTimer = setTimeout(() => {
+				wakeupTimer = null;
+				if (loopState === active && !isBusy()) submit(nextPrompt);
+			}, delayMs);
+			wakeupTimer.unref?.();
 		}
 	};
 

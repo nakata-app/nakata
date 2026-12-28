@@ -120,6 +120,7 @@ const SAFE_ORCHESTRATION_TOOLS = new Set([
 	"BashOutput",
 	"KillShell",
 	"TodoWrite",
+	"Schedule",
 	"AskUserQuestion",
 	"Task",
 	"TaskCreate",

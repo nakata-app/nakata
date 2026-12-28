@@ -27,6 +27,7 @@ import {
 } from "../session/store.ts";
 import type { SessionHandle } from "../session/types.ts";
 import { loadUsage } from "../session/usage.ts";
+import { clearAllSchedules } from "../tasks/session-scheduler.ts";
 import { copySessionTasks } from "../tasks/store.ts";
 import { configureWireIdentityContext } from "../tools/wire.ts";
 import type { ConversationMessage } from "../types/core.ts";
@@ -103,6 +104,7 @@ export function createSessionLifecycleController(
 	): void => {
 		const previousId = runTurnDeps.sessionRef.current.id;
 		if (previousId !== handle.id || previousCwd !== runtime.ctx.cwd) {
+			clearAllSchedules();
 			setSessionClosedAt(previousId, previousCwd, Date.now());
 			releaseSessionLease(previousCwd, previousId);
 		}

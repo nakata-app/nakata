@@ -361,6 +361,17 @@ export function toolPreview(name: string, input: unknown): string {
 		case "CronCreate":
 		case "CronDelete":
 			return str("label") ?? "";
+		case "Schedule": {
+			const action = str("action") ?? "create";
+			if (action === "list") return "list";
+			if (action === "cancel") return `cancel ${str("id") ?? ""}`.trim();
+			const cron = str("cronExpression");
+			if (cron) return `cron ${cron}`;
+			const rawDur = (input as Record<string, unknown> | null | undefined)?.durationSeconds;
+			const dur = typeof rawDur === "number" ? `${Math.round(rawDur)}s` : "";
+			const id = str("id");
+			return [id, dur ? `in ${dur}` : ""].filter(Boolean).join(" ") || "timer";
+		}
 		case "ScheduleWakeup":
 			return str("reason") ?? "";
 		case "Workflow": {

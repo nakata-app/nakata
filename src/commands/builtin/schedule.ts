@@ -6,6 +6,12 @@ import {
 	removeOneShot,
 	parseWhen,
 } from "../../tasks/one-shot.ts";
+import {
+	cancelSessionSchedule,
+	formatLocalClock,
+	formatRelativeDuration,
+	listSessionSchedules,
+} from "../../tasks/session-scheduler.ts";
 
 const USAGE =
 	"Usage:\n" +
@@ -21,10 +27,30 @@ function fmt(d: Date): string {
 
 export function renderScheduleList(): string {
 	const jobs = listOneShots();
-	if (jobs.length === 0) return "No pending one-shot jobs.";
-	return jobs
-		.map((j, i) => `${i + 1}. ${fmt(j.fireAt)}  ${j.task}\n   (${j.label})`)
-		.join("\n");
+	const sessionSchedules = listSessionSchedules();
+	if (jobs.length === 0 && sessionSchedules.length === 0) return "No pending one-shot jobs.";
+	const sections: string[] = [];
+	if (jobs.length > 0) {
+		sections.push(
+			jobs
+				.map((j, i) => `${i + 1}. ${fmt(j.fireAt)}  ${j.task}\n   (${j.label})`)
+				.join("\n"),
+		);
+	}
+	if (sessionSchedules.length > 0) {
+		const nowMs = Date.now();
+		sections.push(
+			"Active session schedules:\n" +
+				sessionSchedules
+					.map((s) => {
+						const spec = s.kind === "cron" ? `cron ${s.cronExpression}` : `timer ${s.durationSeconds}s`;
+						const rem = formatRelativeDuration(Math.max(0, s.nextFireAt - nowMs));
+						return `• ${s.id} [${spec}] next in ${rem} (${formatLocalClock(s.nextFireAt)})  ${s.prompt.replace(/\s+/g, " ").slice(0, 80)}`;
+					})
+					.join("\n"),
+		);
+	}
+	return sections.join("\n\n");
 }
 
 /** Shared by the args form and the TUI picker chain. */
@@ -66,6 +92,10 @@ export const scheduleCommand: LocalCommand = {
 		if (args[0] === "rm") {
 			const target = args[1];
 			if (!target) return { content: USAGE, isError: true };
+			const cancelledSession = cancelSessionSchedule(target);
+			if (cancelledSession) {
+				return { content: `Cancelled session schedule ${cancelledSession.id}.` };
+			}
 			const jobs = listOneShots();
 			const byIndex = /^\d+$/.test(target) ? jobs[parseInt(target, 10) - 1] : undefined;
 			const label = byIndex ? byIndex.label : target;

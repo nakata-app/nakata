@@ -35,6 +35,75 @@ function plistPrompt(xml: string): string | null {
 	return pIdx >= 0 && pIdx + 1 < args.length ? args[pIdx + 1] : null;
 }
 
+/** Pull all integer key/value pairs inside a single <dict> XML fragment. */
+function parseCalendarDict(dictXml: string): Record<string, number> {
+	const out: Record<string, number> = {};
+	const re = /<key>(Month|Day|Weekday|Hour|Minute)<\/key>\s*<integer>(\d+)<\/integer>/g;
+	for (const m of dictXml.matchAll(re)) {
+		out[m[1]!] = Number.parseInt(m[2]!, 10);
+	}
+	return out;
+}
+
+function formatSingleCalendar(entry: Record<string, number>): string {
+	const h = entry.Hour;
+	const m = entry.Minute;
+	const w = entry.Weekday;
+	const d = entry.Day;
+	const mon = entry.Month;
+	if (h !== undefined && m !== undefined) {
+		const hhmm = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+		if (mon !== undefined && d !== undefined) return `${mon}/${d} at ${hhmm}`;
+		if (d !== undefined) return `day ${d} at ${hhmm}`;
+		if (w !== undefined) return `weekday ${w} at ${hhmm}`;
+		return `daily at ${hhmm}`;
+	}
+	if (m !== undefined && h === undefined && w === undefined && d === undefined && mon === undefined) {
+		return `hourly at :${String(m).padStart(2, "0")}`;
+	}
+	if (h !== undefined && m === undefined) {
+		return `every min of hour ${String(h).padStart(2, "0")}`;
+	}
+	return Object.entries(entry).map(([k, v]) => `${k}=${v}`).join(" ") || "(schedule unparsed)";
+}
+
+/** Describe StartInterval or StartCalendarInterval (dict or array) from a launchd plist. */
+export function describePlistSchedule(xml: string): string {
+	const intervalSec = plistInt(xml, "StartInterval");
+	if (intervalSec !== null) {
+		if (intervalSec % 3600 === 0) return `every ${intervalSec / 3600}h`;
+		if (intervalSec % 60 === 0) return `every ${intervalSec / 60}m`;
+		return `every ${intervalSec}s`;
+	}
+	const arrayMatch = xml.match(/<key>StartCalendarInterval<\/key>\s*<array>([\s\S]*?)<\/array>/);
+	if (arrayMatch) {
+		const dicts = [...arrayMatch[1]!.matchAll(/<dict>([\s\S]*?)<\/dict>/g)].map((m) =>
+			parseCalendarDict(m[1]!),
+		);
+		if (dicts.length === 0) return "(schedule unparsed)";
+		// Detect regular stepped minutes (e.g. */5 -> Minute: 0, 5, ..., 55)
+		if (
+			dicts.length >= 2 &&
+			dicts.every((d) => Object.keys(d).length === 1 && d.Minute !== undefined)
+		) {
+			const mins = dicts.map((d) => d.Minute!).sort((a, b) => a - b);
+			const step = mins[1]! - mins[0]!;
+			if (step > 0 && mins.every((v, i) => v === mins[0]! + i * step) && mins[0] === 0 && 60 % step === 0) {
+				return `every ${step}m`;
+			}
+		}
+		if (dicts.length <= 3) {
+			return dicts.map(formatSingleCalendar).join(", ");
+		}
+		return `${formatSingleCalendar(dicts[0]!)} (+${dicts.length - 1} more slots)`;
+	}
+	const dictMatch = xml.match(/<key>StartCalendarInterval<\/key>\s*<dict>([\s\S]*?)<\/dict>/);
+	if (dictMatch) {
+		return formatSingleCalendar(parseCalendarDict(dictMatch[1]!));
+	}
+	return describeSchedule(plistInt(xml, "Hour"), plistInt(xml, "Minute"), plistInt(xml, "Weekday"));
+}
+
 function describeSchedule(hour: number | null, minute: number | null, weekday: number | null): string {
 	if (hour === null || minute === null) return "(schedule unparsed)";
 	const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
@@ -101,7 +170,7 @@ export const cronListTool: Tool = {
 				let prompt = "(prompt unknown)";
 				try {
 					const xml = readFileSync(join(dir, f), "utf8");
-					schedule = describeSchedule(plistInt(xml, "Hour"), plistInt(xml, "Minute"), plistInt(xml, "Weekday"));
+					schedule = describePlistSchedule(xml);
 					prompt = plistPrompt(xml) ?? prompt;
 				} catch {
 					// keep the unknowns; a malformed/foreign plist must not abort the list

@@ -345,6 +345,8 @@ export interface ViewState {
 	hoveredWireTrigger?: boolean;
 	/** Running detached Bash shells (footer badge, TUI1 parity). */
 	bgShells?: number;
+	/** Active in-session Schedule timers/crons summary badge (e.g. "1 sched @03:15"). */
+	activeScheduleBadge?: string;
 	/** Durable control-loop items that require explicit human action. */
 	needsYou?: number;
 	/** Todo progress (footer): completed / total from the session todo list.

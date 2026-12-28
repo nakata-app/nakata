@@ -512,6 +512,7 @@ export function renderStatusBar(
 				| "effort"
 				| "cwd"
 				| "bgShells"
+				| "activeScheduleBadge"
 				| "needsYou"
 				| "customStatus"
 				| "wireStatus"
@@ -544,6 +545,8 @@ export function renderStatusBar(
 	// Background shell count (TUI1 parity): shows how many detached Bash
 	// processes are still running, so a long job is not mistaken for idle.
 	const shells = state.bgShells ?? 0;
+	const schedBadge = state.activeScheduleBadge?.trim();
+	if (schedBadge) leftRaw += ` · ${schedBadge}`;
 	const needsYou = Math.max(0, state.needsYou ?? 0);
 	if (needsYou > 0) leftRaw += ` · Needs You (${needsYou})`;
 	const custom = state.customStatus?.trim();
@@ -613,6 +616,7 @@ export function renderStatusBar(
 				badge,
 				composerTarget: state.composerTarget,
 				todoProgress: state.todoProgress,
+				schedBadge,
 				needsYou,
 				wireStatus: state.wireStatus,
 				shells,
@@ -666,6 +670,7 @@ function renderLedgerStatusLine(opts: {
 	badge: { label: string; color?: string };
 	composerTarget?: string;
 	todoProgress?: ViewState["todoProgress"];
+	schedBadge?: string;
 	needsYou: number;
 	wireStatus?: ViewState["wireStatus"];
 	shells: number;
@@ -683,6 +688,7 @@ function renderLedgerStatusLine(opts: {
 		badge,
 		composerTarget,
 		todoProgress,
+		schedBadge,
 		needsYou,
 		wireStatus,
 		shells,
@@ -712,6 +718,9 @@ function renderLedgerStatusLine(opts: {
 	}
 	if (todoProgress && todoProgress.total > 0) {
 		leftPills.push(pill(`✓${todoProgress.done}/${todoProgress.total} todos`, theme.toolOk));
+	}
+	if (schedBadge) {
+		leftPills.push(pill(schedBadge, theme.toolRunning));
 	}
 	if (needsYou > 0) {
 		leftPills.push(pill(`Needs You (${needsYou})`, theme.toolError, true));

@@ -159,6 +159,7 @@ const TOOL_INVENTORY_GROUPS: ReadonlyArray<{
 	{
 		label: "Schedule, MCP & ops",
 		names: [
+			"Schedule",
 			"ScheduleTask",
 			"ScheduleWakeup",
 			"ListMcpResources",
@@ -436,6 +437,15 @@ function getWirePeerSection(enabledTools: Set<string>): string | null {
 	].join("\n\n");
 }
 
+function getScheduleGuidanceSection(
+	enabledTools: Set<string>,
+	nonInteractive: boolean,
+): string | null {
+	if (nonInteractive || !enabledTools.has("Schedule")) return null;
+	return `# Reactive timers & cron (Schedule)
+When waiting on async or long-running work (GPU training, builds, deploys, queued slots, periodic log/health checks), call Schedule (durationSeconds for a one-shot timer, or a 5-field cronExpression like '*/5 * * * *' with optional maxIterations for recurring checks) and end your turn to wait—never block the turn with shell sleep loops. Scheduled prompts wake THIS live session with full context; cancel recurring schedules with Schedule({ action: "cancel", id }) once the condition resolves. Reserve CronCreate only for persistent OS jobs that must keep firing after this session exits.`;
+}
+
 function getWorkStateSection(): string {
 	return `# Work state (where we are)
 Call UpdateWorkState (attach via ToolSearch if deferred) silently only on material state changes (goal, milestone, blocker, plan shift) to keep a concise project roadmap (Objective, ImportantDetails, WorkState, NextMove, RelevantFiles). On "where are we" / "status" requests, call UpdateWorkState with no fields to load and summarize it; never load it unprompted on greetings.`;
@@ -564,6 +574,9 @@ export async function getSystemPrompt(
 				systemPromptSection("wire_peer", () =>
 					getWirePeerSection(enabledTools),
 				),
+				systemPromptSection("schedule_guidance", () =>
+					getScheduleGuidanceSection(enabledTools, nonInteractive),
+				),
 				systemPromptSection("work_state", () =>
 					enabledTools.has("UpdateWorkState")
 						? getWorkStateSection()
@@ -604,7 +617,7 @@ Write direct monospace CLI prose using CommonMark / GFM only where hierarchy hel
 		// The output style is the user's instruction and outranks brevity: a custom
 		// style must not be silently dropped on lean models.
 		const leanOutputStyle = outputStyleConfig ? `# Output Style\n\n${outputStyleConfig.prompt}` : null;
-		return [getPrincipalEngineerSection(), leanCore, getWeatherGuidanceSection(enabledTools), getBeAmbitiousSection(), leanOutputStyle, ...resolvedDynamicSections, getActionsSection()].filter(
+		return [getPrincipalEngineerSection(), leanCore, getWeatherGuidanceSection(enabledTools), getScheduleGuidanceSection(enabledTools, nonInteractive), getBeAmbitiousSection(), leanOutputStyle, ...resolvedDynamicSections, getActionsSection()].filter(
 			(s): s is string => s !== null && s !== "",
 		);
 	}

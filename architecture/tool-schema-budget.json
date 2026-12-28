@@ -35,10 +35,10 @@
       ]
     },
     "lean": {
-      "count": 20,
-      "wireBytes": 21988,
-      "estimatedTokens": 6108,
-      "fingerprint": "ee1d2bbc13b662c827cac3fd18f00f6195ea130c3d05405ff462e872b2ee1cde",
+      "count": 21,
+      "wireBytes": 23610,
+      "estimatedTokens": 6559,
+      "fingerprint": "7ad9712edc573b37139bdb038c6caf952321c9dcf9e6265f6e9e96711fab2774",
       "tools": [
         "Bash",
         "BashOutput",
@@ -51,6 +51,7 @@
         "LS",
         "MultiEdit",
         "Read",
+        "Schedule",
         "ScheduleTask",
         "Skill",
         "SkillManage",
@@ -63,10 +64,10 @@
       ]
     },
     "interactive": {
-      "count": 70,
-      "wireBytes": 69025,
-      "estimatedTokens": 19174,
-      "fingerprint": "350acb90e2fce79d1f172c8c3ee872a76967e1fe928c00e77ccf710f94acb51c",
+      "count": 71,
+      "wireBytes": 70647,
+      "estimatedTokens": 19625,
+      "fingerprint": "4a3873a5202d8835d429bc4cc0e61569b109ee33bed0ed55473ad986fdd0d808",
       "tools": [
         "Agent",
         "AskUserQuestion",
@@ -104,6 +105,7 @@
         "RecordRefusal",
         "RememberPreference",
         "REPL",
+        "Schedule",
         "ScheduleTask",
         "ScheduleWakeup",
         "SendMessage",
@@ -141,10 +143,10 @@
       ]
     },
     "full": {
-      "count": 116,
-      "wireBytes": 135031,
-      "estimatedTokens": 37509,
-      "fingerprint": "5e5498dfa69a7f337381c55723f95d053ebeb558781e9126ac605f79e07d1410",
+      "count": 117,
+      "wireBytes": 136653,
+      "estimatedTokens": 37960,
+      "fingerprint": "44444eb42ab76d1586d8aa9c9928a581b8aa20be1cd926d1b45018cff8f8aded",
       "tools": [
         "Agent",
         "AskUserQuestion",
@@ -228,6 +230,7 @@
         "RecordRefusal",
         "RememberPreference",
         "REPL",
+        "Schedule",
         "ScheduleTask",
         "ScheduleWakeup",
         "SendMessage",

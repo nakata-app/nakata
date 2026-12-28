@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { TurnState } from "../interactive-core/turn-state.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { createSession } from "../session/store.ts";
+import { clearWakeup, scheduleWakeup } from "../tasks/wakeup-store.ts";
 import { createLoopController } from "./loop-controller.ts";
 
 const roots: string[] = [];
@@ -100,6 +101,56 @@ describe("TUI autonomous controller cancellation ownership", () => {
 
 		expect(providerSignal?.aborted).toBe(true);
 		expect(turnAcRef.current).toBeNull();
+		controller.dispose();
+	});
+
+	test("when-idle /loop honors ScheduleWakeup delay and stopLoop cancels pending wakeup", async () => {
+		const root = tempRoot();
+		process.env.SVELKA_RUNTIME_HOME = root;
+		process.env.SVELKA_WATCHDOG = "1";
+		const cwd = join(root, "workspace");
+		const handle = createSession(cwd, root);
+		const submitted: string[] = [];
+		const turnState = { apply: () => {} } as unknown as TurnState;
+		const controller = createLoopController({
+			runtime: { ctx: { cwd }, signal: new AbortController().signal },
+			turnState,
+			runTurnDeps: {
+				sessionRef: { current: handle },
+				providerRef: { current: {} as LLMProvider },
+				modelRef: { current: "fixture" },
+				systemPromptRef: { current: "" },
+				turnAcRef: { current: null },
+			},
+			isBusy: () => false,
+			hasQueuedWork: () => false,
+			setBusy: () => {},
+			setTurnStartMs: () => {},
+			submit: (text) => { submitted.push(text); },
+			requestRender: () => {},
+			drainQueued: () => false,
+			installCompactedSession: () => {},
+		});
+
+		controller.configureLoop("/loop watch tests", ["watch", "tests"]);
+		expect(submitted).toEqual(["watch tests"]);
+		submitted.length = 0;
+
+		scheduleWakeup({ delayMs: 80, prompt: "delayed check", reason: "waiting for build" });
+		controller.dispatchContinuation();
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(submitted).toEqual([]);
+		await waitUntil(() => submitted.length === 1, 500);
+		expect(submitted).toEqual(["delayed check"]);
+
+		// Verify stopLoop cancels an armed wakeup cleanly.
+		submitted.length = 0;
+		scheduleWakeup({ delayMs: 60, prompt: "must not fire", reason: "cancelled" });
+		controller.dispatchContinuation();
+		controller.stopLoop();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(submitted).toEqual([]);
+		clearWakeup();
 		controller.dispose();
 	});
 });

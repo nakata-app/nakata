@@ -195,6 +195,7 @@ const ALWAYS_PERMITTED_TOOLS = new Set([
 	"Read", "Glob", "Grep", "LS",
 	"WebSearch",     // returns search results, not arbitrary page content
 	"TodoWrite",     // no disk side-effects
+	"Schedule",      // in-session timer/cron wakeup only, no disk or shell side-effects
 	"AskUserQuestion",
 ]);
 
