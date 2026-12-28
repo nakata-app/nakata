@@ -68,15 +68,14 @@ async function main(): Promise<void> {
 		}
 	}
 
-	// ── macOS launchd: complex cron rejected gracefully ──────────────────────────
+	// ── macOS launchd: oversized calendar expansion rejected gracefully ─────────
 
-	// "*/15 * * * *" is valid cron but launchd doesn't support it (step syntax)
-	// Only test this on darwin since the code path is platform-guarded
+	// "*/1 0-11 1-15 * *" expands to >120 calendar slots; launchd path rejects it
+	// gracefully without writing a plist. Stepped "*/15 * * * *" is now supported.
 	if (process.platform === "darwin") {
-		const r = await call({ label: "complex", cron_expr: "*/15 * * * *", prompt: "p" });
-		// Should produce an error explaining launchd limitation
+		const r = await call({ label: "complex", cron_expr: "*/1 0-11 1-15 * *", prompt: "p" });
 		check(
-			"complex cron on macOS rejected with launchd explanation",
+			"oversized complex cron on macOS rejected with launchd explanation",
 			r.err && r.c.includes("launchd"),
 		);
 	}

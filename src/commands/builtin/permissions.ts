@@ -9,7 +9,7 @@ import type {
 // Read-only tools the engine always permits unless explicitly denied (mirror of
 // ALWAYS_PERMITTED_TOOLS in permission/engine.ts, kept in sync by the smoke test).
 const ALWAYS_PERMITTED =
-	"Read, Glob, Grep, LS, WebSearch, TodoWrite, AskUserQuestion";
+	"Read, Glob, Grep, LS, WebSearch, TodoWrite, Schedule, AskUserQuestion";
 
 /**
  * /permissions, show the active permission mode and the full allow/deny/rule set.

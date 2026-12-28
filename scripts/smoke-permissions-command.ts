@@ -113,7 +113,7 @@ async function main(): Promise<void> {
 			.split(",")
 			.map((s) => s.trim())
 			.filter(Boolean);
-		check("command lists the expected 7 read-only tools", fromCommand.join(",") === "Read,Glob,Grep,LS,WebSearch,TodoWrite,AskUserQuestion");
+		check("command lists the expected 8 always-permitted tools", fromCommand.join(",") === "Read,Glob,Grep,LS,WebSearch,TodoWrite,Schedule,AskUserQuestion");
 
 		const engineSrc = readFileSync(join(import.meta.dir, "../src/permission/engine.ts"), "utf8");
 		const setBlock = engineSrc.split("ALWAYS_PERMITTED_TOOLS = new Set([")[1]?.split("])")[0] ?? "";
