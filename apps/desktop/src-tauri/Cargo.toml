@@ -1,6 +1,6 @@
 [package]
 name = "nakata-desktop"
-version = "0.1.35"
+version = "0.1.43"
 description = "Nakata desktop client"
 edition = "2021"
 

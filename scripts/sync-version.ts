@@ -8,9 +8,11 @@
 //   bun run scripts/sync-version.ts --write     rewrite manifests to match
 //
 // Targets:
-//   package.json          .version
-//   npm/package.json      .version + every .optionalDependencies["nakata-*"] / ["svelka-*"]
-import { readFileSync, writeFileSync } from "node:fs";
+//   package.json                              .version
+//   npm/package.json                          .version + every .optionalDependencies["nakata-*"] / ["svelka-*"]
+//   apps/desktop/src-tauri/tauri.conf.json    .version (when present)
+//   apps/desktop/src-tauri/Cargo.toml         [package].version (when present)
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dir, "..");
@@ -61,6 +63,43 @@ const drift: Drift[] = [];
 	}
 	if (write && changed) {
 		writeFileSync(path, `${JSON.stringify(pkg, null, "  ")}\n`);
+	}
+}
+
+// apps/desktop/src-tauri/tauri.conf.json: .version
+{
+	const rel = "apps/desktop/src-tauri/tauri.conf.json";
+	const path = join(ROOT, rel);
+	if (existsSync(path)) {
+		const cfg = JSON.parse(readFileSync(path, "utf8"));
+		if (cfg.version !== truth) {
+			drift.push({ file: rel, field: "version", was: cfg.version });
+			if (write) {
+				cfg.version = truth;
+				writeFileSync(path, `${JSON.stringify(cfg, null, 2)}\n`);
+			}
+		}
+	}
+}
+
+// apps/desktop/src-tauri/Cargo.toml: [package] version
+{
+	const rel = "apps/desktop/src-tauri/Cargo.toml";
+	const path = join(ROOT, rel);
+	if (existsSync(path)) {
+		const raw = readFileSync(path, "utf8");
+		const pkgRe = /(\[package\][\s\S]*?^version\s*=\s*")([^"]+)(")/m;
+		const match = raw.match(pkgRe);
+		if (!match) {
+			console.error(`sync-version: could not read [package] version from ${rel}`);
+			process.exit(2);
+		}
+		if (match[2] !== truth) {
+			drift.push({ file: rel, field: "package.version", was: match[2]! });
+			if (write) {
+				writeFileSync(path, raw.replace(pkgRe, `$1${truth}$3`));
+			}
+		}
 	}
 }
 

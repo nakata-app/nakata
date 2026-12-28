@@ -19,6 +19,8 @@ type Manifests = {
 	rootVersion: string;
 	npmVersion: string;
 	optionalDependencies: Record<string, string>;
+	tauriVersion?: string;
+	cargoVersion?: string;
 };
 
 function makeRoot(manifests: Manifests): string {
@@ -27,6 +29,7 @@ function makeRoot(manifests: Manifests): string {
 	mkdirSync(join(root, "scripts"));
 	mkdirSync(join(root, "src"));
 	mkdirSync(join(root, "npm"));
+	mkdirSync(join(root, "apps", "desktop", "src-tauri"), { recursive: true });
 	copyFileSync(SCRIPT, join(root, "scripts", "sync-version.ts"));
 	writeFileSync(join(root, "src", "version.ts"), `export const SVELKA_VERSION = "${TRUTH}";\n`);
 	writeFileSync(
@@ -44,6 +47,14 @@ function makeRoot(manifests: Manifests): string {
 			null,
 			"  ",
 		)}\n`,
+	);
+	writeFileSync(
+		join(root, "apps", "desktop", "src-tauri", "tauri.conf.json"),
+		`${JSON.stringify({ productName: "Nakata", version: manifests.tauriVersion ?? TRUTH }, null, 2)}\n`,
+	);
+	writeFileSync(
+		join(root, "apps", "desktop", "src-tauri", "Cargo.toml"),
+		`[package]\nname = "nakata-desktop"\nversion = "${manifests.cargoVersion ?? TRUTH}"\n\n[dependencies]\nserde = { version = "1" }\n`,
 	);
 	return root;
 }
@@ -92,6 +103,16 @@ describe("scripts/sync-version.ts", () => {
 			{ ...inSync, optionalDependencies: { ...inSync.optionalDependencies, "svelka-darwin-arm64": STALE } },
 			"npm/package.json optionalDependencies.svelka-darwin-arm64",
 		],
+		[
+			"tauri.conf.json version",
+			{ ...inSync, tauriVersion: STALE },
+			"apps/desktop/src-tauri/tauri.conf.json version",
+		],
+		[
+			"Cargo.toml package.version",
+			{ ...inSync, cargoVersion: STALE },
+			"apps/desktop/src-tauri/Cargo.toml package.version",
+		],
 	];
 
 	for (const [label, manifests, field] of driftCases) {
@@ -116,6 +137,8 @@ describe("scripts/sync-version.ts", () => {
 		const root = makeRoot({
 			rootVersion: STALE,
 			npmVersion: STALE,
+			tauriVersion: STALE,
+			cargoVersion: STALE,
 			optionalDependencies: {
 				"nakata-darwin-arm64": STALE,
 				"svelka-darwin-arm64": STALE,
@@ -125,7 +148,7 @@ describe("scripts/sync-version.ts", () => {
 
 		const write = run(root, "--write");
 		expect(write.exitCode).toBe(0);
-		expect(write.stderr).toContain(`rewrote 4 field(s) to ${TRUTH}`);
+		expect(write.stderr).toContain(`rewrote 6 field(s) to ${TRUTH}`);
 
 		expect(readJson(join(root, "package.json")).version).toBe(TRUTH);
 		const npm = readJson(join(root, "npm", "package.json"));
@@ -135,6 +158,10 @@ describe("scripts/sync-version.ts", () => {
 			"svelka-darwin-arm64": TRUTH,
 			"wire-darwin-arm64": "0.1.1",
 		});
+		expect(readJson(join(root, "apps", "desktop", "src-tauri", "tauri.conf.json")).version).toBe(TRUTH);
+		const cargo = readFileSync(join(root, "apps", "desktop", "src-tauri", "Cargo.toml"), "utf8");
+		expect(cargo).toContain(`version = "${TRUTH}"`);
+		expect(cargo).toContain('serde = { version = "1" }');
 
 		// Each manifest keeps its own indentation style.
 		expect(readFileSync(join(root, "package.json"), "utf8")).toContain('\n\t"version"');

@@ -88,6 +88,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: Nakata.deb
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -153,6 +154,11 @@ jobs:
       - name: Build sidecar
         run: bun run scripts/build-desktop-sidecar.ts
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
       - name: Build desktop bundle
         working-directory: apps/desktop
         shell: bash
@@ -191,6 +197,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Upload release assets
+        if: startsWith(inputs.tag || github.ref_name, 'v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
