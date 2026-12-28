@@ -371,6 +371,17 @@ test("ScheduleTask steps say what was scheduled", () => {
 	expect(stepSentence({ name: "ScheduleTask", input: { action: "cancel", name: "task-gym" }, status: "done" })).toBe("Cancelled scheduled task gym");
 });
 
+test("CronCreate/CronDelete/CronList and in-session timers say what happened", () => {
+	expect(stepSentence({ name: "CronCreate", input: { label: "daily-news" }, status: "running" })).toBe("Installing cron job daily-news");
+	expect(stepSentence({ name: "CronCreate", input: { label: "daily-news" }, status: "done" })).toBe("Installed cron job daily-news");
+	expect(stepSentence({ name: "CronDelete", input: { label: "daily-news" }, status: "done" })).toBe("Removed cron job daily-news");
+	expect(stepSentence({ name: "CronList", input: {}, status: "done" })).toBe("Listed cron jobs");
+	expect(stepSentence({ name: "Schedule", input: { action: "create" }, status: "done" })).toBe("Set a timer");
+	expect(stepSentence({ name: "Schedule", input: { action: "cancel" }, status: "running" })).toBe("Cancelling a timer");
+	expect(stepSentence({ name: "Schedule", input: { action: "list" }, status: "done" })).toBe("Listed timers");
+	expect(stepSentence({ name: "ScheduleWakeup", input: { delaySeconds: 120 }, status: "done" })).toBe("Scheduled a wakeup");
+});
+
 test("stepSentence: a call that failed says so instead of past tense", () => {
 	expect(stepSentence({ name: "Bash", input: { command: "echo hi" }, status: "completed", isError: true, result: "Exit code 2\nboom" })).toBe("Failed (exit 2): echo hi");
 	expect(stepSentence({ name: "Edit", input: { file_path: "src/a.ts" }, status: "error", isError: true, result: "old_string not found" })).toMatch(/^Failed: Edit .*a\.ts$/);

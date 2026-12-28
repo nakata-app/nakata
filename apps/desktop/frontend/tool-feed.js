@@ -121,6 +121,22 @@ export function stepSentence(entry) {
 		if (action === "cancel") return `${running ? "Cancelling" : "Cancelled"} scheduled task${task ? ` ${task}` : ""}`;
 		return `${running ? "Scheduling" : "Scheduled"}${task ? ` ${task}` : " a task"}`;
 	}
+	// Cron jobs and in-session timers carry their meaning in fields, not a path.
+	if (entry.name === "CronCreate" || entry.name === "CronDelete") {
+		const label = typeof entry.input?.label === "string" ? entry.input.label.trim() : "";
+		const running = entry.status === "running";
+		if (entry.name === "CronCreate") return `${running ? "Installing" : "Installed"} cron job${label ? ` ${label}` : ""}`;
+		return `${running ? "Removing" : "Removed"} cron job${label ? ` ${label}` : ""}`;
+	}
+	if (entry.name === "CronList") return entry.status === "running" ? "Listing cron jobs" : "Listed cron jobs";
+	if (entry.name === "Schedule" || entry.name === "ScheduleWakeup") {
+		const running = entry.status === "running";
+		if (entry.name === "ScheduleWakeup") return running ? "Scheduling a wakeup" : "Scheduled a wakeup";
+		const action = entry.input?.action;
+		if (action === "cancel") return running ? "Cancelling a timer" : "Cancelled a timer";
+		if (action === "list") return running ? "Listing timers" : "Listed timers";
+		return running ? "Setting a timer" : "Set a timer";
+	}
 	const target = toolTarget(entry.name, entry.input);
 	const said = typeof entry.result === "string" ? entry.result : "";
 	// Cut off by Stop (no result yet, or the CLI's cancel sentinel), or killed

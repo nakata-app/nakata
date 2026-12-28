@@ -227,6 +227,31 @@ H.check(
 			`rows=${rows.length} texts=${JSON.stringify(texts)} after=${all(".scheduled-row").length}`,
 		);
 	}
+	{
+		// Persistent cron jobs (CronCreate/launchd) share the Scheduled card.
+		H.cronJobs = [
+			{
+				label: "daily-news",
+				agentLabel: "com.nakata.cron.daily-news",
+				schedule: { kind: "calendar", entries: [{ minute: 0, hour: 9 }] },
+				prompt: "Summarize the news",
+				loaded: true,
+			},
+		];
+		$('#app-switch [data-app="code"]').click();
+		$('#app-switch [data-app="chat"]').click();
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const cronRow = $(".scheduled-cron");
+		const text = cronRow?.textContent ?? "";
+		const shown = !$("#scheduled-box").hidden && text.includes("daily-news") && text.includes("Daily 09:00") && text.includes("Summarize the news");
+		cronRow?.querySelector(".scheduled-cancel").click();
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		H.check(
+			"chat shows persistent cron jobs and remove deletes them",
+			shown && all(".scheduled-cron").length === 0,
+			`shown=${shown} text=${JSON.stringify(text)} after=${all(".scheduled-cron").length}`,
+		);
+	}
 	$('#app-switch [data-app="code"]').click();
 	// The installed app runs the minimal interface; this driver boots the legacy
 	// signature shell. Apply the minimal class synchronously to measure the real

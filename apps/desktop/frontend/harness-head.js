@@ -684,6 +684,11 @@ window.__TAURI__ = {
 				case "scheduled_task_cancel":
 					window.__HARNESS__.scheduled = (window.__HARNESS__.scheduled ?? []).filter((t) => t.name !== payload.name);
 					return null;
+				case "cron_jobs":
+					return window.__HARNESS__.cronJobs ?? [];
+				case "cron_job_delete":
+					window.__HARNESS__.cronJobs = (window.__HARNESS__.cronJobs ?? []).filter((job) => job.label !== payload.label);
+					return null;
 				case "is_sandboxed":
 					return false;
 				case "set_provider_key":

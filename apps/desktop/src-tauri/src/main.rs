@@ -1,6 +1,7 @@
 mod swarm_builder;
 mod swarm_web_bridge;
 mod bot_ops;
+mod cron_jobs;
 mod mnemonics_bridge;
 mod cua;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -4666,6 +4667,8 @@ fn main() {
             session_usage,
         scheduled_tasks,
         scheduled_task_cancel,
+        cron_jobs::cron_jobs,
+        cron_jobs::cron_job_delete,
         bot_ops::bot_runs,
         bot_ops::bot_run_detail,
         bot_ops::bot_run_start,

@@ -1,4 +1,4 @@
-import { formatSchedule, lastRunSummary, scheduleAction, scheduleState } from "./schedule-view.js";
+import { cronPromptPreview, formatCronJob, formatSchedule, lastRunSummary, scheduleAction, scheduleState } from "./schedule-view.js";
 import { appAlert, appConfirm, appPrompt } from "./app-dialog.js";
 import { createOrb } from "./bot-orb.js";
 import { varyMood } from "./mascot-mood.js";
@@ -2493,7 +2493,7 @@ function handleStreamedEvent(event, meta) {
 		renderConversation({ keepPosition: true });
 		renderQueueChip();
 	}
-	if (event.type === "tool_call" && event.name === "ScheduleTask") scheduleCalls.add(event.id);
+	if (event.type === "tool_call" && (event.name === "ScheduleTask" || event.name === "CronCreate" || event.name === "CronDelete" || event.name === "CronList")) scheduleCalls.add(event.id);
 	if (event.type === "tool_result" && scheduleCalls.delete(event.id) && !event.is_error) {
 		const confirmation = String(event.content ?? "").match(/^Scheduled [^.]*\./);
 		if (confirmation) showToast(`\u2713 ${confirmation[0]}`);
@@ -3190,9 +3190,14 @@ const scheduledList = document.querySelector("#scheduled-list");
 
 async function loadScheduled() {
 	try {
-		const tasks = await invoke("scheduled_tasks");
+		// Persistent CronCreate jobs come from the Rust side (launchd/crontab); an
+		// older sidecar without the command just yields an empty list.
+		const [tasks, cronJobs] = await Promise.all([
+			invoke("scheduled_tasks"),
+			invoke("cron_jobs").catch(() => []),
+		]);
 		scheduledList.replaceChildren();
-		scheduledBox.hidden = tasks.length === 0;
+		scheduledBox.hidden = tasks.length === 0 && cronJobs.length === 0;
 		for (const task of tasks) {
 			const row = document.createElement("div");
 			row.className = "scheduled-row";
@@ -3220,6 +3225,31 @@ async function loadScheduled() {
 				void loadScheduled();
 			});
 			row.append(text, cancel);
+			scheduledList.append(row);
+		}
+		for (const job of cronJobs) {
+			const row = document.createElement("div");
+			row.className = "scheduled-row scheduled-cron scheduled-recurring";
+			const text = document.createElement("div");
+			text.className = "scheduled-text";
+			const title = document.createElement("strong");
+			title.textContent = job.label;
+			const when = document.createElement("span");
+			when.textContent = ` · ${formatCronJob(job)}`;
+			const detail = document.createElement("div");
+			detail.className = "scheduled-detail";
+			detail.textContent = cronPromptPreview(job);
+			detail.title = job.prompt ?? "";
+			text.append(title, when, detail);
+			const remove = document.createElement("button");
+			remove.type = "button";
+			remove.className = "scheduled-cancel";
+			remove.textContent = i18n("Remove");
+			remove.addEventListener("click", async () => {
+				await invoke("cron_job_delete", { label: job.label });
+				void loadScheduled();
+			});
+			row.append(text, remove);
 			scheduledList.append(row);
 		}
 	} catch {

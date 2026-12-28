@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatSchedule, lastRunSummary, scheduleAction, scheduleState } from "./schedule-view.js";
+import { cronPromptPreview, formatCronJob, formatSchedule, lastRunSummary, scheduleAction, scheduleState } from "./schedule-view.js";
 
 const NOW = Date.parse("2026-10-29T15:40:00");
 
@@ -35,5 +35,43 @@ describe("scheduled task display", () => {
 		expect(lastRunSummary(text)).toBe("IPI Black 2026 — kayıt durumu 🔴 Özet: IPI Black, 300.000$ ödüllü bir yarışma.");
 		expect(lastRunSummary("first part\n\nfinal answer here")).toBe("final answer here");
 		expect(lastRunSummary("x".repeat(400)).length).toBe(160);
+	});
+
+	test("persistent cron jobs read from launchd/crontab shapes", () => {
+		expect(formatCronJob({ schedule: { kind: "interval", seconds: 3600 } })).toBe("Every 1h");
+		expect(formatCronJob({ schedule: { kind: "interval", seconds: 300 } })).toBe("Every 5m");
+		expect(formatCronJob({ schedule: { kind: "interval", seconds: 45 } })).toBe("Every 45s");
+		expect(formatCronJob({ schedule: { kind: "calendar", entries: [{ minute: 0, hour: 9 }] } })).toBe("Daily 09:00");
+		expect(formatCronJob({ schedule: { kind: "calendar", entries: [{ minute: 30, hour: 8, weekday: 1 }] } })).toBe("Mon 08:30");
+		expect(
+			formatCronJob({
+				schedule: { kind: "calendar", entries: [{ minute: 0 }, { minute: 5 }, { minute: 10 }, { minute: 15 }] },
+			}),
+		).toBe("Every 5m");
+		expect(
+			formatCronJob({
+				schedule: {
+					kind: "calendar",
+					entries: [{ minute: 0, hour: 9 }, { minute: 0, hour: 12 }, { minute: 0, hour: 19 }],
+				},
+			}),
+		).toBe("Daily 09:00, Daily 12:00, Daily 19:00");
+		expect(
+			formatCronJob({
+				schedule: {
+					kind: "calendar",
+					entries: Array.from({ length: 5 }, (_, i) => ({ minute: 0, hour: i })),
+				},
+			}),
+		).toBe("Daily 00:00 (+4 more slots)");
+		expect(formatCronJob({ schedule: { kind: "raw", expr: "0 9 * * *" } })).toBe("Cron 0 9 * * *");
+		expect(formatCronJob({ schedule: { kind: "raw", expr: "" } })).toBe("Cron");
+	});
+
+	test("cron prompt preview collapses whitespace and cuts long prompts", () => {
+		expect(cronPromptPreview({ prompt: "  Summarize\n\n  the   news  " })).toBe("Summarize the news");
+		expect(cronPromptPreview({ prompt: "x".repeat(300) }).length).toBe(140);
+		expect(cronPromptPreview({ prompt: "x".repeat(300) }).endsWith("…")).toBe(true);
+		expect(cronPromptPreview({})).toBe("");
 	});
 });

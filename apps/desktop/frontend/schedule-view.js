@@ -60,6 +60,68 @@ export function scheduleAction(task, now = Date.now()) {
 	return state === "done" || state === "missed" ? "Remove" : "Cancel";
 }
 
+function pad2(v) {
+	return String(v).padStart(2, "0");
+}
+
+function formatCalendarEntry(entry) {
+	const { hour: h, minute: m, weekday: w, day: d, month: mo } = entry ?? {};
+	if (h !== undefined && m !== undefined) {
+		const hhmm = `${pad2(h)}:${pad2(m)}`;
+		if (mo !== undefined && d !== undefined) return t("{month}/{day} at {time}", { month: mo, day: d, time: hhmm });
+		if (d !== undefined) return t("Day {day} at {time}", { day: d, time: hhmm });
+		if (w !== undefined) return `${t(WEEKDAY_NAMES[w % 7] ?? String(w))} ${hhmm}`;
+		return t("Daily {time}", { time: hhmm });
+	}
+	if (m !== undefined && h === undefined && w === undefined && d === undefined && mo === undefined) {
+		return t("Hourly at :{m}", { m: pad2(m) });
+	}
+	if (h !== undefined && m === undefined) return t("Every minute of hour {hour}", { hour: pad2(h) });
+	const parts = Object.entries(entry ?? {}).map(([key, value]) => `${key}=${value}`);
+	return parts.length ? parts.join(" ") : "(schedule unparsed)";
+}
+
+/**
+ * Display rules for a persistent CronCreate job (launchd/crontab), shaped as
+ * { schedule: { kind: "interval" | "calendar" | "raw", ... } } by the Rust
+ * cron_jobs command. Mirrors the CLI CronList wording.
+ */
+export function formatCronJob(job) {
+	const schedule = job?.schedule;
+	if (!schedule) return "Cron";
+	if (schedule.kind === "interval") {
+		const seconds = Number(schedule.seconds ?? 0);
+		if (seconds > 0 && seconds % 3600 === 0) return t("Every {n}h", { n: seconds / 3600 });
+		if (seconds > 0 && seconds % 60 === 0) return t("Every {n}m", { n: seconds / 60 });
+		return t("Every {n}s", { n: seconds });
+	}
+	if (schedule.kind === "calendar") {
+		const entries = Array.isArray(schedule.entries) ? schedule.entries : [];
+		if (entries.length === 0) return "(schedule unparsed)";
+		// Detect regular stepped minutes (e.g. */5 -> Minute: 0, 5, ..., 55).
+		if (
+			entries.length >= 2 &&
+			entries.every((e) => Object.keys(e).length === 1 && e.minute !== undefined)
+		) {
+			const mins = entries.map((e) => e.minute).sort((a, b) => a - b);
+			const step = mins[1] - mins[0];
+			if (step > 0 && mins.every((v, i) => v === mins[0] + i * step) && mins[0] === 0 && 60 % step === 0) {
+				return t("Every {n}m", { n: step });
+			}
+		}
+		if (entries.length <= 3) return entries.map(formatCalendarEntry).join(", ");
+		return `${formatCalendarEntry(entries[0])} ${t("(+{n} more slots)", { n: entries.length - 1 })}`;
+	}
+	if (schedule.kind === "raw") return `Cron ${schedule.expr ?? ""}`.trim();
+	return "Cron";
+}
+
+/** One-line prompt preview for a cron job row. */
+export function cronPromptPreview(job, max = 140) {
+	const flat = String(job?.prompt ?? "").replace(/\s+/g, " ").trim();
+	return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
 /**
  * One line that says what the last run concluded. A run's text is its whole
  * narration ("Sayfa 429 verdi, tekrar deneyeceğim…") followed by the answer,
