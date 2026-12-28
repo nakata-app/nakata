@@ -39,9 +39,9 @@ let cached: CacheEntry | null = null;
 
 function candidateConfigPaths(home: string = runtimeHome()): string[] {
 	return [
-		join(home, ".svelka", "custom-providers.json"),
-		join(home, "custom-providers.json"),
 		join(home, ".nakata", "custom-providers.json"),
+		join(home, "custom-providers.json"),
+		join(home, ".svelka", "custom-providers.json"),
 	];
 }
 
@@ -190,9 +190,9 @@ export function matchCustomProvider(
 
 function readKeystoreCustomKeys(name: string, home: string): string[] {
 	const paths = [
-		join(home, ".svelka", "keys.json"),
-		join(home, "keys.json"),
 		join(home, ".nakata", "keys.json"),
+		join(home, "keys.json"),
+		join(home, ".svelka", "keys.json"),
 	];
 	for (const p of paths) {
 		if (!existsSync(p)) continue;

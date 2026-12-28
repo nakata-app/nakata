@@ -41,8 +41,8 @@ const TTL_1H_MS = 60 * 60 * 1000;
 /** Cap tracked conversations; oldest evicted (Map preserves insert order). */
 const MAX_TRACKED = 16;
 
-export const CACHE_BREAK_LEDGER = join(homedir(), ".svelka", "cache-breaks.jsonl");
-export const CACHE_TELEMETRY_LEDGER = join(homedir(), ".svelka", "cache-telemetry.jsonl");
+export const CACHE_BREAK_LEDGER = join(homedir(), ".nakata", "cache-breaks.jsonl");
+export const CACHE_TELEMETRY_LEDGER = join(homedir(), ".nakata", "cache-telemetry.jsonl");
 
 // ── Hashing (djb2 over JSON; no deps, stable across Bun/Node) ──────────────
 
@@ -342,7 +342,7 @@ export function startRequestTiming(requestId: string, provider: string, model: s
 function appendTelemetry(entry: Record<string, unknown>): void {
 	try {
 		if (process.env.NODE_ENV === "test") return;
-		mkdirSync(join(homedir(), ".svelka"), { recursive: true });
+		mkdirSync(join(homedir(), ".nakata"), { recursive: true });
 		appendFileSync(CACHE_TELEMETRY_LEDGER, `${JSON.stringify(entry)}\n`);
 	} catch {}
 }
@@ -350,7 +350,7 @@ function appendTelemetry(entry: Record<string, unknown>): void {
 function appendLedger(entry: Record<string, unknown>): void {
 	try {
 		if (process.env.NODE_ENV === "test") return; // keep test runs out of the real ledger
-		mkdirSync(join(homedir(), ".svelka"), { recursive: true });
+		mkdirSync(join(homedir(), ".nakata"), { recursive: true });
 		appendFileSync(CACHE_BREAK_LEDGER, `${JSON.stringify(entry)}\n`);
 	} catch {
 		// Ledger is best-effort; a full disk must never break the agent loop.

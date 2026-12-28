@@ -201,10 +201,6 @@ import os, sys
 os.replace(sys.argv[1], sys.argv[2])
 PY
 
-LEGACY_CANONICAL="$HOME/bin/svelka.bin"
-rm -f "$LEGACY_CANONICAL"
-ln -s "$CANONICAL" "$LEGACY_CANONICAL"
-
 link_entrypoint() {
   local link="$1"
   [ "$link" = "$CANONICAL" ] && return 0
@@ -214,9 +210,6 @@ link_entrypoint() {
 }
 link_entrypoint "$HOME/bin/nakata"
 link_entrypoint "$HOME/.local/bin/nakata"
-link_entrypoint "$HOME/bin/svelka"
-link_entrypoint "$HOME/.local/bin/svelka"
-link_entrypoint "$HOME/.local/lib/node_modules/svelka-cli/node_modules/svelka-darwin-arm64/svelka"
 
 mkdir -p "$HOME/.nakata/releases"
 python3 - "$HOME/.nakata/releases/current.json" "$REV" "$ROOT" "$RELEASE_BIN" "$ARTIFACT" <<'PY'
