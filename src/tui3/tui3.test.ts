@@ -692,6 +692,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			needsYou: 2,
 			customStatus: "ready",
 			permissionMode: "bypassPermissions",
+			activeScheduleBadge: "1 sched @03:15 · 1 cron",
 			sessionDiff: { add: 7, del: 1 },
 			contextTokens: 20_000,
 			contextLimit: 100_000,
@@ -723,6 +724,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		const footerPlain = stripVTControlCharacters(renderTui3Footer(state, 120, theme).join("\n"));
 		expect(footerPlain).toContain("● Needs You (2)");
 		expect(footerPlain).toContain("ready");
+		expect(footerPlain).toContain("⏱ 1 sched @03:15 · 1 cron");
 		expect(footerPlain).not.toContain("+7 -1");
 	});
 

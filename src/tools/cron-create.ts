@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { nakataStateHome } from "../compat/nakata-storage.ts";
+import { invalidatePersistentCronCache } from "../tasks/schedule-badge.ts";
 import { parseCronExpression } from "../tasks/session-scheduler.ts";
 
 const LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -416,6 +417,7 @@ export const cronCreateTool: Tool = {
 					isError: true,
 				};
 			}
+			invalidatePersistentCronCache();
 			return {
 				content:
 					`Cron job installed and loaded.\nLabel: ${agentLabel}\nSchedule: ${cronExpr}\n` +
@@ -442,6 +444,7 @@ export const cronCreateTool: Tool = {
 				isError: true,
 			};
 		}
+		invalidatePersistentCronCache();
 		return {
 			content:
 				`Cron job installed via crontab.\nSchedule: ${cronExpr}\n` +

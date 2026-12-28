@@ -688,6 +688,10 @@ export function renderTui3Footer(
 	}
 
 	const rightParts: string[] = [];
+	const schedBadge = state.activeScheduleBadge?.trim();
+	if (schedBadge) {
+		rightParts.push(paintFg(`⏱ ${schedBadge}`, theme.accentSecondary));
+	}
 	if (state.bgShells && state.bgShells > 0) {
 		rightParts.push(paintFg(`↓ ${state.bgShells} shell${state.bgShells === 1 ? "" : "s"}`, theme.accentSecondary));
 	}

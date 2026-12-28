@@ -11,6 +11,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, platform } from "node:os";
 import { spawnSync } from "node:child_process";
+import { invalidatePersistentCronCache } from "../tasks/schedule-badge.ts";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 
 const CRON_PREFIX = "com.nakata.cron.";
@@ -74,6 +75,7 @@ export const cronDeleteTool: Tool = {
 					isError: true,
 				};
 			}
+			invalidatePersistentCronCache();
 			return { content: `Removed cron job "${label}" (unloaded ${agentLabel} and deleted ${plistPath}).` };
 		}
 
@@ -96,6 +98,7 @@ export const cronDeleteTool: Tool = {
 		if (write.status !== 0) {
 			return { content: `Failed to rewrite crontab: ${write.stderr ?? "crontab write failed"}`, isError: true };
 		}
+		invalidatePersistentCronCache();
 		return { content: `Removed cron job "${label}" from the crontab.` };
 	},
 };

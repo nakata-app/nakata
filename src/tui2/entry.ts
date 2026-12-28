@@ -64,11 +64,10 @@ import {
 	setSessionClosedAt,
 } from "../session/store.ts";
 import { loadUsage } from "../session/usage.ts";
+import { buildScheduleBadge } from "../tasks/schedule-badge.ts";
 import {
 	clearAllSchedules,
-	formatLocalClock,
 	formatScheduleFireReminder,
-	listSessionSchedules,
 	notifySessionActivity,
 	setScheduleChangeListener,
 	setScheduleFireListener,
@@ -481,6 +480,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			systemPrompt: string;
 			messages: import("../types/core.ts").ConversationMessage[];
 			tools: import("../types/core.ts").ToolDefinition[];
+			reasoningEffort?: import("../provider/provider.ts").CompletionRequest["reasoningEffort"];
 		} | null;
 	} = { current: null };
 	const runningToolIds = new Set<string>();
@@ -821,12 +821,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			sessionTabs,
 			hoveredSessionTabId,
 			bgShells,
-			activeScheduleBadge: (() => {
-				const scheds = listSessionSchedules();
-				if (scheds.length === 0) return undefined;
-				const nextAt = formatLocalClock(scheds[0]!.nextFireAt).slice(0, 5);
-				return scheds.length === 1 ? `1 sched @${nextAt}` : `${scheds.length} scheds @${nextAt}`;
-			})(),
+			activeScheduleBadge: buildScheduleBadge(),
 			customStatus: customStatusText,
 			wireStatus: (() => {
 				const w = wireListenerStatus();
@@ -1287,6 +1282,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		getTools: () => runTurnDeps.registry.toVisibleDefinitions(),
 		getSessionId: () => runTurnDeps.sessionRef.current?.id,
 		getCwd: () => runtime.ctx.cwd,
+		getReasoningEffort: () =>
+			effort as import("../provider/provider.ts").CompletionRequest["reasoningEffort"],
 		getSnapshot: () => {
 			const snap = keepaliveSnapshotRef.current;
 			return snap && snap.sessionId === runTurnDeps.sessionRef.current?.id
