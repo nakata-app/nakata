@@ -13,16 +13,6 @@ import {
 import { resetCustomProvidersCacheForTest } from "./custom-providers.ts";
 import type { CompletionEvent } from "../types/core.ts";
 
-const tracked = [
-	"SVELKA_FALLBACK_MODELS",
-	"NAKATA_RUNTIME_HOME",
-	"SVELKA_RUNTIME_HOME",
-	"OPENAI_BASE_URL",
-	"CUSTOM_LLM_BASE_URL",
-	"OPENAI_API_KEY",
-	"TEST_PRIM_KEY",
-	"TEST_BACK_KEY",
-] as const;
 const saved = new Map<string, string | undefined>();
 let tempHome = "";
 let servers: Array<ReturnType<typeof Bun.serve>> = [];
