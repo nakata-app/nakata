@@ -281,4 +281,48 @@ describe("PromptCacheKeepalive", () => {
 		expect(req.messages.length).toBe(3);
 		expect(req.messages[0]?.content).toBe("live user prompt");
 	});
+
+	test("forwards reasoningEffort from snapshot or fallback getter so keepalive matches real turn KV bucket", async () => {
+		const captured: CompletionRequest[] = [];
+		const provider = fakeProvider((req) => { captured.push(req); });
+
+		const keepaliveWithSnapshot = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "orcache/deepseek/deepseek-v4.1-flash-1214",
+			getSystemPrompt: () => "sys",
+			getTools: () => [],
+			getMessages: () => [],
+			getReasoningEffort: () => "low",
+			getSnapshot: () => ({
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "live sys".repeat(20),
+				messages: [
+					{ type: "user", content: "u1" },
+					{ type: "assistant", content: "a1" },
+				],
+				tools: [],
+				reasoningEffort: "medium",
+			}),
+			isBusy: () => false,
+			minPromptChars: 0,
+		});
+		expect(await keepaliveWithSnapshot.executePing()).toBe(true);
+		expect(captured[0]?.reasoningEffort).toBe("medium");
+
+		const keepaliveWithFallback = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "orcache/deepseek/deepseek-v4.1-flash-1214",
+			getSystemPrompt: () => "sys".repeat(30),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "u1" },
+				{ type: "assistant", content: "a1" },
+			],
+			getReasoningEffort: () => "high",
+			isBusy: () => false,
+			minPromptChars: 0,
+		});
+		expect(await keepaliveWithFallback.executePing()).toBe(true);
+		expect(captured[1]?.reasoningEffort).toBe("high");
+	});
 });

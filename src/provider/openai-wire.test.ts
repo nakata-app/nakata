@@ -219,4 +219,40 @@ describe("OpenAIProvider stream error cleanup", () => {
 		expect(seen).toEqual([{ type: "text", content: "first " }]);
 		expect(readerCancelled).toBe(true);
 	});
+
+	test("enables cache_control on OpenRouter Claude system prompt while keeping GLM plain", () => {
+		const claudeWire = prepareOpenAIWire(
+			{
+				model: "anthropic/claude-haiku-5.5",
+				systemPrompt: "sys prompt",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 256,
+			},
+			{ providerType: "openrouter", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		const claudeSys = claudeWire.buildBody(undefined).messages[0] as {
+			role: string;
+			content: unknown;
+		};
+		expect(claudeSys).toEqual({
+			role: "system",
+			content: [{ type: "text", text: "sys prompt", cache_control: { type: "ephemeral" } }],
+		});
+
+		const glmWire = prepareOpenAIWire(
+			{
+				model: "z-ai/glm-5.3",
+				systemPrompt: "sys prompt",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 256,
+			},
+			{ providerType: "openrouter", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		expect(glmWire.buildBody(undefined).messages[0]).toEqual({
+			role: "system",
+			content: "sys prompt",
+		});
+	});
 });

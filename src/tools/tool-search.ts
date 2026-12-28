@@ -13,6 +13,22 @@ function formatEntry(name: string, description: string): string {
 	return `  - ${name}: ${short}`;
 }
 
+const COMPUTER_SUBTOOL_QUERY =
+	/\b(?:computer|gui|desktop|screen|screenshot|window|click|mouse|cursor|clipboard|display|notification|drag|hover|pointer|surface)\b/i;
+
+function isDeferredComputerSubtool(name: string): boolean {
+	return name.startsWith("Computer") && name !== "ComputerUse";
+}
+
+function selectToolsToAttach(query: string, matchNames: string[]): string[] {
+	if (COMPUTER_SUBTOOL_QUERY.test(query)) return matchNames;
+	const nonComputer = matchNames.filter((name) => !isDeferredComputerSubtool(name));
+	// Avoid mutating the provider tools[] prefix with accidental Computer*
+	// substring matches (e.g. ComputerSkills/ComputerWait/ComputerFind on
+	// "skill"/"wait"/"find") when non-computer tools already matched.
+	return nonComputer.length > 0 ? nonComputer : matchNames;
+}
+
 export const toolSearchTool: Tool = {
 	name: "ToolSearch",
 	description:
@@ -120,9 +136,13 @@ export const toolSearchTool: Tool = {
 		// tiering). No-op when tiering is off.
 		let attachNote = "";
 		if (matches.length > 0 && ctx.attachVisibleTools) {
-			ctx.attachVisibleTools(matches.map((t) => t.name));
+			const toAttach = selectToolsToAttach(
+				query,
+				matches.map((t) => t.name),
+			);
+			ctx.attachVisibleTools(toAttach);
 			attachNote =
-				`\n\nAttached ${matches.length} tool(s) for your next turn: ` +
+				`\n\nAttached ${toAttach.length} tool(s) for your next turn: ` +
 				`call them by name starting with your next message (full schemas ` +
 				`will be provided then).`;
 		}

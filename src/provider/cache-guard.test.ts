@@ -153,4 +153,34 @@ describe("cache-guard", () => {
 		const breakResult = checkCacheBreak(realTurnKey, 50_500, 500);
 		expect(breakResult).toBeNull();
 	});
+
+	test("names OpenAI wire-format tools by function.name instead of #index", () => {
+		const wireTools = [
+			{ type: "function", function: { name: "Read", description: "read" } },
+			{ type: "function", function: { name: "Edit", description: "edit" } },
+		];
+		const key = recordPromptState({
+			model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+			system: SYSTEM,
+			tools: wireTools,
+			firstMessage: "openai-wire-tools",
+			systemChars: 100,
+			messages: [{ role: "user", content: "hi" }],
+		});
+		checkCacheBreak(key, 90_000, 0);
+		recordPromptState({
+			model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+			system: SYSTEM,
+			tools: [
+				...wireTools,
+				{ type: "function", function: { name: "ComputerWait", description: "wait" } },
+			],
+			firstMessage: "openai-wire-tools",
+			systemChars: 100,
+			messages: [{ role: "user", content: "hi" }],
+		});
+		const out = checkCacheBreak(key, 23_000, 67_000);
+		expect(out).toContain("tools changed (+ComputerWait)");
+		expect(out).not.toContain("+#2");
+	});
 });

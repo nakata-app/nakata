@@ -54,3 +54,21 @@ export function projectRevision(messages: ConversationMessage[], index = latestR
 	out[index] = { ...m, content: revision + m.content };
 	return out;
 }
+
+/**
+ * Append-only revision projection for prefix-stable KV caching: tags every
+ * scope-change user turn monotonically so an earlier tagged message never
+ * loses its prefix (invalidating the KV cache) when a later revision arrives.
+ * The revision header itself states "Later user changes still apply."
+ */
+export function projectRevisionsPrefixStable(messages: ConversationMessage[]): ConversationMessage[] {
+	let out: ConversationMessage[] | undefined;
+	for (let i = 0; i < messages.length; i++) {
+		const m = messages[i]!;
+		if (m.type !== "user" || kindOf(m.content) !== "change") continue;
+		if (m.content.startsWith(revision)) continue;
+		out ??= messages.slice();
+		out[i] = { ...m, content: revision + m.content };
+	}
+	return out ?? messages;
+}

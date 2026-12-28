@@ -243,6 +243,7 @@ export function extractCacheHit(rawUsage: unknown): number | undefined {
 function supportsPromptCaching(model: string): boolean {
 	const m = modelTail(model).toLowerCase();
 	if (m.includes("deepseek-")) return true;
+	if (m.includes("claude")) return true;
 	if (m.startsWith("o1") || m.startsWith("o3")) return true;
 	if (m.includes("gpt-4o") || m.includes("gpt-4.1")) return true;
 	// Ollama Cloud'un glm endpoint'i cache_control bloklarını reddediyor
@@ -590,8 +591,11 @@ export function prepareOpenAIWire(
 				return cacheKey ? { session_id: cacheKey, prompt_cache_key: cacheKey } : {};
 			})(),
 			// Pass through OpenRouter provider routing rules (e.g. only/order/allow_fallbacks)
-			// configured on a custom-providers.json entry.
-			...(customMatch?.config.provider ? { provider: customMatch.config.provider } : {}),
+			// configured on a custom-providers.json entry (per-model override first).
+			...(() => {
+				const routing = customMatch?.providerRouting ?? customMatch?.config.provider;
+				return routing ? { provider: routing } : {};
+			})(),
 		};
 	};
 

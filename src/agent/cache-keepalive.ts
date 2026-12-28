@@ -22,7 +22,7 @@
 //      the chain (it reschedules while a provider response is streaming).
 
 import type { LLMProvider } from "../provider/provider.ts";
-import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
+import type { CompletionRequest, ConversationMessage, ToolDefinition } from "../types/core.ts";
 
 export const DEFAULT_KEEPALIVE_INTERVAL_MS = 240_000; // 4 minutes
 export const DEFAULT_MAX_CONSECUTIVE_PINGS = 3;
@@ -37,12 +37,14 @@ export interface KeepaliveDeps {
 	getMessages: () => ConversationMessage[];
 	getCacheSessionId?: () => string | undefined;
 	getTemperature?: () => number | undefined;
+	getReasoningEffort?: () => CompletionRequest["reasoningEffort"];
 	getSnapshot?: () =>
 		| {
 				model: string;
 				systemPrompt: string;
 				messages: ConversationMessage[];
 				tools: ToolDefinition[];
+				reasoningEffort?: CompletionRequest["reasoningEffort"];
 		  }
 		| undefined;
 	isBusy: () => boolean;
@@ -164,6 +166,7 @@ export class PromptCacheKeepalive {
 		const systemPrompt = snapshot?.systemPrompt ?? this.deps.getSystemPrompt();
 		const messages = snapshot?.messages ?? this.deps.getMessages();
 		const tools = snapshot?.tools ?? this.deps.getTools();
+		const reasoningEffort = snapshot?.reasoningEffort ?? this.deps.getReasoningEffort?.();
 
 		// Prompt caching is only beneficial when there is an established conversation history
 		if (messages.length < 2) {
@@ -197,6 +200,7 @@ export class PromptCacheKeepalive {
 				tools,
 				maxTokens: 1,
 				temperature: this.deps.getTemperature?.(),
+				...(reasoningEffort ? { reasoningEffort } : {}),
 				toolChoice: "none",
 				signal: ac.signal,
 				isKeepalive: true,

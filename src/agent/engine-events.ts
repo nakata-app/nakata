@@ -15,11 +15,16 @@ export interface EngineEvent {
 		| "turn_done"
 		| "usage"
 		| "steered"
+		| "context_message"
 		| "activity"
 		| "lifecycle"
 		| "done"
 		| "error";
 	content?: string;
+	/** Internal conversation message appended by the engine (system notices,
+	 *  recovery nudges, gate feedback) that must be persisted in exact wire order
+	 *  by the query layer so session reloads preserve the prompt-cache prefix. */
+	contextMessage?: ConversationMessage;
 	/** Typed backend lifecycle state. Consumers must project this, not infer it. */
 	lifecycle?: LifecycleEvent;
 	/** Epoch ms when the agent's current turn began its provider call. Attached to

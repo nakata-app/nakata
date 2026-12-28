@@ -647,11 +647,11 @@ Write direct monospace CLI prose using CommonMark / GFM only where hierarchy hel
 		...resolvedDynamicSections,
 	].filter((s): s is string => s !== null && s !== "");
 }
-export async function computeSimpleEnvInfo(
+export function computeSimpleEnvInfoSync(
 	modelId: string,
 	additionalWorkingDirectories?: string[],
 	workingDirectory: string = process.cwd(),
-): Promise<string> {
+): string {
 	const isGit = isGitDirectorySync(workingDirectory);
 	const unameSR = getUnameSR();
 
@@ -687,6 +687,14 @@ export async function computeSimpleEnvInfo(
 		"You have been invoked in the following environment: ",
 		...prependBullets(envItems as Array<string | string[]>),
 	].join("\n");
+}
+
+export async function computeSimpleEnvInfo(
+	modelId: string,
+	additionalWorkingDirectories?: string[],
+	workingDirectory: string = process.cwd(),
+): Promise<string> {
+	return computeSimpleEnvInfoSync(modelId, additionalWorkingDirectories, workingDirectory);
 }
 
 function getKnowledgeCutoff(modelId: string): string | null {

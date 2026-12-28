@@ -55,12 +55,18 @@ function hashOf(data: unknown): number {
 
 // ── State ───────────────────────────────────────────────────────────────────
 
+export type SnapshotTool = { name?: string; function?: { name?: string } };
+
+function snapshotToolName(tool: SnapshotTool, index: number): string {
+	return tool.name ?? tool.function?.name ?? `#${index}`;
+}
+
 export interface PromptSnapshot {
 	requestId?: string;
 	model: string;
 	/** The exact wire values that form the cached prefix. */
 	system: unknown;
-	tools?: { name?: string }[];
+	tools?: SnapshotTool[];
 	thinking?: unknown;
 	temperature?: unknown;
 	/** First conversation message — fallback tracking-key anchor when sessionId is absent. */
@@ -108,7 +114,7 @@ export function recordPromptState(snap: PromptSnapshot): string {
 	const systemHash = hashOf(snap.system);
 	const tools = snap.tools ?? [];
 	const toolsHash = hashOf(tools);
-	const toolNames = tools.map((t, i) => t.name ?? `#${i}`);
+	const toolNames = tools.map((t, i) => snapshotToolName(t, i));
 	const knobsHash = hashOf([snap.model, snap.thinking ?? null, snap.temperature ?? null]);
 	const systemChars = snap.systemChars ?? 0;
 	const messages = snap.messages ?? [];
@@ -205,7 +211,7 @@ export function recordPromptState(snap: PromptSnapshot): string {
 	return key;
 }
 
-function perToolMap(tools: { name?: string }[], names: string[]): Map<string, number> {
+function perToolMap(tools: SnapshotTool[], names: string[]): Map<string, number> {
 	const m = new Map<string, number>();
 	for (let i = 0; i < tools.length; i++) m.set(names[i] as string, hashOf(tools[i]));
 	return m;

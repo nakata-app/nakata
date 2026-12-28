@@ -146,12 +146,14 @@ export function createPromptCacheKeepaliveBridge(deps: {
 	getTools: () => ToolDefinition[];
 	getSessionId: () => string | undefined;
 	getCwd: () => string;
+	getReasoningEffort?: () => import("../types/core.ts").CompletionRequest["reasoningEffort"];
 	getSnapshot?: () =>
 		| {
 				model: string;
 				systemPrompt: string;
 				messages: ConversationMessage[];
 				tools: ToolDefinition[];
+				reasoningEffort?: import("../types/core.ts").CompletionRequest["reasoningEffort"];
 		  }
 		| undefined;
 	isBusy: () => boolean;
@@ -163,6 +165,7 @@ export function createPromptCacheKeepaliveBridge(deps: {
 		getSystemPrompt: deps.getSystemPrompt,
 		getTools: deps.getTools,
 		getCacheSessionId: deps.getSessionId,
+		getReasoningEffort: deps.getReasoningEffort,
 		getSnapshot: deps.getSnapshot,
 		getMessages: () => {
 			const id = deps.getSessionId();

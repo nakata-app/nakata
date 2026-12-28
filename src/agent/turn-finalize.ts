@@ -123,7 +123,11 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 			messages.push({ type: "user", content: m });
 			yield { type: "steered", content: m };
 		}
-		for (const m of systemNotices) messages.push({ type: "system", content: m });
+		for (const m of systemNotices) {
+			const notice: ConversationMessage = { type: "system", content: m };
+			messages.push(notice);
+			yield { type: "context_message", contextMessage: notice };
+		}
 		// Same rationale as the turn-start drain: a fresh user message
 		// is forward progress, not part of a stuck repeat.
 		guard.identicalTurnStreak = 0;
@@ -175,7 +179,14 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 		// produce a final answer. Never promote reasoning to final text.
 		if (guard.emptyPostToolNudges < effectiveEmptyLimit) {
 			guard.emptyPostToolNudges++;
-			(deferredSteering ?? messages).push({ type: "user", content: STEER_MISSING_ANSWER });
+			const steerMsg: ConversationMessage = { type: "user", content: STEER_MISSING_ANSWER };
+			if (deferredSteering) {
+				deferredSteering.push(steerMsg);
+			} else {
+				messages.push(steerMsg);
+				yield { type: "turn_done" };
+				yield { type: "context_message", contextMessage: steerMsg };
+			}
 			guard.identicalTurnStreak = 0;
 			guard.lastTurnSignature = "";
 			return "continue";
@@ -188,7 +199,10 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 		if (!guard.forceToolFreeAttemptUsed) {
 			guard.forceToolFreeAttemptUsed = true;
 			guard.forceToolFreeNextAttempt = true;
-			messages.push({ type: "system", content: FORCE_FINAL_ANSWER_PROMPT });
+			const forceMsg: ConversationMessage = { type: "system", content: FORCE_FINAL_ANSWER_PROMPT };
+			messages.push(forceMsg);
+			yield { type: "turn_done" };
+			yield { type: "context_message", contextMessage: forceMsg };
 			guard.identicalTurnStreak = 0;
 			guard.lastTurnSignature = "";
 			return "continue";
@@ -237,7 +251,12 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 		// forever either. Reuse the bounded steering budget: after it is spent,
 		// close this sampling run naturally so queued user input can start a
 		// fresh turn immediately. Persisted task/session state keeps the work resumable.
+		const preSteerLen = messages.length;
 		if (trySteer(STEER_CONTINUE)) {
+			yield { type: "turn_done" };
+			for (const m of messages.slice(preSteerLen)) {
+				yield { type: "context_message", contextMessage: m };
+			}
 			guard.identicalTurnStreak = 0;
 			guard.lastTurnSignature = "";
 			return "continue";
@@ -248,9 +267,14 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 		const loop = detectReasoningLoop(postToolThinking);
 		if (loop) {
 			guard.reasoningLoopWarned = true;
+			const preLoopSteerLen = messages.length;
 			if (!trySteer(STEER_CONTINUE)) {
 				// Budget spent: continue without another push.
 			} else {
+				yield { type: "turn_done" };
+				for (const m of messages.slice(preLoopSteerLen)) {
+					yield { type: "context_message", contextMessage: m };
+				}
 				guard.identicalTurnStreak = 0;
 				guard.lastTurnSignature = "";
 				return "continue";
@@ -279,11 +303,13 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 				yield { type: "error", error: "stop hook repeatedly blocked completion without new corrective context", usage: totalUsage, messages: [...messages] };
 				return "return";
 			}
-			messages.push({ type: "system", content: continuationPrompt });
+			const hookMsg: ConversationMessage = { type: "system", content: continuationPrompt };
+			messages.push(hookMsg);
 			guard.stopHookActive = true;
 			guard.identicalTurnStreak = 0;
 			guard.lastTurnSignature = "";
 			yield { type: "turn_done" };
+			yield { type: "context_message", contextMessage: hookMsg };
 			return "continue";
 		}
 		guard.stopHookActive = false;
@@ -341,8 +367,12 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 					// Execution stays RUNNING: feed the gate's corrective evidence
 					// back and loop, exactly as the legacy retry did, but now the
 					// "stay running" decision is a committed lifecycle transition.
-					if (decision.action === "retry")
-						messages.push({ type: "system", content: decision.evidence });
+					yield { type: "turn_done" };
+					if (decision.action === "retry") {
+						const retryMsg: ConversationMessage = { type: "system", content: decision.evidence };
+						messages.push(retryMsg);
+						yield { type: "context_message", contextMessage: retryMsg };
+					}
 					guard.completionAttempt++;
 					guard.identicalTurnStreak = 0;
 					guard.lastTurnSignature = "";
@@ -431,7 +461,10 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 				};
 				return "return";
 			}
-			messages.push({ type: "system", content: decision.evidence });
+			const retryMsg: ConversationMessage = { type: "system", content: decision.evidence };
+			messages.push(retryMsg);
+			yield { type: "turn_done" };
+			yield { type: "context_message", contextMessage: retryMsg };
 			guard.completionAttempt++;
 			guard.identicalTurnStreak = 0;
 			guard.lastTurnSignature = "";
@@ -502,10 +535,13 @@ export async function* finalizeTurn(input: FinalizeTurnInput): AsyncGenerator<En
 					const prefix = verdict?.verdict === "FAIL"
 						? "An independent verifier reviewed your work and did NOT confirm the task is complete."
 						: "An independent verifier reviewed your work and found it only PARTIALLY complete or unconfirmed.";
-					messages.push({
+					const verifyMsg: ConversationMessage = {
 						type: "user",
 						content: `${prefix} Reflect on this feedback, then fix the remaining issues before you finish:\n\n${verdict?.evidence ?? ""}`,
-					});
+					};
+					messages.push(verifyMsg);
+					yield { type: "turn_done" };
+					yield { type: "context_message", contextMessage: verifyMsg };
 					guard.verifyGateRetries++;
 					guard.identicalTurnStreak = 0;
 					guard.lastTurnSignature = "";

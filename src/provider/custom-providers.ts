@@ -8,6 +8,8 @@ export interface CustomProviderEntry {
 	apiKey?: string;
 	stripPrefix?: boolean;
 	provider?: Record<string, unknown>;
+	/** Per-model OpenRouter provider routing overrides keyed by wireModel id. */
+	modelProviders?: Record<string, Record<string, unknown>>;
 	contextWindow?: number;
 	compactThreshold?: number;
 	models: string[];
@@ -17,6 +19,8 @@ export interface CustomProviderMatch {
 	name: string;
 	config: CustomProviderEntry;
 	wireModel: string;
+	/** Effective provider routing object for wireModel (per-model override or provider default). */
+	providerRouting?: Record<string, unknown>;
 }
 
 interface CustomProvidersFile {
@@ -70,6 +74,29 @@ function parseEntry(raw: unknown): CustomProviderEntry | null {
 	}
 	if (obj.provider && typeof obj.provider === "object" && !Array.isArray(obj.provider)) {
 		entry.provider = obj.provider as Record<string, unknown>;
+	}
+	if (
+		obj.modelProviders &&
+		typeof obj.modelProviders === "object" &&
+		!Array.isArray(obj.modelProviders)
+	) {
+		const parsedModelProviders: Record<string, Record<string, unknown>> = {};
+		for (const [modelKey, routing] of Object.entries(
+			obj.modelProviders as Record<string, unknown>,
+		)) {
+			const trimmedKey = modelKey.trim();
+			if (
+				trimmedKey &&
+				routing &&
+				typeof routing === "object" &&
+				!Array.isArray(routing)
+			) {
+				parsedModelProviders[trimmedKey] = routing as Record<string, unknown>;
+			}
+		}
+		if (Object.keys(parsedModelProviders).length > 0) {
+			entry.modelProviders = parsedModelProviders;
+		}
 	}
 	if (typeof obj.contextWindow === "number" && Number.isFinite(obj.contextWindow) && obj.contextWindow > 0) {
 		entry.contextWindow = Math.floor(obj.contextWindow);
@@ -148,10 +175,16 @@ export function matchCustomProvider(
 	const { providers } = loadCustomProviders(home);
 	const config = providers[prefix];
 	if (!config) return undefined;
+	const wireModel = config.stripPrefix === false ? modelId : rest;
+	const providerRouting =
+		config.modelProviders?.[wireModel] ??
+		config.modelProviders?.[rest] ??
+		config.provider;
 	return {
 		name: prefix,
 		config,
-		wireModel: config.stripPrefix === false ? modelId : rest,
+		wireModel,
+		...(providerRouting ? { providerRouting } : {}),
 	};
 }
 

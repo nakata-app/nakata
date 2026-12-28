@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { computeSimpleEnvInfoSync } from "../prompts/system.ts";
+import { checkCacheBreak, recordPromptState, resetCacheGuard } from "../provider/cache-guard.ts";
 import { resetCustomProvidersCacheForTest } from "../provider/custom-providers.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { appendMessage, createSession, readSession } from "../session/store.ts";
@@ -235,5 +237,101 @@ describe("TUI2 runTurn compaction & goal loop cache preservation", () => {
 		expect(summaries).toBe(1);
 		expect(requests).toHaveLength(1);
 		expect(requests[0]!.messages.some((m) => m.content.includes("Recovered compacted summary"))).toBe(true);
+	});
+
+	test("mid-turn /model switch syncs systemPrompt in liveProvider, forwards reasoningEffort in keepalive snapshot, and notifies cache-guard on pre-turn compaction", async () => {
+		const oldModel = "evren-rt/deepseek-v4.1-flash";
+		const newModel = "orcache-rt/deepseek/deepseek-v4.1-flash-1214";
+		const { root, cwd } = setupTempEnv(newModel);
+		const handle = createSession(cwd, root);
+		const oldEnv = computeSimpleEnvInfoSync(oldModel);
+		const newEnv = computeSimpleEnvInfoSync(newModel);
+		const seen: Array<{ model: string; systemPrompt: string; effort?: string }> = [];
+		let call = 0;
+
+		const provider: LLMProvider = {
+			type: "openai",
+			model: oldModel,
+			async *complete(request) {
+				seen.push({
+					model: request.model,
+					systemPrompt: request.systemPrompt,
+					effort: request.reasoningEffort,
+				});
+				call++;
+				if (call === 1) {
+					// Simulate user switching /model mid-turn while a tool runs:
+					// applyModel updates systemPromptRef synchronously alongside modelRef.
+					yield { type: "tool_call", toolCall: { id: "tc_sw", name: "SwitchModel", input: {} } };
+					yield { type: "done", stopReason: "tool_use", usage: { input: 5_000, output: 10 } };
+					return;
+				}
+				yield { type: "text", content: "Switched cleanly." };
+				yield { type: "done", stopReason: "end_turn", usage: { input: 5_500, output: 10 } };
+			},
+			async completeSync() {
+				return "<summary>Compacted</summary>";
+			},
+			async healthCheck() { return true; },
+			async listModels() { return [oldModel, newModel]; },
+		};
+
+		const { deps } = makeDeps(cwd, root, handle, oldModel, provider, 0);
+		deps.systemPromptRef.current = `BASE PROMPT\n\n${oldEnv}`;
+		const snapshotRef: NonNullable<RunTurnDeps["keepaliveSnapshotRef"]> = { current: null };
+		deps.keepaliveSnapshotRef = snapshotRef;
+		deps.registry.register({
+			name: "SwitchModel",
+			description: "simulate mid-turn model switch",
+			inputSchema: { type: "object", properties: {} },
+			readOnly: true,
+			async execute() {
+				deps.systemPromptRef.current = deps.systemPromptRef.current.replace(oldEnv, newEnv);
+				deps.modelRef.current = newModel;
+				deps.model = newModel;
+				return { content: "switched" };
+			},
+		});
+
+		// Turn 1: starts on oldModel, switches mid-turn to newModel.
+		await runTurn(deps, "run tool and switch");
+		// Turn 2: runs on newModel with updated systemPromptRef.
+		await runTurn(deps, "follow up on new model");
+
+		expect(seen).toHaveLength(3);
+		expect(seen[0]!.model).toBe(oldModel);
+		expect(seen[0]!.systemPrompt).toContain(oldModel);
+		// Call 2 (still inside Turn 1 after mid-turn switch) MUST already carry newModel's systemPrompt,
+		// matching Turn 2 byte-for-byte so zero system-prompt cache wipe happens on Turn 2.
+		expect(seen[1]!.model).toBe(newModel);
+		expect(seen[1]!.systemPrompt).toContain(newModel);
+		expect(seen[2]!.model).toBe(newModel);
+		expect(seen[2]!.systemPrompt).toBe(seen[1]!.systemPrompt);
+		expect(snapshotRef.current?.model).toBe(newModel);
+		expect(snapshotRef.current?.systemPrompt).toBe(seen[2]!.systemPrompt);
+		expect(snapshotRef.current?.reasoningEffort).toBe("medium");
+
+		// Pre-turn compaction notifies cache-guard so the expected shrink is not logged as a break.
+		resetCacheGuard();
+		const key = recordPromptState({
+			model: newModel,
+			system: seen[2]!.systemPrompt,
+			firstMessage: "turn-0",
+			messages: [{ type: "user", content: "turn-0" }],
+		});
+		checkCacheBreak(key, 280_000, 0);
+		for (let i = 0; i < 20; i++) {
+			appendMessage(handle, { type: "user", content: `big-${i}` });
+			appendMessage(handle, { type: "assistant", content: "x".repeat(45_000) });
+		}
+		deps.contextTokens = 290_000;
+		await runTurn(deps, "after big growth");
+		const afterCompactKey = recordPromptState({
+			model: newModel,
+			system: seen[2]!.systemPrompt,
+			firstMessage: "turn-0",
+			messages: [{ type: "system", content: "Compacted" }],
+		});
+		expect(checkCacheBreak(afterCompactKey, 28_000, 0)).toBeNull();
 	});
 });

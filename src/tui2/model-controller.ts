@@ -5,7 +5,7 @@
  */
 
 import type { TurnState } from "../interactive-core/turn-state.ts";
-import { computeSimpleEnvInfo } from "../prompts/system.ts";
+import { computeSimpleEnvInfoSync } from "../prompts/system.ts";
 import {
 	createProviderChain,
 	credentialsMessage,
@@ -71,6 +71,13 @@ export function createModelController(deps: ModelControllerDeps): ModelControlle
 		}
 		const previousModel = runtime.model;
 		if (process.env.SVELKA_PROVIDER?.trim()) process.env.SVELKA_PROVIDER = pc.type;
+		const oldEnvInfo = computeSimpleEnvInfoSync(previousModel, undefined, runtime.ctx.cwd);
+		const newEnvInfo = computeSimpleEnvInfoSync(pc.model, undefined, runtime.ctx.cwd);
+		runtime.systemPrompt = runtime.systemPrompt.replace(oldEnvInfo, newEnvInfo);
+		runTurnDeps.systemPromptRef.current = runTurnDeps.systemPromptRef.current.replace(
+			oldEnvInfo,
+			newEnvInfo,
+		);
 		runtime.provider = createProviderChain(pc);
 		runtime.model = pc.model;
 		runTurnDeps.model = pc.model;
@@ -78,14 +85,6 @@ export function createModelController(deps: ModelControllerDeps): ModelControlle
 		runTurnDeps.modelRef.current = runtime.model;
 		saveModelName(pc.model);
 		turnState.apply({ type: "system", content: modelSwitchMessage(pc), isError: false });
-		void (async () => {
-			const [oldEnvInfo, newEnvInfo] = await Promise.all([
-				computeSimpleEnvInfo(previousModel),
-				computeSimpleEnvInfo(pc.model),
-			]);
-			runtime.systemPrompt = runtime.systemPrompt.replace(oldEnvInfo, newEnvInfo);
-			runTurnDeps.systemPromptRef.current = runtime.systemPrompt;
-		})();
 		requestRender();
 	};
 

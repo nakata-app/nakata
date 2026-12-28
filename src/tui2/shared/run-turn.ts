@@ -34,6 +34,7 @@ import { processUserMessage } from "../../instruction-compiler/index.ts";
 import type { UserTurnAuthority } from "../../instruction-compiler/types.ts";
 import { clearTurnAuthorityGate, setTurnAuthorityGate } from "../../permission/mode.ts";
 import type { PermissionConfig } from "../../permission/types.ts";
+import { notifyCompaction } from "../../provider/cache-guard.ts";
 import { runtimeEffort } from "../../provider/index.ts";
 import type { LLMProvider } from "../../provider/provider.ts";
 import {
@@ -53,6 +54,7 @@ import {
 import { findOwnedRequest } from "../../tools/wire-message-ledger.ts";
 import { sendDurable } from "../../tools/wire-outbox.ts";
 import type {
+	CompletionRequest,
 	ConversationMessage,
 	ImageContent,
 	ToolCall,
@@ -92,6 +94,7 @@ export interface RunTurnDeps {
 			systemPrompt: string;
 			messages: ConversationMessage[];
 			tools: ToolDefinition[];
+			reasoningEffort?: CompletionRequest["reasoningEffort"];
 		} | null;
 	};
 	turnAcRef: { current: AbortController | null };
@@ -430,6 +433,7 @@ export async function runTurn(
 			} else {
 				rewriteSession(handle, compacted);
 			}
+			notifyCompaction(deps.model);
 			const priorTokens = estPriorTokens;
 			prior = compacted;
 			preTurnCompacted = true;
@@ -492,9 +496,18 @@ export async function runTurn(
 		selectedEffort === "ultracode" ||
 		detectUltrathink(prompt) ||
 		envEffort === "ultracode";
+	const initialBaseSystemPrompt = deps.systemPromptRef.current;
 	const ultraSystemPrompt = isUltra
-		? `${deps.systemPromptRef.current}\n\n${buildWorkflowSystemSection()}`
-		: deps.systemPromptRef.current;
+		? `${initialBaseSystemPrompt}\n\n${buildWorkflowSystemSection()}`
+		: initialBaseSystemPrompt;
+	const syncLiveSystemPrompt = (reqSystemPrompt: string): string => {
+		const liveBase = deps.systemPromptRef.current;
+		if (liveBase === initialBaseSystemPrompt) return reqSystemPrompt;
+		if (reqSystemPrompt.startsWith(initialBaseSystemPrompt)) {
+			return `${liveBase}${reqSystemPrompt.slice(initialBaseSystemPrompt.length)}`;
+		}
+		return reqSystemPrompt;
+	};
 	// Mandatory dispatch steering (mirrors headless): the model must open with
 	// an orchestrator (Fleet/Zeus/Nest/Workflow) on complex work instead of
 	// grinding inline. Ultracode effort explicitly asks for orchestration, so
@@ -506,8 +519,8 @@ export async function runTurn(
 	// Live provider facade (mid-turn /model + /effort): read the CURRENT chain
 	// and model name at EVERY provider call instead of freezing them at turn
 	// start, so a switch made while this turn runs takes effect from the very
-	// next API call. /effort works through the same door: applyEffort rebuilds
-	// providerRef with the new baseline and the facade picks that chain up.
+	// next API call. Keep systemPrompt in lockstep with modelRef so a mid-turn
+	// switch never warms cache on (newModel, oldSystemPrompt) and breaks next turn.
 	const liveProvider: LLMProvider = {
 		get type() {
 			return deps.providerRef.current.type;
@@ -519,11 +532,13 @@ export async function runTurn(
 			deps.providerRef.current.complete({
 				...req,
 				model: deps.modelRef.current,
+				systemPrompt: syncLiveSystemPrompt(req.systemPrompt),
 			}),
 		completeSync: (req) =>
 			deps.providerRef.current.completeSync({
 				...req,
 				model: deps.modelRef.current,
+				systemPrompt: syncLiveSystemPrompt(req.systemPrompt),
 			}),
 		healthCheck: () => deps.providerRef.current.healthCheck(),
 		listModels: () => deps.providerRef.current.listModels(),
@@ -626,7 +641,12 @@ export async function runTurn(
 		initialContextChars: priorChars,
 		onProviderRequest: deps.keepaliveSnapshotRef
 			? (snapshot) => {
-					deps.keepaliveSnapshotRef!.current = { sessionId: handle.id, ...snapshot };
+					deps.keepaliveSnapshotRef!.current = {
+						sessionId: handle.id,
+						...snapshot,
+						model: deps.modelRef.current,
+						systemPrompt: syncLiveSystemPrompt(snapshot.systemPrompt),
+					};
 				}
 			: undefined,
 		signal: turnSignal,

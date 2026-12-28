@@ -480,6 +480,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			systemPrompt: string;
 			messages: import("../types/core.ts").ConversationMessage[];
 			tools: import("../types/core.ts").ToolDefinition[];
+			reasoningEffort?: import("../types/core.ts").CompletionRequest["reasoningEffort"];
 		} | null;
 	} = { current: null };
 	const runningToolIds = new Set<string>();
@@ -1281,6 +1282,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		getTools: () => runTurnDeps.registry.toVisibleDefinitions(),
 		getSessionId: () => runTurnDeps.sessionRef.current?.id,
 		getCwd: () => runtime.ctx.cwd,
+		getReasoningEffort: () =>
+			effort as import("../types/core.ts").CompletionRequest["reasoningEffort"],
 		getSnapshot: () => {
 			const snap = keepaliveSnapshotRef.current;
 			return snap && snap.sessionId === runTurnDeps.sessionRef.current?.id

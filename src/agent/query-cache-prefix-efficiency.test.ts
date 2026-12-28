@@ -6,7 +6,7 @@ import { runQuery, type QueryOptions } from "./query.ts";
 import { createSession, readSessionWindowAsync } from "../session/store.ts";
 import { checkCacheBreak, recordPromptState, resetCacheGuard } from "../provider/cache-guard.ts";
 import type { LLMProvider } from "../provider/provider.ts";
-import type { CompletionEvent, ConversationMessage } from "../types/core.ts";
+import type { CompletionEvent, CompletionRequest, ConversationMessage } from "../types/core.ts";
 import { classifyTurnAuthority } from "../instruction-compiler/turn-authority.ts";
 import { CorrectionCompiler } from "../corrections/compiler.ts";
 
@@ -240,5 +240,92 @@ describe("GEN-021 append-only prompt cache and multi-turn context efficiency", (
 		expect(after.filter((m) => m.type === "user")).toHaveLength(userCountBefore);
 		expect(after.some((m) => m.type === "system" && m.content === active.content)).toBe(false);
 		expect(samePrefix(historical, after)).toBe(true);
+	});
+
+	test("persists engine-injected system notices and continuation steers in exact wire order without prefix breaks", async () => {
+		const ws = workspace();
+		const requests: ConversationMessage[][] = [];
+		const yieldedTypes: string[] = [];
+		let call = 0;
+		const pendingSystem = ["<system-reminder>Background process bg_1 completed</system-reminder>"];
+		const provider: LLMProvider = {
+			type: "openai" as never,
+			model: "cache-seam-model",
+			async *complete(request: CompletionRequest): AsyncGenerator<CompletionEvent> {
+				requests.push(structuredClone(request.messages));
+				call++;
+				if (call === 1) {
+					// Emit continuation prose so finalizeTurn triggers trySteer(STEER_CONTINUE)
+					yield { type: "text", content: "Let me check the remaining files next." };
+					yield { type: "done", stopReason: "end_turn" };
+					return;
+				}
+				yield { type: "text", content: `done-${call}` };
+				yield { type: "done", stopReason: "end_turn" };
+			},
+			async completeSync() { return ""; },
+			async healthCheck() { return true; },
+			async listModels() { return ["cache-seam-model"]; },
+		};
+
+		for await (const ev of runQuery(options(ws, provider, [{ type: "user", content: "Investigate cache" }], {
+			drainPendingSystemMessages: () => pendingSystem.splice(0),
+		}))) {
+			yieldedTypes.push(ev.type);
+			if (ev.type === "error") throw new Error(ev.error ?? "runQuery error");
+		}
+		// Internal context_message events are persisted in runQuery and never leaked to UI consumers.
+		expect(yieldedTypes).not.toContain("context_message");
+		expect(requests.length).toBe(2);
+
+		// Reload from disk for turn 2 and check wire prefix against the last call of turn 1.
+		const persistedAfterTurn1 = await loaded(ws);
+		for await (const ev of runQuery(options(ws, provider, [
+			...persistedAfterTurn1,
+			{ type: "user", content: "Now summarize the findings." },
+		]))) {
+			if (ev.type === "error") throw new Error(ev.error ?? "runQuery error");
+		}
+		expect(requests.length).toBe(3);
+
+		resetCacheGuard();
+		const turn1Last = requests[1]!;
+		const turn2First = requests[2]!;
+		// Every message from turn 1's second call must match byte-for-byte at the start of turn 2.
+		expect(samePrefix(turn1Last, turn2First)).toBe(true);
+		const k1 = recordPromptState({
+			model: "cache-seam-model",
+			system: "sys",
+			firstMessage: turn1Last[0],
+			messages: turn1Last,
+		});
+		checkCacheBreak(k1, 60_000, 0);
+		const k2 = recordPromptState({
+			model: "cache-seam-model",
+			system: "sys",
+			firstMessage: turn2First[0],
+			messages: turn2First,
+		});
+		const detected = checkCacheBreak(k2, 10_000, 50_000);
+		expect(detected ?? "").not.toContain("message prefix rewritten");
+	});
+
+	test("multiple scope-change user turns stay append-only under prefixStableTools without rewriting earlier user messages", async () => {
+		const ws = workspace();
+		const requests: ConversationMessage[][] = [];
+		const provider = spyProvider(requests);
+
+		await drain(options(ws, provider, [{ type: "user", content: "Hayır, sadece backend'i düzelt." }]));
+		const afterTurn1 = await loaded(ws);
+		await drain(options(ws, provider, [
+			...afterTurn1,
+			{ type: "user", content: "Yeni hedef: cache katmanını da ekle." },
+		]));
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0]![0]!.content).toContain("[User scope update:");
+		expect(requests[1]![0]!.content).toBe(requests[0]![0]!.content);
+		expect(requests[1]!.at(-1)!.content).toContain("[User scope update:");
+		expect(samePrefix(requests[0]!, requests[1]!)).toBe(true);
 	});
 });

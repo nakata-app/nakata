@@ -106,4 +106,29 @@ describe("tiered tool loading", () => {
 		expect(hit.content).toContain("Attached 1 tool(s)");
 		expect(reg.isVisible("REPL")).toBe(true);
 	});
+
+	test("ToolSearch does not auto-attach Computer* sub-tools on unrelated queries when core tools match", async () => {
+		const reg = new ToolRegistry();
+		reg.register(stubTool("Bash", "run shell commands"));
+		reg.register(stubTool("Skill", "load a skill by name"));
+		reg.register(stubTool("ComputerUse", "unified desktop automation"));
+		reg.register(stubTool("ComputerSkills", "list computer skills"));
+		reg.register(stubTool("ComputerScreenshot", "capture desktop screenshot"));
+		reg.setVisible(["Bash", "Skill", "ComputerUse"]);
+		const c = ctx();
+		c.toolCatalog = reg.all().map((t) => ({ name: t.name, description: t.description }));
+		c.attachVisibleTools = (names: string[]) => reg.attachVisible(names);
+
+		// Searching "skill" matches both Skill and ComputerSkills, but must NOT mutate tools[]
+		// by attaching ComputerSkills (which invalidates the provider KV cache prefix).
+		const skillHit = await toolSearchTool.execute({ query: "skill" }, c);
+		expect(skillHit.isError).not.toBe(true);
+		expect(skillHit.content).toContain("Skill");
+		expect(reg.isVisible("ComputerSkills")).toBe(false);
+
+		// Explicit desktop/GUI query still attaches ComputerScreenshot normally.
+		const guiHit = await toolSearchTool.execute({ query: "screenshot" }, c);
+		expect(guiHit.isError).not.toBe(true);
+		expect(reg.isVisible("ComputerScreenshot")).toBe(true);
+	});
 });

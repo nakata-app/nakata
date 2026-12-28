@@ -304,4 +304,89 @@ describe("custom-providers", () => {
 		const defaultOut = await runSeam("badwin/deepseek/deepseek-v4.1-flash-1214");
 		expect(defaultOut.messages[0]?.content).toContain("[Context budget:");
 	});
+
+	test("applies per-model modelProviders routing overrides on OpenAI wire body and falls back to provider default", () => {
+		const home = makeTempHome();
+		mkdirSync(join(home, ".svelka"), { recursive: true });
+		writeFileSync(
+			join(home, ".svelka", "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					orcache: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						provider: {
+							only: ["fireworks/spot/flex", "fireworks/flex", "modelrun/fp4"],
+							order: ["fireworks/spot/flex", "fireworks/flex", "modelrun/fp4"],
+							allow_fallbacks: false,
+						},
+						modelProviders: {
+							"tencent/hy4.1-flash": {
+								only: ["tencent/fp8", "deepinfra/fp4"],
+								order: ["tencent/fp8", "deepinfra/fp4"],
+								allow_fallbacks: false,
+							},
+							"xiaomi/mimo-v2.6-flash": {
+								only: ["xiaomi/fp8", "venice/fp8"],
+								order: ["xiaomi/fp8", "venice/fp8"],
+								allow_fallbacks: false,
+							},
+						},
+						models: [
+							"deepseek/deepseek-v4.1-flash-1214",
+							"tencent/hy4.1-flash",
+							"xiaomi/mimo-v2.6-flash",
+						],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_CUSTOM_GW_KEY = "sk-or-test";
+		resetCustomProvidersCacheForTest();
+
+		const hyWire = prepareOpenAIWire(
+			{
+				model: "orcache/tencent/hy4.1-flash",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "custom", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		const hyBody = hyWire.buildBody(undefined) as unknown as {
+			model: string;
+			provider?: { only?: string[]; order?: string[]; allow_fallbacks?: boolean };
+		};
+		expect(hyBody.model).toBe("tencent/hy4.1-flash");
+		expect(hyBody.provider).toEqual({
+			only: ["tencent/fp8", "deepinfra/fp4"],
+			order: ["tencent/fp8", "deepinfra/fp4"],
+			allow_fallbacks: false,
+		});
+
+		const dsWire = prepareOpenAIWire(
+			{
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "custom", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		const dsBody = dsWire.buildBody(undefined) as unknown as {
+			model: string;
+			provider?: { only?: string[] };
+		};
+		expect(dsBody.model).toBe("deepseek/deepseek-v4.1-flash-1214");
+		expect(dsBody.provider?.only).toEqual([
+			"fireworks/spot/flex",
+			"fireworks/flex",
+			"modelrun/fp4",
+		]);
+	});
 });

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
+import { resetCustomProvidersCacheForTest } from "./custom-providers.ts";
 import { detectProviderType, modelCatalog } from "./model-catalog.ts";
-import { customProviderModels } from "./custom-providers.ts";
 
 /** Load the desktop pre-boot fallback. Computed specifier so the type checker
  *  leaves it `any` instead of resolving a .js outside tsconfig's include. */
@@ -24,15 +24,24 @@ async function desktopFallback(): Promise<string[]> {
 // type checker leaves as `any` instead of trying to resolve a .js declaration).
 test("desktop fallback MODELS mirrors the CLI modelCatalog() exactly", async () => {
 	const prevDev = process.env.SVELKA_DEV;
-	// Pin the production catalog: the desktop mirror omits the SVELKA_DEV-only
-	// claude-code/ OAuth ids, so compare against the same production shape.
+	const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+	const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+	// Pin the production catalog: isolate from the operator's ~/.nakata/custom-providers.json
+	// (which may mirror curated namespaces like refuseless/*) and omit SVELKA_DEV OAuth ids.
 	delete process.env.SVELKA_DEV;
+	process.env.NAKATA_RUNTIME_HOME = "/nonexistent-nakata-test-home";
+	process.env.SVELKA_RUNTIME_HOME = "/nonexistent-nakata-test-home";
+	resetCustomProvidersCacheForTest();
 	try {
-		const userCustom = new Set(customProviderModels());
-		expect(await desktopFallback()).toEqual(modelCatalog().filter((m) => !userCustom.has(m)));
+		expect(await desktopFallback()).toEqual(modelCatalog());
 	} finally {
 		if (prevDev === undefined) delete process.env.SVELKA_DEV;
 		else process.env.SVELKA_DEV = prevDev;
+		if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+		else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+		if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+		else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+		resetCustomProvidersCacheForTest();
 	}
 });
 

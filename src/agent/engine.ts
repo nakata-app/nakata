@@ -83,6 +83,7 @@ export interface RunAgentOptions {
 		systemPrompt: string;
 		messages: ConversationMessage[];
 		tools: ToolDefinition[];
+		reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultracode";
 	}) => void;
 	/** Total estimated context budget, including input and reserved output.
 	 * Defaults to SVELKA_CONTEXT_WINDOW_TOKENS or the local 150k safety limit. */
@@ -264,6 +265,7 @@ export async function* runAgent(
 	const effectiveEmptyLimit = Math.min(EMPTY_POST_TOOL_NUDGE_LIMIT, steerProfile.emptyLimit);
 	let deferredSteering: ConversationMessage[] | undefined;
 	let deferredSystems: ConversationMessage[] | undefined;
+	const persistedSteered = new WeakSet<ConversationMessage>();
 	const operationManager = opts.operationManager ?? new LocalToolOperationManager();
 	const ASYNC_TOOL_GRACE_ENV = process.env.SVELKA_ASYNC_TOOL_GRACE_MS;
 	const ASYNC_TOOL_GRACE_FIXED = ASYNC_TOOL_GRACE_ENV !== undefined ? Math.max(0, Number(ASYNC_TOOL_GRACE_ENV) || 0) : undefined;
@@ -320,6 +322,7 @@ export async function* runAgent(
 		const emitted: EngineEvent[] = [];
 		for (const m of drainSteer(opts)) {
 			const steeredMessage: ConversationMessage = { type: "user", content: m };
+			persistedSteered.add(steeredMessage);
 			if (deferAsync && guard.asyncPending) (deferredSteering ??= []).push(steeredMessage);
 			else messages.push(steeredMessage);
 			emitted.push({ type: "steered", content: m });
@@ -327,8 +330,12 @@ export async function* runAgent(
 		}
 		for (const m of drainSystem(opts)) {
 			const notice: ConversationMessage = { type: "system", content: m };
-			if (deferAsync && guard.asyncPending) (deferredSystems ??= []).push(notice);
-			else messages.push(notice);
+			if (deferAsync && guard.asyncPending) {
+				(deferredSystems ??= []).push(notice);
+			} else {
+				messages.push(notice);
+				emitted.push({ type: "context_message", contextMessage: notice });
+			}
 		}
 		return emitted;
 	};
@@ -358,15 +365,19 @@ export async function* runAgent(
 
 			if (!inputBudgetFinalizing && !guard.asyncPending && totalUsage.input >= maxRunInputTokens) {
 				inputBudgetFinalizing = true;
-				messages.push({
+				const notice: ConversationMessage = {
 					type: "system",
 					content: `Cumulative input budget reached (${totalUsage.input} tokens). Finalize the answer from the evidence already gathered and clearly mark anything still unverified.`,
-				});
+				};
+				messages.push(notice);
+				yield { type: "context_message", contextMessage: notice };
 			}
 			if (wallClockBudget && !guard.asyncPending) {
 				const budgetDecision = evaluateWallClockBudget(wallClockBudget);
 				if (budgetDecision) {
-					messages.push({ type: "system", content: budgetDecision.message });
+					const notice: ConversationMessage = { type: "system", content: budgetDecision.message };
+					messages.push(notice);
+					yield { type: "context_message", contextMessage: notice };
 				}
 			}
 			const canExtendTurns = isAdaptiveTurnsEnabled && currentMaxTurns < adaptiveTurnsCap;
@@ -380,10 +391,12 @@ export async function* runAgent(
 				if (remainingTurns === 1 && !canExtendTurns) {
 					if (!turnBudgetFinalizing) {
 						turnBudgetFinalizing = true;
-						messages.push({
+						const notice: ConversationMessage = {
 							type: "system",
 							content: `[system] Final turn (${turn + 1}/${currentMaxTurns}). Tools are disabled for this turn: synthesize everything you have already gathered into your final response in the required format, and clearly mark anything unverified.`,
-						});
+						};
+						messages.push(notice);
+						yield { type: "context_message", contextMessage: notice };
 					}
 				} else if (
 					remainingTurns === 2 &&
@@ -392,10 +405,12 @@ export async function* runAgent(
 					turnBudgetWarnedAtCap !== currentMaxTurns
 				) {
 					turnBudgetWarnedAtCap = currentMaxTurns;
-					messages.push({
+					const notice: ConversationMessage = {
 						type: "system",
 						content: `[system] Turn budget warning: 2 turns left (${turn + 1}/${currentMaxTurns}). Finish your last targeted lookup now and prepare your final answer on the next turn.`,
-					});
+					};
+					messages.push(notice);
+					yield { type: "context_message", contextMessage: notice };
 				}
 			}
 
@@ -449,6 +464,7 @@ export async function* runAgent(
 					systemPrompt: opts.systemPrompt,
 					messages: providerMessages,
 					tools: toolsForTurn,
+					reasoningEffort: opts.reasoningEffort,
 				});
 			}
 			const response = directCall
@@ -493,9 +509,19 @@ export async function* runAgent(
 				}
 				guard.completedToolCalls += settled.reduce((count, result) => count + (result.isError ? 0 : 1), 0);
 				recovery.postToolBoundaryPending = settled.length > 0;
-				if (deferredSteering?.length) messages.push(...deferredSteering);
+				if (deferredSteering?.length) {
+					messages.push(...deferredSteering);
+					for (const m of deferredSteering) {
+						if (!persistedSteered.has(m)) yield { type: "context_message", contextMessage: m };
+					}
+				}
 				deferredSteering = undefined;
-				if (deferredSystems?.length) messages.push(...deferredSystems);
+				if (deferredSystems?.length) {
+					messages.push(...deferredSystems);
+					for (const m of deferredSystems) {
+						yield { type: "context_message", contextMessage: m };
+					}
+				}
 				deferredSystems = undefined;
 				yield { type: "turn_done" };
 				guard.asyncPending = undefined;
@@ -548,6 +574,7 @@ export async function* runAgent(
 			}
 
 			if (stopReason === "length" || stopReason === "max_tokens") {
+				const preLengthMsgCount = messages.length;
 				const cont = handleLengthContinuation({
 					state: recovery,
 					guard,
@@ -560,7 +587,13 @@ export async function* runAgent(
 					trySteer,
 				});
 				for (const ev of cont.events) yield ev;
-				if (cont.outcome === "continue") continue;
+				if (cont.outcome === "continue") {
+					yield { type: "turn_done" };
+					for (const m of messages.slice(preLengthMsgCount)) {
+						yield { type: "context_message", contextMessage: m };
+					}
+					continue;
+				}
 				return;
 			}
 
@@ -675,9 +708,19 @@ export async function* runAgent(
 				const call = pendingCalls[k];
 				messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...turnResults[k] });
 			}
-			messages.push(...(deferredSteering ?? []));
+			if (deferredSteering?.length) {
+				messages.push(...deferredSteering);
+				for (const m of deferredSteering) {
+					if (!persistedSteered.has(m)) yield { type: "context_message", contextMessage: m };
+				}
+			}
 			deferredSteering = undefined;
-			messages.push(...(deferredSystems ?? []));
+			if (deferredSystems?.length) {
+				messages.push(...deferredSystems);
+				for (const m of deferredSystems) {
+					yield { type: "context_message", contextMessage: m };
+				}
+			}
 			deferredSystems = undefined;
 			const succeededThisTurn = turnResults.reduce(
 				(count, result) => count + (result.isError ? 0 : 1),
@@ -710,10 +753,12 @@ export async function* runAgent(
 					stallTracker.inspectionWarned = false;
 					guard.identicalPollStreak = 0;
 					guard.pollWarned = false;
-					messages.push({
+					const doomNotice: ConversationMessage = {
 						type: "system",
 						content: `[system] ${skipToolReason ?? "Repeated tool loop paused."} Tools are paused for this turn: report what you completed, state any blocker clearly, and give your direct answer in plain text.`,
-					});
+					};
+					messages.push(doomNotice);
+					yield { type: "context_message", contextMessage: doomNotice };
 					turnSpan.end();
 					incrementCounter("agent.turns", 1);
 					incrementCounter("agent.toolCalls", pendingCalls.length);

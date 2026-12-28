@@ -197,7 +197,7 @@ function main(): void {
 			"modelCatalog hides OAuth models unless SVELKA_DEV=1",
 			!modelCatalog().includes("gpt-5.6-sol") && !modelCatalog().some((m) => m.startsWith("claude-code/")) && cat.includes("gpt-5.6-sol"),
 		);
-		check("modelCatalog contains 132 wired models", cat.length === 132);
+		check("modelCatalog contains 142 wired models", cat.length === 142);
 		check("modelCatalog omits the removed HF free endpoint", !cat.includes("deepseek-ai/DeepSeek-V4-Flash-0731"));
 		check("native model display preserves its wire id", modelCatalogDisplayName("deepseek-v4-flash") === "deepseek-v4-flash");
 		check("modelCatalog lists kimi-k3 (moonshot)", cat.includes("kimi-k3"));

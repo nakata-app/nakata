@@ -362,6 +362,18 @@ const OPENROUTER_MODELS = [
 	"prime-intellect/intellect-4:free", // 2026-12-19, 1M ctx, ücretsiz varyant
 	"google/gemini-helium", // 2026-12-18, 1M ctx, Gemini Helium
 	"~google/gemini-helium-latest", // 2026-12-18, 1M ctx, OpenRouter latest-router slug
+	// 2026-12-28: yüksek prompt-cache indirimli (89–100% off) OpenRouter modelleri,
+	// canlı /api/v1/models/<slug>/endpoints çıktısından doğrulandı (tools=true, 1M ctx).
+	"deepseek/deepseek-v4.1-flash-1214", // 1M ctx, 97–100% cache indirimi
+	"deepseek/deepseek-v4-pro-0813", // 1M ctx, 96.8% cache indirimi
+	"tencent/hy4.1-flash", // 1M ctx, 95.7% cache indirimi ($0.0015 cache / $0.14 out)
+	"xiaomi/mimo-v2.6-flash", // 1M ctx, 98.0% cache indirimi ($0.0028 cache / $0.28 out)
+	"xiaomi/mimo-v2.6-pro", // 1M ctx, 99.2% cache indirimi ($0.0032 cache / $0.78 out)
+	"minimax/minimax-m3.1-flash", // 1M ctx, 90–91.7% cache indirimi ($0.0075 cache / $0.30 out)
+	"moonshotai/kimi-k3.2-flash", // 1M ctx, 98.0% cache indirimi ($0.0060 cache / $1.20 out)
+	"qwen/qwen3.8-omni-flash", // 1M ctx, 89.3% cache indirimi ($0.0160 cache / $0.47 out)
+	"z-ai/glm-5.3", // 1M ctx, 100% cache indirimi (Cloudflare)
+	"anthropic/claude-haiku-5.5", // 1M ctx, 90% cache indirimi ($0.0100 cache / $0.50 out)
 ];
 
 /** First curated OpenRouter ":free" model, offered when a paid route hits 402. */

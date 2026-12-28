@@ -362,6 +362,7 @@ export interface QueryOptions {
 		systemPrompt: string;
 		messages: ConversationMessage[];
 		tools: ToolDefinition[];
+		reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultracode";
 	}) => void;
 	/** Out-of-process Rust Execution Guard & Evidence Verification Engine config. */
 	executionGuard?: boolean | ExecutionGuardOptions;
@@ -841,7 +842,7 @@ export async function* runQuery(
 			// Persist execution boundaries, not transport chunks. Text already goes
 			// to the session transcript; one Act commit per delta replays the entire
 			// journal and rewrites its snapshot on the rendering thread.
-			let recordActEvent = !["done", "text", "thinking", "tool_progress", "tool_output", "usage", "assistant_committed"].includes(event.type);
+			let recordActEvent = !["done", "text", "thinking", "tool_progress", "tool_output", "usage", "assistant_committed", "context_message"].includes(event.type);
 			// A countdown changes the display, not execution state. Persisting each
 			// tick would turn an idle rate-limit wait into repeated disk writes.
 			if (event.type === "activity" && event.activity?.id?.startsWith("retry-wait-")) recordActEvent = false;
@@ -864,6 +865,14 @@ export async function* runQuery(
 				);
 			// Accumulate state for session persistence.
 			switch (event.type) {
+				case "context_message":
+					// Persist engine-injected notices/nudges in exact wire order so
+					// session reload reproduces the exact cached prefix without
+					// surfacing internal harness prompts to UI consumers.
+					if (opts.session && event.contextMessage) {
+						appendMessage(opts.session.handle, event.contextMessage);
+					}
+					continue;
 				case "steered":
 					// The engine already added this mid-run user instruction to its
 					// in-memory context. Persist it before the next assistant output so
