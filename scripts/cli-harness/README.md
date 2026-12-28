@@ -109,3 +109,26 @@ Now:
 So "no caching" is usually because the **provider/model does not support it**
 (especially free hy3); svelka does not disable it on purpose. For a cached
 comparison use the Anthropic path or a paid model with cache support.
+
+## Clean comparison (`clean.ts`)
+
+Same model for every CLI, isolated home/config, fresh workspace per run,
+auto-approved tools, hidden verify, hard timeout:
+
+```bash
+OPENROUTER_API_KEY=… bun scripts/cli-harness/clean.ts \
+  --cases scripts/cli-harness/cases/clean.jsonl \
+  --model deepseek/deepseek-v4.1-flash-1214 \
+  --concurrency 3 --timeout-ms 240000
+```
+
+Supported CLIs: `nakata` (installed binary, `--model orcache/<model>`),
+`claude` (Anthropic endpoint → OpenRouter `/api/v1/messages`),
+`codex` (`responses` wire API → OpenRouter `/api/v1`),
+`opencode` (`openrouter/<model>`), `gemini` (Vertex endpoint → local
+`gemini-openrouter-shim.ts` → OpenRouter chat completions). Results go to
+`cli-harness-results/clean-<timestamp>/summary.{md,json}`.
+
+`clean.ts` removes per-run temp dirs on success; pass `--keep-workdirs` to keep
+them for debugging. `clean.jsonl` fails a run if a hidden `verify` exits non-zero,
+the answer misses `expect`, or test files present after setup were tampered with.
