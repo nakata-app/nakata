@@ -264,7 +264,7 @@ export function bashNotice(bot: Bot): string | null {
  */
 export const LEAN_TOOLS = new Set([
 	"Read", "Write", "Edit", "MultiEdit", "Bash", "Glob", "Grep", "LS", "TodoWrite", "WebFetch", "WebSearch", "Weather",
-	"BashOutput", "KillBash", "ToolSearch", "ScheduleTask", "EnableMcp", "Skill", "SkillManage", "ComputerUse", "BotSend",
+	"BashOutput", "KillBash", "ToolSearch", "Schedule", "ScheduleTask", "EnableMcp", "Skill", "SkillManage", "ComputerUse", "BotSend",
 ]);
 
 /**
