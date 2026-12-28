@@ -166,14 +166,6 @@ function renderWireSystemRow(
 			}
 		}
 	}
-	if (parsed.noteText) {
-		for (const noteLine of parsed.noteText.split("\n")) {
-			if (!noteLine.trim()) continue;
-			for (const wrapped of wrapLine(paint(noteLine, colors.note), innerW)) {
-				out.push(`${rail}${wrapped}`);
-			}
-		}
-	}
 	return out;
 }
 

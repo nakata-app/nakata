@@ -30,15 +30,18 @@ export interface ParsedWireSystemMessage {
 	noteText: string;
 }
 
+const WIRE_TRANSPORT_NOTE_RE =
+	/(?:^|\n)(?:Text you write in this session does not reach the sender\b[^\n]*|Answer with ONE call:\s*WireSend\b[^\n]*(?:\nNo other wire tool is needed for this message\.)?)$/;
+
 /** Shared parser for `[wire <peer> · <kind>]` system message blocks. */
 export function parseWireSystemMessage(text: string): ParsedWireSystemMessage | null {
 	const headerMatch = /^\[wire ([^\]]+)\]\s*([\s\S]*)$/.exec(text);
 	if (!headerMatch) return null;
 	const headerTag = headerMatch[1]!.trim();
-	const rawRest = headerMatch[2] ?? "";
-	const transportIdx = rawRest.search(/\nText you write in this session does not reach the sender\b/);
-	const bodyText = (transportIdx >= 0 ? rawRest.slice(0, transportIdx) : rawRest).trim();
-	const noteText = transportIdx >= 0 ? rawRest.slice(transportIdx + 1).trim() : "";
+	const rawRest = (headerMatch[2] ?? "").trimEnd();
+	const match = WIRE_TRANSPORT_NOTE_RE.exec(rawRest);
+	const bodyText = (match ? rawRest.slice(0, match.index) : rawRest).trim();
+	const noteText = match ? match[0].trim() : "";
 	return { headerTag, bodyText, noteText };
 }
 

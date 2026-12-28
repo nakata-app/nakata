@@ -222,16 +222,6 @@ function renderWireSystemCard(
 		}
 	}
 
-	if (parsed.noteText) {
-		out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
-		for (const noteLn of parsed.noteText.split("\n")) {
-			if (!noteLn.trim()) continue;
-			for (const w of wrapLine(paintFg(noteLn, colors.note), innerW)) {
-				out.push(paintCardRow(w, width, theme.canvasBg, cardBg, 2, rail));
-			}
-		}
-	}
-
 	out.push(paintCardRow("", width, theme.canvasBg, cardBg, 2, rail));
 	return out;
 }

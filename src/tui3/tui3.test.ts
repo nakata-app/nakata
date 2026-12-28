@@ -1319,7 +1319,7 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 			"",
 			"1) Yeni izole worktree ac ve testi kos.",
 			"2) Sadece `src/tui3/` icinde kal.",
-			"Text you write in this session does not reach the sender. To answer, use WireSend. This message was delivered directly; do not read an inbox.",
+			'Text you write in this session does not reach the sender. To answer, use WireSend {"to":"3f045f6e","msgType":"reply","replyTo":"f490590e59124038a87b5a51872c61cf","message":"<your answer>"}. This message was delivered directly; do not read an inbox.',
 		].join("\n");
 		const wireLines = renderTui3Row(
 			makeRow({ id: "sys-wire", kind: "system", content: wireMsg }),
@@ -1332,10 +1332,23 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(wireLines.join("\n")).toContain("38;2;255;140;42m");
 		expect(wirePlain).toContain("P4 gorevine geciyorum");
 		expect(wirePlain).not.toContain("**P4**");
+		expect(wirePlain).not.toContain("Text you write in this session");
+		expect(wirePlain).not.toContain('"msgType":"reply"');
+		expect(wirePlain).not.toContain("replyTo");
 		// Every card line carries the left `▎` border at col 2 (no col-0 overflow).
 		for (const ln of wireLines) {
 			expect(stripVTControlCharacters(ln).startsWith("  ▎")).toBe(true);
 		}
+
+		// Empty body + Answer with ONE call JSON hint also hides model-only routing boilerplate.
+		const oneCallMsg =
+			'[wire peer-b · ask] \nAnswer with ONE call: WireSend {"to":"peer-b","msgType":"reply","replyTo":"abc123","message":"<your answer>"}\nNo other wire tool is needed for this message.';
+		const oneCallPlain = stripVTControlCharacters(
+			renderTui3Row(makeRow({ id: "sys-wire-empty", kind: "system", content: oneCallMsg }), 72, svelka).join("\n"),
+		);
+		expect(oneCallPlain).toContain("⚠ wire · peer-b · ask");
+		expect(oneCallPlain).not.toContain("Answer with ONE call");
+		expect(oneCallPlain).not.toContain('"replyTo"');
 
 		const wrappedSys = renderTui3Row(
 			makeRow({

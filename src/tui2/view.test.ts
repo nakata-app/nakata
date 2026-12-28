@@ -5217,7 +5217,7 @@ describe("live shell command rail (cd location cue)", () => {
 		expect(renderShellCommandRail(overlay("ls -la"), 100, railTheme)).toEqual([]);
 	});
 
-	test("inbound [wire ...] system messages render in orange with a warning badge", () => {
+	test("inbound [wire ...] system messages render in orange with a warning badge and hide model-only WireSend JSON notes", () => {
 		const rendered = renderView(
 			{
 				modelName: "m",
@@ -5231,7 +5231,8 @@ describe("live shell command rail (cd location cue)", () => {
 						id: "wire-msg-1",
 						revision: 1,
 						kind: "system",
-						content: "[wire peer-a · ask] kontrol eder misin?\nText you write in this session does not reach the sender.",
+						content:
+							'[wire peer-a · ask] kontrol eder misin?\nText you write in this session does not reach the sender. To answer, use WireSend {"to":"peer-a","msgType":"reply","replyTo":"req-1","message":"<your answer>"}. This message was delivered directly; do not read an inbox.',
 						status: "complete",
 					},
 				],
@@ -5241,6 +5242,8 @@ describe("live shell command rail (cd location cue)", () => {
 		const plain = stripAnsi(rendered);
 		expect(plain).toContain("⚠ wire · peer-a · ask");
 		expect(plain).toContain("kontrol eder misin?");
+		expect(plain).not.toContain("Text you write in this session");
+		expect(plain).not.toContain('"msgType":"reply"');
 		expect(rendered).toContain("38;2;255;140;42m");
 	});
 })
