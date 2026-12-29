@@ -117,6 +117,8 @@ export interface RunAgentOptions {
 	toolRunner?: ToolRunner;
 	messages: ConversationMessage[];
 	maxTurns?: number;
+	/** Override silent-tool narration threshold (0 suppresses mid-turn prose nudges). */
+	silentToolThreshold?: number;
 	/** Wall-clock budget (ms) for the whole loop (Auto Mode Timer). Checked at each
 	 * turn boundary; the loop stops with a time-limit error once exceeded. Undefined
 	 * or <=0 means no time limit. Complements maxTurns (count-based). */
@@ -261,7 +263,12 @@ export async function* runAgent(
 	// Unified steering budget shared across guards.
 	const steerProfile = steerProfileFor(opts.model);
 	let steerLeft = steerBudgetOverride() ?? steerProfile.budget;
-	const effectiveSilentThreshold = steerProfile.silentOff ? 0 : SILENT_TOOL_THRESHOLD;
+	const effectiveSilentThreshold =
+		opts.silentToolThreshold !== undefined
+			? Math.max(0, opts.silentToolThreshold)
+			: steerProfile.silentOff
+				? 0
+				: SILENT_TOOL_THRESHOLD;
 	const effectiveEmptyLimit = Math.min(EMPTY_POST_TOOL_NUDGE_LIMIT, steerProfile.emptyLimit);
 	let deferredSteering: ConversationMessage[] | undefined;
 	let deferredSystems: ConversationMessage[] | undefined;

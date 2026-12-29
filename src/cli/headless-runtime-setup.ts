@@ -95,7 +95,7 @@ export function buildHeadlessToolSurface(
 			);
 		}
 	} else if (tiered) {
-		registry.setVisible(opts.lean ? coreToolNames() : minimalEagerToolNames());
+		registry.setVisible(minimalEagerToolNames());
 		opts.ctx.attachVisibleTools = (names: string[]) => registry.attachVisible(names);
 		setWireAttachHandler((names) => registry.attachVisible(names));
 		writeStderr(

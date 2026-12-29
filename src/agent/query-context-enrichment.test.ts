@@ -4,6 +4,7 @@ import {
 	appendUniqueDynamicTail,
 	filterCorrectionSectionForTurn,
 	findLastUserMessage,
+	hasMeaningfulCorrectionRules,
 	isAutonomousActionDirective,
 } from "./query-context-enrichment.ts";
 
@@ -82,5 +83,26 @@ describe("query-context-enrichment", () => {
 			{ type: "system", content: "note" },
 		]);
 		expect(last?.type === "user" ? last.content : null).toBe("second");
+	});
+
+	test("hasMeaningfulCorrectionRules skips empty (none) boilerplate and keeps real preferences", () => {
+		const empty = [
+			"Learned user preferences:",
+			"[explicit]",
+			"- The current user request overrides conflicting learned preferences.",
+			"[repo]",
+			"- (none)",
+			"[project]",
+			"- (none)",
+			"[personal]",
+			"- (none)",
+			"[global]",
+			"- (none)",
+			"[orchestration]",
+			"- (none)",
+		].join("\n");
+		expect(hasMeaningfulCorrectionRules(empty)).toBe(false);
+		expect(hasMeaningfulCorrectionRules(`${empty}\n- [learned] Keep answers brief`)).toBe(true);
+		expect(hasMeaningfulCorrectionRules(empty.replace("[repo]\n- (none)", "[repo]\n- Always run bun test"))).toBe(true);
 	});
 });

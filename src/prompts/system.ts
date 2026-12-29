@@ -558,6 +558,7 @@ export async function getSystemPrompt(
 	// long operating-directives and secondary guidance. Opt-in via SVELKA_LEAN=1 or headless --lean.
 	const lean = isEnvTruthy(nakataEnv("LEAN"));
 
+	const promptVisibleTools = visibleToolNames ? new Set(visibleToolNames) : enabledTools;
 	const dynamicSections = lean
 		? [
 				systemPromptSection("env_info_simple", () =>
@@ -575,7 +576,7 @@ export async function getSystemPrompt(
 					getWirePeerSection(enabledTools),
 				),
 				systemPromptSection("schedule_guidance", () =>
-					getScheduleGuidanceSection(enabledTools, nonInteractive),
+					getScheduleGuidanceSection(promptVisibleTools, nonInteractive),
 				),
 				systemPromptSection("work_state", () =>
 					enabledTools.has("UpdateWorkState")
@@ -617,7 +618,7 @@ Write direct monospace CLI prose using CommonMark / GFM only where hierarchy hel
 		// The output style is the user's instruction and outranks brevity: a custom
 		// style must not be silently dropped on lean models.
 		const leanOutputStyle = outputStyleConfig ? `# Output Style\n\n${outputStyleConfig.prompt}` : null;
-		return [getPrincipalEngineerSection(), leanCore, getWeatherGuidanceSection(enabledTools), getScheduleGuidanceSection(enabledTools, nonInteractive), getBeAmbitiousSection(), leanOutputStyle, ...resolvedDynamicSections, getActionsSection()].filter(
+		return [getPrincipalEngineerSection(), leanCore, getWeatherGuidanceSection(promptVisibleTools), getScheduleGuidanceSection(promptVisibleTools, nonInteractive), getBeAmbitiousSection(), leanOutputStyle, ...resolvedDynamicSections, getActionsSection()].filter(
 			(s): s is string => s !== null && s !== "",
 		);
 	}
@@ -636,7 +637,7 @@ Write direct monospace CLI prose using CommonMark / GFM only where hierarchy hel
 		getSimpleIntroSection(),
 		getToolInventorySection(tools, visibleToolNames),
 		getSimpleSystemSection(),
-		getWeatherGuidanceSection(enabledTools),
+		getWeatherGuidanceSection(promptVisibleTools),
 		getBeAmbitiousSection(),
 		...doingTasksSection,
 		getUsingYourToolsSection(enabledTools, visibleToolNames),

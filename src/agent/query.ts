@@ -364,6 +364,11 @@ export interface QueryOptions {
 		tools: ToolDefinition[];
 		reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultracode";
 	}) => void;
+	/** Dynamic per-workspace # Environment section placed into Turn-1 [dynamic task context]
+	 *  so messages[0] (system) stays 100% static for cross-session KV caching. */
+	environmentSection?: string;
+	/** Override the engine's silent-tool narration threshold (0 disables mid-turn prose nudges). */
+	silentToolThreshold?: number;
 	/** Out-of-process Rust Execution Guard & Evidence Verification Engine config. */
 	executionGuard?: boolean | ExecutionGuardOptions;
 }
@@ -750,6 +755,7 @@ export async function* runQuery(
 			toolRunner: executionRunner,
 			messages,
 			maxTurns: opts.maxTurns,
+			silentToolThreshold: opts.silentToolThreshold,
 			doomLoopPolicy: opts.doomLoopPolicy,
 			turnBudgetPolicy: opts.turnBudgetPolicy,
 			maxContextTokens: opts.maxContextTokens,

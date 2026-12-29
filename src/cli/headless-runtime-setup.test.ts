@@ -37,6 +37,24 @@ describe("headless-runtime-setup", () => {
 		expect(surface.unusableTools.has("Bash")).toBe(true);
 		const visibleNames = surface.registry.toVisibleDefinitions().map((d) => d.name);
 		expect(visibleNames).not.toContain("Bash");
+		expect(visibleNames).not.toContain("Weather");
+		expect(visibleNames).not.toContain("ComputerUse");
+		expect(visibleNames).toContain("ToolSearch");
+		expect(surface.registry.get("Weather")?.name).toBe("Weather");
+
+		const devSurface = buildHeadlessToolSurface({
+			lean: true,
+			developmentChild: true,
+			permFlags: { allow: [], deny: [], mode: undefined },
+			ctx: makeCtx(),
+			writeStderr: () => {},
+		});
+		expect(devSurface.registry.toVisibleDefinitions().map((d) => d.name).sort()).toEqual([
+			"Glob",
+			"Grep",
+			"LS",
+			"Read",
+		]);
 	});
 
 	test("buildHeadlessToolSurface honors explicit toolProfile ('scout' restricts visible tools to 5 while keeping full registry; 'full' unrestricts)", () => {

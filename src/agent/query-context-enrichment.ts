@@ -134,6 +134,23 @@ export function filterCorrectionSectionForTurn(
 	return { safeSection, learnedLines };
 }
 
+/**
+ * Return true when rendered correction context contains at least one concrete
+ * preference, repo rule, or routing rule outside the fixed `[explicit]` default.
+ */
+export function hasMeaningfulCorrectionRules(renderedSection: string): boolean {
+	if (!renderedSection.trim()) return false;
+	if (/^- \[(?:learned|routing preference)\] /m.test(renderedSection)) return true;
+	const repoStart = renderedSection.indexOf("[repo]\n");
+	if (repoStart < 0) return false;
+	const afterRepo = renderedSection.slice(repoStart + "[repo]\n".length);
+	const nextHeader = afterRepo.search(/^\[[a-z]+\]$/m);
+	const repoBody = nextHeader >= 0 ? afterRepo.slice(0, nextHeader) : afterRepo;
+	return repoBody
+		.split("\n")
+		.some((line) => line.startsWith("- ") && line.trim() !== "- (none)");
+}
+
 export interface EnrichedQueryContext {
 	messages: ConversationMessage[];
 	effectiveSystemPrompt: string;
@@ -169,8 +186,11 @@ export async function enrichQueryContext(
 		(opts.turnAuthority?.kind === "SOCIAL" || opts.turnAuthority?.kind === "CANCEL");
 
 	let retrievedMemoryIdsForFeedback: number[] = [];
-	// Today's date first: the model has no clock.
-	const dynamicTailSections: string[] = [currentDateSection()];
+	// Place per-run workspace environment before current date in [dynamic task context]
+	// so messages[0] (system) stays 100% static across sessions.
+	const dynamicTailSections: string[] = [];
+	if (opts.environmentSection?.trim()) dynamicTailSections.push(opts.environmentSection.trim());
+	dynamicTailSections.push(currentDateSection());
 	if (!isSocialOrCancelTurn) {
 		try {
 			const durableMemory = await loadMemoryPrompt(runtimeHome());
@@ -271,7 +291,9 @@ export async function enrichQueryContext(
 					renderedCorrectionContext,
 					isNonTaskTurn,
 				);
-				dynamicTailSections.push(safeSection);
+				if (hasMeaningfulCorrectionRules(safeSection)) {
+					dynamicTailSections.push(safeSection);
+				}
 				const tailIdx = messages.length - 1;
 				const tailUser = messages[tailIdx];
 				if (

@@ -11,6 +11,7 @@ export function resolveRuntimeEffort(
 
 export function defaultModelEffort(model: string): "low" | undefined {
 	const tail = model.toLowerCase().split("/").pop() ?? "";
+	if (tail.startsWith("deepseek-v4") && tail.includes("flash")) return undefined;
 	return tail.startsWith("deepseek-v4") ? "low" : undefined;
 }
 

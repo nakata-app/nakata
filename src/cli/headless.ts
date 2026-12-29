@@ -399,10 +399,11 @@ async function main(): Promise<void> {
 
 	// Entrypoint-shared tail (skills + MCP instructions + runtime guidance) lives
 	// in ONE helper so the TUI and headless can never drift apart again.
-	// Lean skips instruction blobs and bulky user-skill catalogs to preserve context.
-	const activeSkills = unusableTools.has("Skill")
-		? []
-		: skillRegistry.all().filter((s) => s.source !== "user");
+	// Lean skips instruction blobs and skill catalogs so the static prefix stays compact.
+	const activeSkills =
+		lean || unusableTools.has("Skill")
+			? []
+			: skillRegistry.all().filter((s) => s.source !== "user");
 	systemPrompt = await appendSharedPromptSections(
 		systemPrompt,
 		activeSkills,
@@ -412,15 +413,13 @@ async function main(): Promise<void> {
 	systemPrompt += deferredMcpPromptSection(mcp);
 
 	// In lean mode # Tool inventory is omitted, so keep the compact tiered notice.
-	if (tiered && lean) {
+	if (tiered && lean && registry.toDefinitions().length > visibleToolNames.size) {
 		systemPrompt += `\n\n${tieredToolsNotice(visibleToolNames.size, registry.toDefinitions().length)}`;
 	}
 
-	// Keep dynamic environment (CWD, git repo status) at the very tail so every
-	// static section, skill, MCP list, and tiered notice shares one KV prefix.
-	if (envSection) {
-		systemPrompt += `\n\n${envSection}`;
-	}
+	// Dynamic environment (CWD, git status, model ID) is passed via QueryOptions.environmentSection
+	// into the user-turn [dynamic task context] rather than messages[0] (system), keeping
+	// tools + system 100% static across workspaces for cross-run KV prefix caching.
 
 	// --append-system-prompt: extra per-run instructions appended last (highest
 	// salience) so a script can steer behaviour without editing any file.
@@ -751,7 +750,13 @@ async function main(): Promise<void> {
 	// The model still chooses the tool and the goal; this only makes dispatch the
 	// obvious first move so complex work is not ground out inline as one long,
 	// drifting tool-call chain. Pure + synchronous: no double work, never throws.
-	const dispatchHint = superAgentEnabled || !authorizesWork ? null : mandatoryDispatchNudge(effectivePrompt);
+	const hasOrchestrators = Boolean(
+		registry.get("SwarmStart") || registry.get("Fleet") || registry.get("Workflow"),
+	);
+	const dispatchHint =
+		superAgentEnabled || !authorizesWork || lean || !hasOrchestrators
+			? null
+			: mandatoryDispatchNudge(effectivePrompt);
 	if (dispatchHint) effectivePrompt += `\n\n${dispatchHint}`;
 
 	// Advisor Bridge runtime activation (opt-in via settings.advisor.enabled).
@@ -830,6 +835,8 @@ async function main(): Promise<void> {
 		autoRoute: process.env.NAKATA_ADAPTIVE_ROUTER === "1",
 		modelPinned: Boolean(modelOverride || process.env.SVELKA_MODEL || loadModelName()),
 		systemPrompt,
+		environmentSection: envSection ?? undefined,
+		silentToolThreshold: outputFormat === "json" ? 0 : undefined,
 		maxTokens: providerConfig.maxTokens ?? 8192,
 		reasoningEffort: runtimeEffort() ?? providerConfig.reasoningEffort,
 		maxTurns: runMaxTurns,

@@ -37,9 +37,18 @@ describe("weather answer guidance", () => {
 		expect(standard).toContain("Do not run image searches");
 	});
 
-	test("does not advertise Weather when the tool is unavailable", async () => {
+	test("does not advertise Weather when the tool is unavailable or deferred", async () => {
 		process.env.SIMPLE = "1";
 		const prompt = (await getSystemPrompt([], "fixture-model")).join("\n");
 		expect(prompt).not.toContain("# Weather questions");
+
+		delete process.env.SIMPLE;
+		process.env.SVELKA_LEAN = "1";
+		const deferred = (
+			await getSystemPrompt([weatherTool], "fixture-model", undefined, undefined, undefined, undefined, {
+				visibleToolNames: new Set(["Read", "ToolSearch"]),
+			})
+		).join("\n");
+		expect(deferred).not.toContain("# Weather questions");
 	});
 });
