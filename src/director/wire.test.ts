@@ -25,37 +25,50 @@ function provider(): LLMProvider {
 	} as unknown as LLMProvider;
 }
 
-function wire(onProgress?: (event: ZeusProgressEvent) => void): ToolContext {
-	const ctx = { cwd: "/tmp", env: {}, readFileState: new Map() } as ToolContext;
+function wire(onProgress?: (event: ZeusProgressEvent) => void): { ctx: ToolContext; cleanup: () => void } {
+	const cwd = mkdtempSync(join(tmpdir(), "nakata-wire-test-"));
+	const ctx = { cwd, env: {}, readFileState: new Map() } as ToolContext;
 	wireDirectors({
 		ctx, provider: provider(), model: "test", maxTokens: 100, registry: buildRegistry(),
 		permission: undefined, hooks: undefined, signal: undefined, onProgress,
 	});
-	return ctx;
+	return { ctx, cleanup: () => rmSync(cwd, { recursive: true, force: true }) };
 }
 
 test("wireDirectors installs every director dispatcher on the context", () => {
-	const ctx = wire();
-	for (const key of ["dispatchZeus", "dispatchZeusBackground", "joinZeus", "dispatchNest", "dispatchFleet", "dispatchWorkflow"] as const) {
-		expect(typeof ctx[key]).toBe("function");
+	const { ctx, cleanup } = wire();
+	try {
+		for (const key of ["dispatchZeus", "dispatchZeusBackground", "joinZeus", "dispatchNest", "dispatchFleet", "dispatchWorkflow"] as const) {
+			expect(typeof ctx[key]).toBe("function");
+		}
+	} finally {
+		cleanup();
 	}
 });
 
 test("Zeus progress reaches the listener tagged with source zeus", async () => {
 	const events: Array<ZeusProgressEvent & { source?: string }> = [];
-	const ctx = wire((event) => events.push(event));
-	await ctx.dispatchZeus!([{ type: "reader", task: "read src/a.ts" }]);
-	expect(events.length).toBeGreaterThan(0);
-	expect(events.every((event) => event.source === "zeus")).toBe(true);
+	const { ctx, cleanup } = wire((event) => events.push(event));
+	try {
+		await ctx.dispatchZeus!([{ type: "reader", task: "read src/a.ts" }]);
+		expect(events.length).toBeGreaterThan(0);
+		expect(events.every((event) => event.source === "zeus")).toBe(true);
+	} finally {
+		cleanup();
+	}
 });
 
 test("background Zeus progress is tagged with source zeus too", async () => {
 	const events: Array<ZeusProgressEvent & { source?: string }> = [];
-	const ctx = wire((event) => events.push(event));
-	const { sessionId } = ctx.dispatchZeusBackground!([{ type: "reader", task: "read src/a.ts" }]);
-	await ctx.joinZeus!(sessionId);
-	expect(events.length).toBeGreaterThan(0);
-	expect(events.every((event) => event.source === "zeus")).toBe(true);
+	const { ctx, cleanup } = wire((event) => events.push(event));
+	try {
+		const { sessionId } = ctx.dispatchZeusBackground!([{ type: "reader", task: "read src/a.ts" }]);
+		await ctx.joinZeus!(sessionId);
+		expect(events.length).toBeGreaterThan(0);
+		expect(events.every((event) => event.source === "zeus")).toBe(true);
+	} finally {
+		cleanup();
+	}
 });
 
 test("wireDirectors routes Nest and Fleet workers to zeusWorkerModel instead of the flagship main model", async () => {
@@ -75,10 +88,11 @@ test("wireDirectors routes Nest and Fleet workers to zeusWorkerModel instead of 
 
 	const prevZeus = process.env.SVELKA_ZEUS_MODEL;
 	const prevSmall = process.env.SVELKA_SMALL_FAST_MODEL;
+	const cwd = mkdtempSync(join(tmpdir(), "nakata-wire-nest-"));
 	delete process.env.SVELKA_ZEUS_MODEL;
 	delete process.env.SVELKA_SMALL_FAST_MODEL;
 	try {
-		const ctx = { cwd: "/tmp", env: {}, readFileState: new Map() } as ToolContext;
+		const ctx = { cwd, env: {}, readFileState: new Map() } as ToolContext;
 		wireDirectors({
 			ctx,
 			provider: trackingProvider,
@@ -93,6 +107,7 @@ test("wireDirectors routes Nest and Fleet workers to zeusWorkerModel instead of 
 		expect(seenModels).toContain("gpt-6-luna");
 		expect(seenModels).not.toContain("gpt-6-astra");
 	} finally {
+		rmSync(cwd, { recursive: true, force: true });
 		if (prevZeus === undefined) delete process.env.SVELKA_ZEUS_MODEL;
 		else process.env.SVELKA_ZEUS_MODEL = prevZeus;
 		if (prevSmall === undefined) delete process.env.SVELKA_SMALL_FAST_MODEL;

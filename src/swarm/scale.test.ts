@@ -53,10 +53,22 @@ async function finish(ctx: ToolContext, id: string) {
 
 function withConcurrency<T>(n: string, fn: () => Promise<T>): Promise<T> {
 	const prev = process.env.SVELKA_SWARM_CONCURRENCY;
+	const prevNakata = process.env.NAKATA_SWARM_CONCURRENCY;
+	const prevMax = process.env.NAKATA_SWARM_MAX_CONCURRENCY;
+	const prevSvelkaMax = process.env.SVELKA_SWARM_MAX_CONCURRENCY;
 	process.env.SVELKA_SWARM_CONCURRENCY = n;
+	process.env.NAKATA_SWARM_CONCURRENCY = n;
+	delete process.env.NAKATA_SWARM_MAX_CONCURRENCY;
+	delete process.env.SVELKA_SWARM_MAX_CONCURRENCY;
 	return fn().finally(() => {
 		if (prev === undefined) delete process.env.SVELKA_SWARM_CONCURRENCY;
 		else process.env.SVELKA_SWARM_CONCURRENCY = prev;
+		if (prevNakata === undefined) delete process.env.NAKATA_SWARM_CONCURRENCY;
+		else process.env.NAKATA_SWARM_CONCURRENCY = prevNakata;
+		if (prevMax === undefined) delete process.env.NAKATA_SWARM_MAX_CONCURRENCY;
+		else process.env.NAKATA_SWARM_MAX_CONCURRENCY = prevMax;
+		if (prevSvelkaMax === undefined) delete process.env.SVELKA_SWARM_MAX_CONCURRENCY;
+		else process.env.SVELKA_SWARM_MAX_CONCURRENCY = prevSvelkaMax;
 	});
 }
 
