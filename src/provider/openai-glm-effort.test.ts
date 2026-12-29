@@ -10,7 +10,6 @@
 // reads globalThis.fetch at call time).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { defaultModelEffort } from "./model-policy.ts";
 import { OpenAIProvider } from "./openai.ts";
 
 interface CapturedBody {
@@ -45,7 +44,7 @@ afterEach(() => {
 	(globalThis as any).fetch = originalFetch;
 });
 
-async function wireEffort(effort: string | undefined, model: string, baseUrl = "http://mock"): Promise<string | undefined> {
+async function wireEffort(effort: string, model: string, baseUrl = "http://mock"): Promise<string | undefined> {
 	const captured = installCapture();
 	const provider = new OpenAIProvider({
 		type: "openai",
@@ -123,12 +122,5 @@ describe("GLM reasoning_effort on the wire", () => {
 		expect(await wireEffort("ultracode", "deepseek-v4")).toBe("max");
 		expect(await wireEffort("medium", "deepseek-v4")).toBe("high");
 		expect(await wireEffort("low", "deepseek-v4")).toBe("low");
-	});
-
-	test("deepseek-v4 flash defaults to unset effort on OpenRouter while keeping ollama.com bounded to none", async () => {
-		expect(defaultModelEffort("deepseek/deepseek-v4.1-flash-1214")).toBeUndefined();
-		expect(defaultModelEffort("deepseek-v4-pro")).toBe("low");
-		expect(await wireEffort(undefined, "deepseek/deepseek-v4.1-flash-1214", "https://openrouter.ai/api/v1")).toBeUndefined();
-		expect(await wireEffort(undefined, "deepseek-v4.1-flash", "https://ollama.com/v1")).toBe("none");
 	});
 });

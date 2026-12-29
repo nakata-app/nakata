@@ -22,7 +22,7 @@ import { freeOpenRouterModel } from "./model-catalog.ts";
 import { matchCustomProvider, matchOpenRouterModelRouting } from "./custom-providers.ts";
 import { condenseErrorBody } from "./error-body.ts";
 import { capabilitiesOf, modelTail } from "./model-capabilities.ts";
-import { resolveUnsetWireEffort, resolveWireEffort } from "./wire-effort.ts";
+import { resolveWireEffort } from "./wire-effort.ts";
 
 // Ollama Cloud rejects requests without a token budget (finish_reason "load",
 // usage 0/0); route a sane default instead of omitting the field.
@@ -575,12 +575,7 @@ export function prepareOpenAIWire(
 				? { reasoning_effort: "none" as const }
 				: effort && supportsReasoningEffort(wireModel)
 					? { reasoning_effort: resolveWireEffort(effort, wireModel, options.baseURL) }
-					: supportsReasoningEffort(wireModel)
-						? (() => {
-								const unsetEffort = resolveUnsetWireEffort(wireModel, options.baseURL);
-								return unsetEffort ? { reasoning_effort: unsetEffort } : {};
-							})()
-						: {}),
+					: {}),
 			stream: true,
 			// OpenAI/DeepSeek only stream usage when this is set; it arrives on a
 			// trailing choices-less chunk after finish_reason.

@@ -86,10 +86,3 @@ export function resolveWireEffort(effort: string, model: string, baseUrl: string
 	if (wire !== "low" || !familyPolicy(model).lowDowngradable) return wire;
 	return isUnboundedOnLowEndpoint(baseUrl, model) ? "none" : "low";
 }
-
-/** Effort sent when no explicit/default tier is set, guarding unbounded endpoints like ollama.com. */
-export function resolveUnsetWireEffort(model: string, baseUrl: string): WireEffort | undefined {
-	return isUnboundedOnLowEndpoint(baseUrl, model) && familyPolicy(model).lowDowngradable
-		? "none"
-		: undefined;
-}
