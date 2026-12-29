@@ -174,9 +174,6 @@ export function isHardBlockedForLlmAutoMode(ctx: AutoModeLlmContext): string | n
 		if (/(?:curl|wget)[^|\n]*\|\s*(?:ba|z|da|fi)?sh\b/i.test(command)) {
 			return "hard guard: remote script piped to shell";
 		}
-		if (/kie\.ai|\/api\/v1\/veo\/generate|\/api\/v1\/jobs\/createTask/i.test(command)) {
-			return "hard guard: paid media generation API";
-		}
 		if (/(?:~\/\.ssh|\/\.ssh\/|id_rsa|id_ed25519|\.aws\/credentials|secrets\.env|\.netrc)/i.test(command)) {
 			return "hard guard: credential or secret file access";
 		}
