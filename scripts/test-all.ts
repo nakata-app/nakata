@@ -413,6 +413,12 @@ const unitTimeoutMs = positiveInteger(
 	process.env.SVELKA_UNIT_TEST_TIMEOUT_MS,
 	defaultUnitTimeoutMs,
 );
+// Bound single-process Bun heap when running ~900 unit files on an 8 GB Mac
+// so swap thrashing does not trigger spurious 50ms perf/spawn timeouts.
+const unitBatchSize = positiveInteger(
+	process.env.SVELKA_UNIT_TEST_BATCH_SIZE,
+	200,
+);
 // Strict per-case deadline. It was 15s, but this is a shared Mac where other
 // peers run their own suites at the same time: a case that is fast in isolation
 // (e.g. a shell spawn, a 500-item compile loop) can be CPU-starved past 15s
@@ -466,17 +472,32 @@ async function runUnitLane(
 	concurrency: number,
 ): Promise<{ ok: boolean; output: string }> {
 	if (files.length === 0) return { ok: true, output: "" };
-	process.stdout.write(`  bun unit ${label}: ${files.length} file(s), concurrency ${concurrency}\n`);
-	const result = await runCommand(
-		["bun", "test", "--max-concurrency", String(concurrency), "--timeout", String(unitCaseTimeoutMs), ...files],
-		{
-			timeoutMs: unitTimeoutMs,
-			env: isolatedMemoryEnv(process.env),
-		},
+	const batches: string[][] = [];
+	for (let i = 0; i < files.length; i += unitBatchSize) {
+		batches.push(files.slice(i, i + unitBatchSize));
+	}
+	process.stdout.write(
+		`  bun unit ${label}: ${files.length} file(s), concurrency ${concurrency}${batches.length > 1 ? ` (${batches.length} batches of <=${unitBatchSize})` : ""}\n`,
 	);
-	// bun test prints its summary to stderr; surface the tail either way.
-	process.stdout.write(`${result.output.split("\n").slice(-8).join("\n")}\n`);
-	return { ok: result.ok, output: result.output };
+	let allOk = true;
+	const outputs: string[] = [];
+	const env = isolatedMemoryEnv(process.env);
+	for (let idx = 0; idx < batches.length; idx++) {
+		const batch = batches[idx]!;
+		const batchTimeoutMs =
+			batches.length === 1
+				? unitTimeoutMs
+				: Math.max(180_000, Math.ceil((unitTimeoutMs * batch.length) / files.length) + 60_000);
+		const result = await runCommand(
+			["bun", "test", "--max-concurrency", String(concurrency), "--timeout", String(unitCaseTimeoutMs), ...batch],
+			{ timeoutMs: batchTimeoutMs, env },
+		);
+		allOk = allOk && result.ok;
+		outputs.push(result.output);
+		const tag = batches.length > 1 ? `[batch ${idx + 1}/${batches.length}] ` : "";
+		process.stdout.write(`${tag}${result.output.split("\n").slice(-8).join("\n")}\n`);
+	}
+	return { ok: allOk, output: outputs.join("\n") };
 }
 
 const exclusiveLane = await runUnitLane("exclusive lane", exclusiveUnitFiles, 1);
