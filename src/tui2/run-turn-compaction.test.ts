@@ -18,6 +18,8 @@ const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
 const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
 const prevCompile = process.env.SVELKA_COMPILE_INSTRUCTIONS;
 const prevKey = process.env.TEST_RUNTURN_COMPACT_KEY;
+const prevNakataEffort = process.env.NAKATA_EFFORT;
+const prevSvelkaEffort = process.env.SVELKA_EFFORT;
 
 afterEach(() => {
 	resetCustomProvidersCacheForTest();
@@ -32,6 +34,10 @@ afterEach(() => {
 	else process.env.SVELKA_COMPILE_INSTRUCTIONS = prevCompile;
 	if (prevKey === undefined) delete process.env.TEST_RUNTURN_COMPACT_KEY;
 	else process.env.TEST_RUNTURN_COMPACT_KEY = prevKey;
+	if (prevNakataEffort === undefined) delete process.env.NAKATA_EFFORT;
+	else process.env.NAKATA_EFFORT = prevNakataEffort;
+	if (prevSvelkaEffort === undefined) delete process.env.SVELKA_EFFORT;
+	else process.env.SVELKA_EFFORT = prevSvelkaEffort;
 });
 
 function setupTempEnv(customProviderModel: string) {
@@ -43,6 +49,10 @@ function setupTempEnv(customProviderModel: string) {
 	process.env.SVELKA_RUNTIME_HOME = root;
 	process.env.SVELKA_COMPILE_INSTRUCTIONS = "0";
 	process.env.TEST_RUNTURN_COMPACT_KEY = "sk-test-turn-compact";
+	// Hermetic: operator shells export SVELKA_EFFORT=max (and NAKATA_EFFORT);
+	// run-turn defaults effort to "medium" only when both are unset.
+	delete process.env.NAKATA_EFFORT;
+	delete process.env.SVELKA_EFFORT;
 	writeFileSync(
 		join(root, "custom-providers.json"),
 		JSON.stringify({

@@ -34,7 +34,6 @@ import {
 import {
 	buildCoreRegistry,
 	buildLazyFullRegistry,
-	coreToolNames,
 	isTieredToolsRequested,
 	leanStartupNotice,
 	minimalEagerToolNames,

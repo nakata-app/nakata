@@ -110,6 +110,13 @@ describe("provider routing", () => {
 		setEnv("DEEPSEEK_BASE_URL", undefined);
 		setEnv("OPENAI_BASE_URL", undefined);
 		setEnv("NAKATA_PROVIDER", undefined);
+		// Hermetic: operator shells export NAKATA_*/SVELKA_* zeus/small/effort
+		// (e.g. NAKATA_ZEUS_MODEL=evren/deepseek-v4.1-flash) that resolveZeusWorkerModel
+		// and resolveRuntimeEffort prefer over the SVELKA_* variants asserted here.
+		setEnv("NAKATA_ZEUS_MODEL", undefined);
+		setEnv("NAKATA_SMALL_FAST_MODEL", undefined);
+		setEnv("NAKATA_EFFORT", undefined);
+		setEnv("SVELKA_EFFORT", undefined);
 	});
 
 	test("keeps the selected model from inheriting a stale helper model", () => {
