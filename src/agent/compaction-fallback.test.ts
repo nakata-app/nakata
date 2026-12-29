@@ -1,6 +1,11 @@
-import { describe, it, expect, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { compact, estimateTokens, prepareSummaryInput, summarizeWithModelFallback } from "./compaction.ts";
 import { compactAnchored } from "./compaction-enhanced.ts";
+import { withFallback } from "./fallback.ts";
+import { resetCustomProvidersCacheForTest } from "../provider/custom-providers.ts";
 import type { ConversationMessage } from "../types/core.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 
@@ -23,10 +28,34 @@ function scriptingProvider(script: Step[], seen: string[]): LLMProvider {
 	} as unknown as LLMProvider;
 }
 
-const savedOverride = process.env.SVELKA_SMALL_FAST_MODEL;
+const TRACKED_ENV = [
+	"SVELKA_SMALL_FAST_MODEL",
+	"NAKATA_SMALL_FAST_MODEL",
+	"SVELKA_FALLBACK_MODELS",
+	"NAKATA_FALLBACK_MODELS",
+	"NAKATA_RUNTIME_HOME",
+	"SVELKA_RUNTIME_HOME",
+	"TEST_COMPACT_FB_OR_KEY",
+] as const;
+const savedEnv = new Map<string, string | undefined>();
+const tempDirs: string[] = [];
+
+beforeEach(() => {
+	for (const key of TRACKED_ENV) {
+		if (!savedEnv.has(key)) savedEnv.set(key, process.env[key]);
+		delete process.env[key];
+	}
+	resetCustomProvidersCacheForTest();
+});
+
 afterEach(() => {
-	if (savedOverride === undefined) delete process.env.SVELKA_SMALL_FAST_MODEL;
-	else process.env.SVELKA_SMALL_FAST_MODEL = savedOverride;
+	resetCustomProvidersCacheForTest();
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+	for (const [key, val] of savedEnv) {
+		if (val === undefined) delete process.env[key];
+		else process.env[key] = val;
+	}
+	savedEnv.clear();
 });
 
 describe("summarizeWithModelFallback", () => {
@@ -187,5 +216,96 @@ describe("compaction freeze hardening (budget + timeout + overflow shrink)", () 
 		expect(tokenCounts.length).toBe(2);
 		expect(tokenCounts[1]!).toBeLessThan(tokenCounts[0]!);
 		expect(result.some((m) => m.type === "system" && m.content.includes("compact ok"))).toBe(true);
+	});
+
+	it("falls back through NAKATA_FALLBACK_MODELS when smallFastModel is unset", async () => {
+		process.env.NAKATA_FALLBACK_MODELS = "backup-fast-1,backup-fast-2";
+		const seen: string[] = [];
+		const provider = scriptingProvider(
+			[
+				{ ok: false, error: "429 weekly usage limit reached" },
+				{ ok: false, error: "503 overloaded" },
+				{ ok: true, text: "<summary>ok from fallback 2</summary>" },
+			],
+			seen,
+		);
+		const out = await summarizeWithModelFallback(provider, "primary-model", "sys", messages, 4096);
+		expect(out).toContain("ok from fallback 2");
+		expect(seen).toEqual(["primary-model", "backup-fast-1", "backup-fast-2"]);
+	});
+
+	it("routes cross-provider NAKATA_FALLBACK_MODELS candidates past FallbackProvider pin via real HTTP seam", async () => {
+		const home = mkdtempSync(join(tmpdir(), "compact-fb-"));
+		tempDirs.push(home);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_COMPACT_FB_OR_KEY = "sk-test-orfree";
+
+		let receivedModel = "";
+		let receivedAuth = "";
+		const server = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				receivedAuth = req.headers.get("authorization") ?? "";
+				const body = (await req.json()) as { model?: string };
+				receivedModel = body.model ?? "";
+				return new Response(
+					JSON.stringify({
+						id: "chatcmpl-1",
+						object: "chat.completion",
+						choices: [{ index: 0, message: { role: "assistant", content: "cross-provider ok" }, finish_reason: "stop" }],
+					}),
+					{ headers: { "Content-Type": "application/json" } },
+				);
+			},
+		});
+		try {
+			writeFileSync(
+				join(home, "custom-providers.json"),
+				JSON.stringify({
+					providers: {
+						"orfree-test": {
+							baseUrl: `http://127.0.0.1:${server.port}/v1`,
+							apiKeyEnv: "TEST_COMPACT_FB_OR_KEY",
+							stripPrefix: true,
+							models: ["z-ai/glm-5.3:free"],
+						},
+					},
+				}),
+			);
+			resetCustomProvidersCacheForTest();
+			// Include one unconfigured cross-provider entry (ollama/...) that must be skipped cleanly.
+			process.env.NAKATA_FALLBACK_MODELS = "ollama/unconfigured-model,orfree-test/z-ai/glm-5.3:free";
+
+			const primary: LLMProvider = {
+				type: "custom",
+				model: "evren-down/glm-5.3",
+				async *complete() {
+					yield { type: "error", error: "429 quota", retryable: false };
+				},
+				async completeSync() {
+					throw new Error("429 quota");
+				},
+				async healthCheck() {
+					return false;
+				},
+				async listModels() {
+					return ["evren-down/glm-5.3"];
+				},
+			};
+			const secondary: LLMProvider = {
+				...primary,
+				model: "evren-down/backup",
+			};
+			// Wrap in real FallbackProvider so we verify resolveCompactionAttemptProvider
+			// bypasses FallbackProvider's primary-model request pin cleanly.
+			const chain = withFallback([primary, secondary]);
+			const out = await summarizeWithModelFallback(chain, "evren-down/glm-5.3", "sys", messages, 256);
+			expect(out).toBe("cross-provider ok");
+			expect(receivedModel).toBe("z-ai/glm-5.3:free");
+			expect(receivedAuth).toBe("Bearer sk-test-orfree");
+		} finally {
+			server.stop(true);
+		}
 	});
 });

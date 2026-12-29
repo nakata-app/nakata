@@ -9,7 +9,14 @@ import { existsSync, readFileSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { readManualVerdictFromEnv } from "../../advisor/manual-source.ts";
 import { createAdvisorRuntime } from "../../advisor/runtime.ts";
-import { compact, estimateTokens, resolveCompactionThreshold, shouldCompact } from "../../agent/compaction.ts";
+import {
+	compact,
+	compactObservationDilation,
+	estimateTokens,
+	resolveCompactionThreshold,
+	shouldCompact,
+	trimToolOutputs,
+} from "../../agent/compaction.ts";
 import type { EngineEvent } from "../../agent/engine.ts";
 import { messageListChars } from "../../agent/engine-working-set.ts";
 import { runQuery } from "../../agent/query.ts";
@@ -73,6 +80,53 @@ import {
 } from "./reducer.ts";
 import type { DisplayMessage } from "./types.ts";
 import { SuccessfulWriteTracker } from "./write-verification.ts";
+
+const COMPACT_FAILURE_BACKOFF_BASE_MS = 120_000;
+const COMPACT_FAILURE_BACKOFF_MAX_MS = 300_000;
+const COMPACT_BACKOFF_FORCE_RATIO = 1.35;
+const TIER2_AGED_TOOL_MAX_CHARS = 2_000;
+const TIER2_RECENT_TOOL_MAX_CHARS = 12_000;
+const TIER2_MIN_SAVINGS_TOKENS = 512;
+
+interface PreTurnCompactBackoff {
+	untilMs: number;
+	failures: number;
+	lastReason: string;
+}
+
+const preTurnCompactBackoffs = new Map<string, PreTurnCompactBackoff>();
+
+function compactBackoffKey(cwd: string, sessionId: string, model: string): string {
+	return `${cwd}\0${sessionId}\0${model}`;
+}
+
+export function clearPreTurnCompactBackoff(
+	cwd: string,
+	sessionId: string,
+	model?: string,
+): void {
+	if (model !== undefined) {
+		preTurnCompactBackoffs.delete(compactBackoffKey(cwd, sessionId, model));
+		return;
+	}
+	const prefix = `${cwd}\0${sessionId}\0`;
+	for (const key of preTurnCompactBackoffs.keys()) {
+		if (key.startsWith(prefix)) preTurnCompactBackoffs.delete(key);
+	}
+}
+
+export function resetPreTurnCompactBackoffForTest(): void {
+	preTurnCompactBackoffs.clear();
+}
+
+function applyTier2ToolTrim(messages: ConversationMessage[]): ConversationMessage[] {
+	const dilated = compactObservationDilation(messages, {
+		thresholdTokens: 0,
+		keepRecent: 6,
+		dilatedMaxChars: TIER2_AGED_TOOL_MAX_CHARS,
+	}).messages;
+	return trimToolOutputs(dilated, TIER2_RECENT_TOOL_MAX_CHARS);
+}
 
 export interface RunTurnDeps {
 	ctx: ToolContext;
@@ -377,74 +431,144 @@ export async function runTurn(
 			: undefined;
 	const canPersistCompaction = !priorCapped || Boolean(deps.rolloverCompactedSession);
 	let preTurnCompacted = false;
-	if (
+	let compactSummaryBackedOff = false;
+	const needsPreTurnCompaction =
 		canPersistCompaction &&
 		(priorCapped ||
 			footprintRequested ||
-			shouldCompact(prior, { actualTokens: effectiveActualTokens, model: deps.model }))
-	) {
-		const compactId = `auto-compact-${Date.now()}`;
-		const settleCompact = (content: string, isError: boolean): void => {
-			const event: EngineEvent = {
-				type: "tool_result",
-				toolResult: { toolCallId: compactId, content, isError },
+			shouldCompact(prior, { actualTokens: effectiveActualTokens, model: deps.model }));
+	if (needsPreTurnCompaction) {
+		const backoffKey = compactBackoffKey(deps.ctx.cwd, handle.id, deps.model);
+		const activeBackoff = preTurnCompactBackoffs.get(backoffKey);
+		const currentTokens = effectiveActualTokens ?? estPriorTokens;
+		const forceThroughBackoff =
+			priorCapped ||
+			footprintRequested ||
+			currentTokens >= Math.floor(compactThreshold * COMPACT_BACKOFF_FORCE_RATIO);
+		if (activeBackoff && Date.now() < activeBackoff.untilMs && !forceThroughBackoff) {
+			// Skip repeating failing Tier-1 summary calls every consecutive turn;
+			// silently trim oversized tool outputs in-memory if they grew again.
+			compactSummaryBackedOff = true;
+			const tier2 = applyTier2ToolTrim(prior);
+			const afterTokens = estimateTokens(tier2);
+			if (estPriorTokens - afterTokens >= TIER2_MIN_SAVINGS_TOKENS) {
+				if (priorCapped && deps.rolloverCompactedSession) {
+					handle = deps.rolloverCompactedSession(handle, tier2);
+					priorCapped = false;
+				} else if (!priorCapped) {
+					rewriteSession(handle, tier2);
+				}
+				notifyCompaction(deps.model);
+				deps.setContextTokens(afterTokens);
+				prior = tier2;
+				preTurnCompacted = true;
+			}
+		} else {
+			const compactId = `auto-compact-${Date.now()}`;
+			const settleCompact = (content: string, isError: boolean): void => {
+				const event: EngineEvent = {
+					type: "tool_result",
+					toolResult: { toolCallId: compactId, content, isError },
+				};
+				deps.onEngineEvent?.(event);
+				deps.setMessages((current) => applyEngineEvent(current, event));
 			};
-			deps.onEngineEvent?.(event);
-			deps.setMessages((current) => applyEngineEvent(current, event));
-		};
-		try {
-			deps.onEngineEvent?.({
-				type: "tool_call",
-				toolCall: { id: compactId, name: "Compact", input: { preview: "Compacting…" } },
-			});
-			deps.setMessages((current) =>
-				applyEngineEvent(current, {
+			try {
+				deps.onEngineEvent?.({
 					type: "tool_call",
 					toolCall: { id: compactId, name: "Compact", input: { preview: "Compacting…" } },
-				}),
-			);
-			if (deps.hooks.hasAnyHooks) {
-				await deps.hooks.run("PreCompact", {
-					trigger: footprintRequested ? "footprint" : "auto",
 				});
-			}
-			const workState = loadTaskState(deps.ctx.cwd, handle.id);
-			const compacted = await compact(
-				prior,
-				deps.providerRef.current,
-				deps.model,
-				{
-					keepRecent: 6,
-					signal: turnSignal,
-					workState,
-					onWorkStateUpdate: (update) => {
-						try {
-							saveWorkState(deps.ctx.cwd, update, handle.id);
-						} catch {
-							/* best-effort; the compacted session is already being rewritten */
-						}
+				deps.setMessages((current) =>
+					applyEngineEvent(current, {
+						type: "tool_call",
+						toolCall: { id: compactId, name: "Compact", input: { preview: "Compacting…" } },
+					}),
+				);
+				if (deps.hooks.hasAnyHooks) {
+					await deps.hooks.run("PreCompact", {
+						trigger: footprintRequested ? "footprint" : "auto",
+					});
+				}
+				const workState = loadTaskState(deps.ctx.cwd, handle.id);
+				const compacted = await compact(
+					prior,
+					deps.providerRef.current,
+					deps.model,
+					{
+						keepRecent: 6,
+						signal: turnSignal,
+						workState,
+						onWorkStateUpdate: (update) => {
+							try {
+								saveWorkState(deps.ctx.cwd, update, handle.id);
+							} catch {
+								/* best-effort; the compacted session is already being rewritten */
+							}
+						},
 					},
-				},
-			);
-			turnSignal.throwIfAborted();
-			if (priorCapped && deps.rolloverCompactedSession) {
-				handle = deps.rolloverCompactedSession(handle, compacted);
-				priorCapped = false;
-			} else {
-				rewriteSession(handle, compacted);
+				);
+				turnSignal.throwIfAborted();
+				preTurnCompactBackoffs.delete(backoffKey);
+				if (priorCapped && deps.rolloverCompactedSession) {
+					handle = deps.rolloverCompactedSession(handle, compacted);
+					priorCapped = false;
+				} else {
+					rewriteSession(handle, compacted);
+				}
+				notifyCompaction(deps.model);
+				const priorTokens = estPriorTokens;
+				const afterTokens = estimateTokens(compacted);
+				deps.setContextTokens(afterTokens);
+				prior = compacted;
+				preTurnCompacted = true;
+				settleCompact(
+					`Context compacted (${priorTokens.toLocaleString("tr-TR")} → ${afterTokens.toLocaleString("tr-TR")} tokens estimate; prior session retained for /resume).`,
+					false,
+				);
+			} catch (error) {
+				// The failure is non-fatal for the turn, but the visible Compact action
+				// must still settle. Leaving it live keeps its elapsed timer running.
+				if (turnSignal.aborted) {
+					settleCompact("Compaction interrupted; continuing with existing context.", true);
+				} else {
+					const failures = (activeBackoff?.failures ?? 0) + 1;
+					const backoffMs = Math.min(
+						COMPACT_FAILURE_BACKOFF_MAX_MS,
+						COMPACT_FAILURE_BACKOFF_BASE_MS * failures,
+					);
+					const rawReason = error instanceof Error ? error.message : String(error ?? "");
+					const cleanReason =
+						rawReason.replace(/\s+/g, " ").trim().slice(0, 220) || "unknown error";
+					preTurnCompactBackoffs.set(backoffKey, {
+						untilMs: Date.now() + backoffMs,
+						failures,
+						lastReason: cleanReason,
+					});
+					compactSummaryBackedOff = true;
+
+					const tier2 = applyTier2ToolTrim(prior);
+					const afterTokens = estimateTokens(tier2);
+					let trimmedNote = "";
+					if (estPriorTokens - afterTokens >= TIER2_MIN_SAVINGS_TOKENS) {
+						if (priorCapped && deps.rolloverCompactedSession) {
+							handle = deps.rolloverCompactedSession(handle, tier2);
+							priorCapped = false;
+						} else if (!priorCapped) {
+							rewriteSession(handle, tier2);
+						}
+						notifyCompaction(deps.model);
+						deps.setContextTokens(afterTokens);
+						prior = tier2;
+						preTurnCompacted = true;
+						trimmedNote = `; applied Tier-2 trim (${estPriorTokens.toLocaleString("tr-TR")} → ${afterTokens.toLocaleString("tr-TR")} est. tokens)`;
+					}
+					const mins = Math.max(1, Math.round(backoffMs / 60_000));
+					settleCompact(
+						`Compaction failed (${cleanReason})${trimmedNote}; next auto-compact retry after ${mins}m backoff.`,
+						true,
+					);
+				}
 			}
-			notifyCompaction(deps.model);
-			const priorTokens = estPriorTokens;
-			prior = compacted;
-			preTurnCompacted = true;
-			settleCompact(
-				`Context compacted (${priorTokens.toLocaleString("tr-TR")} → ${estimateTokens(compacted).toLocaleString("tr-TR")} tokens estimate; prior session retained for /resume).`,
-				false,
-			);
-		} catch {
-			// The failure is non-fatal for the turn, but the visible Compact action
-			// must still settle. Leaving it live keeps its elapsed timer running.
-			settleCompact("Compaction failed; continuing with existing context.", true);
 		}
 	}
 	mark("after-compact");
@@ -629,11 +753,11 @@ export async function runTurn(
 		doomLoopPolicy: process.env.SVELKA_DOOM_LOOP_POLICY === "stop" ? "stop" : "recover",
 		turnAuthority,
 		// Pre-turn compaction already ran (and persisted) above when needed; keep
-		// intraRun enabled so long /goal or multi-tool turns still compact mid-run
-		// at compactThreshold. If prior was capped without rollover, let runQuery compact in-memory.
+		// intraRun enabled unless Tier-1 compaction just failed or is in backoff
+		// so the engine does not re-hammer the same failing summarizer mid-run.
 		compact: {
 			enabled: priorCapped && !preTurnCompacted,
-			intraRun: true,
+			intraRun: !compactSummaryBackedOff,
 			priorCapped,
 			...(priorCapped && effectiveActualTokens ? { knownContextTokens: effectiveActualTokens } : {}),
 		},

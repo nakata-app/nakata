@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { appendMessage, createSession, readSession } from "../session/store.ts";
 import type { SessionHandle } from "../session/types.ts";
 import { ToolRegistry } from "../tools/registry.ts";
 import type { CompletionRequest } from "../types/core.ts";
-import { type RunTurnDeps, runTurn } from "./shared/run-turn.ts";
+import { type RunTurnDeps, resetPreTurnCompactBackoffForTest, runTurn } from "./shared/run-turn.ts";
 
 const roots: string[] = [];
 const prevHome = process.env.HOME;
@@ -20,8 +20,17 @@ const prevCompile = process.env.SVELKA_COMPILE_INSTRUCTIONS;
 const prevKey = process.env.TEST_RUNTURN_COMPACT_KEY;
 const prevNakataEffort = process.env.NAKATA_EFFORT;
 const prevSvelkaEffort = process.env.SVELKA_EFFORT;
+const prevNakataFallbacks = process.env.NAKATA_FALLBACK_MODELS;
+const prevSvelkaFallbacks = process.env.SVELKA_FALLBACK_MODELS;
+const prevNakataSmall = process.env.NAKATA_SMALL_FAST_MODEL;
+const prevSvelkaSmall = process.env.SVELKA_SMALL_FAST_MODEL;
+
+beforeEach(() => {
+	resetPreTurnCompactBackoffForTest();
+});
 
 afterEach(() => {
+	resetPreTurnCompactBackoffForTest();
 	resetCustomProvidersCacheForTest();
 	for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
 	if (prevHome === undefined) delete process.env.HOME;
@@ -38,6 +47,14 @@ afterEach(() => {
 	else process.env.NAKATA_EFFORT = prevNakataEffort;
 	if (prevSvelkaEffort === undefined) delete process.env.SVELKA_EFFORT;
 	else process.env.SVELKA_EFFORT = prevSvelkaEffort;
+	if (prevNakataFallbacks === undefined) delete process.env.NAKATA_FALLBACK_MODELS;
+	else process.env.NAKATA_FALLBACK_MODELS = prevNakataFallbacks;
+	if (prevSvelkaFallbacks === undefined) delete process.env.SVELKA_FALLBACK_MODELS;
+	else process.env.SVELKA_FALLBACK_MODELS = prevSvelkaFallbacks;
+	if (prevNakataSmall === undefined) delete process.env.NAKATA_SMALL_FAST_MODEL;
+	else process.env.NAKATA_SMALL_FAST_MODEL = prevNakataSmall;
+	if (prevSvelkaSmall === undefined) delete process.env.SVELKA_SMALL_FAST_MODEL;
+	else process.env.SVELKA_SMALL_FAST_MODEL = prevSvelkaSmall;
 });
 
 function setupTempEnv(customProviderModel: string) {
@@ -49,10 +66,14 @@ function setupTempEnv(customProviderModel: string) {
 	process.env.SVELKA_RUNTIME_HOME = root;
 	process.env.SVELKA_COMPILE_INSTRUCTIONS = "0";
 	process.env.TEST_RUNTURN_COMPACT_KEY = "sk-test-turn-compact";
-	// Hermetic: operator shells export SVELKA_EFFORT=max (and NAKATA_EFFORT);
-	// run-turn defaults effort to "medium" only when both are unset.
+	// Hermetic: operator shells export SVELKA_EFFORT=max (and NAKATA_EFFORT) + fallbacks;
+	// keep compaction routing deterministic for unit tests.
 	delete process.env.NAKATA_EFFORT;
 	delete process.env.SVELKA_EFFORT;
+	delete process.env.NAKATA_FALLBACK_MODELS;
+	delete process.env.SVELKA_FALLBACK_MODELS;
+	delete process.env.NAKATA_SMALL_FAST_MODEL;
+	delete process.env.SVELKA_SMALL_FAST_MODEL;
 	writeFileSync(
 		join(root, "custom-providers.json"),
 		JSON.stringify({
@@ -343,5 +364,81 @@ describe("TUI2 runTurn compaction & goal loop cache preservation", () => {
 			messages: [{ type: "system", content: "Compacted" }],
 		});
 		expect(checkCacheBreak(afterCompactKey, 28_000, 0)).toBeNull();
+	});
+
+	test("failed pre-turn compaction surfaces real error, trims oversized tool outputs via Tier-2, and backs off repeat failures", async () => {
+		const model = "goal-or/deepseek-v4.1";
+		const { root, cwd } = setupTempEnv(model);
+		const handle = createSession(cwd, root);
+		// Bloated tool outputs (> 280K est tokens) so pre-turn compact triggers and Tier-2 can trim cleanly.
+		for (let i = 0; i < 12; i++) {
+			appendMessage(handle, {
+				type: "assistant",
+				content: `read ${i}`,
+				toolCalls: [{ id: `tc-${i}`, name: "Read", input: { path: `f${i}.ts` } }],
+			});
+			appendMessage(handle, {
+				type: "tool_result",
+				toolCallId: `tc-${i}`,
+				toolName: "Read",
+				content: `header-${i}\n${"x".repeat(65_000)}\ntail-${i}`,
+			});
+		}
+
+		let summaryCalls = 0;
+		const engineEvents: Array<{ type: string; toolResult?: { content: string; isError?: boolean } }> = [];
+		const provider: LLMProvider = {
+			type: "openai",
+			model,
+			async *complete() {
+				yield { type: "text", content: "Answered." };
+				yield { type: "done", stopReason: "end_turn", usage: { input: 20_000, output: 10 } };
+			},
+			async completeSync() {
+				summaryCalls++;
+				throw new Error("429 usage limit exhausted");
+			},
+			async healthCheck() { return true; },
+			async listModels() { return [model]; },
+		};
+
+		const { deps } = makeDeps(cwd, root, handle, model, provider, 300_000);
+		deps.onEngineEvent = (ev) => {
+			engineEvents.push(ev as (typeof engineEvents)[number]);
+		};
+		await runTurn(deps, "durum ne oldu");
+
+		const compactErr = engineEvents.find((e) => e.type === "tool_result" && e.toolResult?.isError);
+		expect(compactErr?.toolResult?.content).toContain("429 usage limit exhausted");
+		expect(compactErr?.toolResult?.content).toContain("Tier-2");
+		expect(deps.contextTokens).toBeLessThan(100_000);
+		const diskAfterTier2 = readSession(handle.id, cwd, root);
+		expect(diskAfterTier2.some((m) => m.type === "tool_result" && m.content.includes("truncated"))).toBe(true);
+
+		// Separate session with non-trimmable prose still > 280K verifies backoff skips hammering the failing model on turn 2.
+		const proseHandle = createSession(cwd, root);
+		for (let i = 0; i < 20; i++) {
+			appendMessage(proseHandle, { type: "user", content: `q ${i}` });
+			appendMessage(proseHandle, { type: "assistant", content: `prose-${i}-${"w".repeat(38_000)}` });
+		}
+		summaryCalls = 0;
+		engineEvents.length = 0;
+		const { deps: proseDeps } = makeDeps(cwd, root, proseHandle, model, provider, 290_000);
+		proseDeps.onEngineEvent = (ev) => {
+			engineEvents.push(ev as (typeof engineEvents)[number]);
+		};
+		await runTurn(proseDeps, "first prose turn");
+		const firstFailures = engineEvents.filter((e) => e.type === "tool_result" && e.toolResult?.isError);
+		expect(firstFailures).toHaveLength(1);
+		expect(firstFailures[0]!.toolResult!.content).toContain("429 usage limit exhausted");
+		const callsAfterTurn1 = summaryCalls;
+		expect(callsAfterTurn1).toBeGreaterThan(0);
+
+		// Immediate follow-up turn must respect backoff: zero new summary calls and zero repeated Compact failure card.
+		engineEvents.length = 0;
+		proseDeps.contextTokens = 290_000;
+		await runTurn(proseDeps, "second prose turn");
+		expect(summaryCalls).toBe(callsAfterTurn1);
+		expect(engineEvents.some((e) => e.type === "tool_result" && e.toolResult?.isError)).toBe(false);
 	});
 });

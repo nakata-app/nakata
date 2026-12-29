@@ -22,6 +22,7 @@ import { readSession, readSessionWindow, resolveSessionPath } from "../session/s
 import { loadPreviousSummary, saveSavedRecap } from "../session/summary.ts";
 import { SVELKA_VERSION } from "../version.ts";
 import { buildInsightsSnapshot, refreshInsightsActivity } from "./insights-snapshot.ts";
+import { clearPreTurnCompactBackoff } from "./shared/run-turn.ts";
 import {
 	mainView,
 	type SwarmViewKind,
@@ -276,6 +277,7 @@ export function createSessionOpsController(deps: SessionOpsControllerDeps) {
 					},
 				);
 				deps.installCompactedSession(compacted, window.truncated, { id, startedAt });
+				clearPreTurnCompactBackoff(cwd, owner);
 			} catch (error) {
 				deps.turnState.apply({
 					type: "tool_finish",

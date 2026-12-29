@@ -1,10 +1,19 @@
 // Tier-1 compaction summary formatting, input budgeting, and model-fallback
 // execution extracted from src/agent/compaction.ts.
 
-import { smallFastModel } from "../provider/index.ts";
+import {
+	createProviderPool,
+	detectProviderType,
+	hasCredentials,
+	resolveProviderConfig,
+	smallFastModel,
+} from "../provider/index.ts";
+import { matchCustomProvider } from "../provider/custom-providers.ts";
+import { namesProviderNamespace } from "../provider/model-catalog.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type { ConversationMessage } from "../types/core.ts";
 import { awaitWithSignal } from "../utils/abortable.ts";
+import { withRetry } from "./retry.ts";
 import {
 	estimateTokens,
 	messageTokens,
@@ -15,9 +24,11 @@ import {
 const DEFAULT_COMPACT_INPUT_BUDGET_TOKENS = 72_000;
 const DEFAULT_COMPACT_OLD_TOOL_CHARS = 2_000;
 const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
+const MAX_COMPACT_FALLBACK_CANDIDATES = 5;
+const MAX_CONSECUTIVE_COMPACT_TIMEOUTS = 2;
 
 const MODEL_SPECIFIC_ERROR_RE =
-	/\b429\b|too many requests|rate.?limit|overloaded|overload\b|internal server|server error|\b5\d\d\b|invalid request|context window|context.{0,20}exceed|max.?tokens|usage.?limit|quota|retry limit|bad request|\b400\b|\b413\b|\b503\b|\b502\b|\b504\b/i;
+	/\b429\b|\b402\b|\b404\b|too many requests|rate.?limit|overloaded|overload\b|internal server|server error|\b5\d\d\b|invalid request|context window|context.{0,20}exceed|max.?tokens|usage.?limit|quota|credits? depleted|insufficient.?(?:quota|credits|balance)|model.{0,15}not found|timed out|retry limit|bad request|\b400\b|\b413\b|\b503\b|\b502\b|\b504\b/i;
 
 const CONTEXT_OVERFLOW_ERROR_RE =
 	/context window|context.{0,20}exceed|maximum context length|prompt is too long|payload too large|request too large|\b413\b/i;
@@ -136,6 +147,102 @@ export function prepareSummaryInputWith(
 	return [...fittedOld, summaryRequest];
 }
 
+interface CompactAttemptCandidate {
+	model: string;
+	provider: LLMProvider;
+}
+
+function providerRoutingKey(model: string): string {
+	const custom = matchCustomProvider(model)?.name;
+	return custom ? `custom:${custom}` : detectProviderType(model);
+}
+
+function parseEnvFallbackModels(): string[] {
+	const raw = (
+		process.env.NAKATA_FALLBACK_MODELS ?? process.env.SVELKA_FALLBACK_MODELS
+	)?.trim();
+	if (!raw) return [];
+	return raw
+		.split(",")
+		.map((entry) => entry.trim())
+		.filter(Boolean);
+}
+
+function resolveCompactionAttemptProvider(
+	mainProvider: LLMProvider,
+	mainModel: string,
+	candidateModel: string,
+): LLMProvider | null {
+	if (!candidateModel || candidateModel === mainModel) return mainProvider;
+	const isRealProvider =
+		Boolean(mainProvider.type) &&
+		typeof (mainProvider as Partial<LLMProvider>).complete === "function";
+	if (!isRealProvider) return mainProvider;
+	const sameFamily =
+		providerRoutingKey(mainModel) === providerRoutingKey(candidateModel);
+	const isFallbackWrapper = "servingModel" in mainProvider;
+	try {
+		const cfg = resolveProviderConfig(candidateModel, { explicit: true });
+		if (hasCredentials(cfg)) {
+			if (isFallbackWrapper || !sameFamily) {
+				// Bound each fallback leg with a fast retry budget so one 429 leg does
+				// not consume the entire compaction timeout before advancing.
+				return withRetry(createProviderPool(cfg), { maxRetries: 1, baseDelayMs: 500 });
+			}
+			return mainProvider;
+		}
+		if (
+			matchCustomProvider(candidateModel) ||
+			namesProviderNamespace(candidateModel) ||
+			!sameFamily
+		) {
+			return null;
+		}
+		return mainProvider;
+	} catch {
+		return sameFamily && !isFallbackWrapper ? mainProvider : null;
+	}
+}
+
+function resolveCompactionCandidates(
+	provider: LLMProvider,
+	primaryModel: string,
+): CompactAttemptCandidate[] {
+	const primary: CompactAttemptCandidate = { model: primaryModel, provider };
+	const seen = new Set<string>([primaryModel]);
+	const extras: CompactAttemptCandidate[] = [];
+
+	const pushCandidate = (candidateModel: string): void => {
+		if (!candidateModel || seen.has(candidateModel)) return;
+		if (extras.length >= MAX_COMPACT_FALLBACK_CANDIDATES) return;
+		const resolved = resolveCompactionAttemptProvider(
+			provider,
+			primaryModel,
+			candidateModel,
+		);
+		if (!resolved) return;
+		seen.add(candidateModel);
+		extras.push({ model: candidateModel, provider: resolved });
+	};
+
+	const override = smallFastModel(primaryModel);
+	const hasDistinctOverride = Boolean(override && override !== primaryModel);
+	if (hasDistinctOverride) pushCandidate(override);
+
+	const envFallbacks = parseEnvFallbackModels();
+	for (const candidateModel of envFallbacks) {
+		pushCandidate(candidateModel);
+	}
+
+	if (extras.length > 0) {
+		if (hasDistinctOverride && envFallbacks.length === 0) {
+			return [primary, ...extras, primary];
+		}
+		return [primary, ...extras];
+	}
+	return [primary, primary];
+}
+
 export async function summarizeWithModelFallbackUsing(
 	provider: LLMProvider,
 	model: string,
@@ -150,12 +257,14 @@ export async function summarizeWithModelFallbackUsing(
 	signal?: AbortSignal,
 	opts?: { timeoutMs?: number },
 ): Promise<string> {
-	const override = smallFastModel(model);
-	const candidates = override && override !== model ? [model, override, model] : [model, model];
+	const candidates = resolveCompactionCandidates(provider, model);
 	const timeoutMs = resolveCompactTimeoutMs(opts?.timeoutMs);
 	let currentMessages = messages;
 	let lastErr: unknown;
+	const attemptFailures: string[] = [];
+	let consecutiveTimeouts = 0;
 	for (let i = 0; i < candidates.length; i++) {
+		const candidate = candidates[i]!;
 		signal?.throwIfAborted();
 		const attemptController = new AbortController();
 		let timedOut = false;
@@ -179,11 +288,11 @@ export async function summarizeWithModelFallbackUsing(
 		try {
 			return await awaitWithSignal(
 				() =>
-					provider.completeSync({
+					candidate.provider.completeSync({
 						// Preserve exact caller signal identity contract checked by
 						// compaction-cancellation.test.ts when a caller signal is provided.
 						signal: signal ?? attemptController.signal,
-						model: candidates[i],
+						model: candidate.model,
 						systemPrompt,
 						messages: currentMessages,
 						tools: [],
@@ -198,11 +307,21 @@ export async function summarizeWithModelFallbackUsing(
 					`Compaction summary timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`,
 				);
 				lastErr = timeoutErr;
-				if (i < candidates.length - 1 && candidates[i + 1] !== candidates[i]) continue;
-				throw timeoutErr;
+				consecutiveTimeouts += 1;
+				attemptFailures.push(`${candidate.model}: ${timeoutErr.message}`);
+				if (
+					i < candidates.length - 1 &&
+					candidates[i + 1]!.model !== candidate.model &&
+					consecutiveTimeouts < MAX_CONSECUTIVE_COMPACT_TIMEOUTS
+				) {
+					continue;
+				}
+				break;
 			}
+			consecutiveTimeouts = 0;
 			lastErr = err;
 			const errMsg = err instanceof Error ? err.message : String(err);
+			attemptFailures.push(`${candidate.model}: ${errMsg}`);
 			if (
 				i < candidates.length - 1 &&
 				CONTEXT_OVERFLOW_ERROR_RE.test(errMsg) &&
@@ -215,11 +334,13 @@ export async function summarizeWithModelFallbackUsing(
 				continue;
 			}
 			if (i < candidates.length - 1 && isModelSpecificError(err)) continue;
-			throw err;
+			break;
 		} finally {
 			clearTimeout(timer);
 			if (signal) signal.removeEventListener("abort", onCallerAbort);
 		}
 	}
-	throw lastErr;
+	if (attemptFailures.length <= 1) throw lastErr;
+	const firstMessage = attemptFailures[0]!;
+	throw new Error(`${firstMessage} (compaction fallbacks: ${attemptFailures.join("; ")})`);
 }
