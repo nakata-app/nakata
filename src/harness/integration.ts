@@ -39,9 +39,11 @@ import {
   recordEpisode,
   generateProposals,
   reviewProposals,
+  listAppliedProposals,
   acceptedImprovementsForInjection,
   formatMetaImprovementSummary,
   type ImprovementProposal,
+  type PromotionEvidence,
 } from "./meta-improvement.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -89,6 +91,8 @@ export function runSelfImprovingPipeline(options: {
   otherEpisodes?: EpisodeOutcome[];
   /** Holdout episodes for regression guard. */
   holdoutEpisodes?: EpisodeOutcome[];
+  /** Explicit CLS-RSI paired / held-out promotion evidence for pending proposals. */
+  promotionEvidence?: PromotionEvidence | Record<string, PromotionEvidence>;
   /** Explicit learning/runtime home. Keeps profiles/tests/concurrent runtimes isolated. */
   home?: string;
   /** Repository eligible for bounded autonomous experiments. */
@@ -130,17 +134,8 @@ export function runSelfImprovingPipeline(options: {
     result.newProposals = generateProposals(home);
   }
 
-  // Close the loop on EVERY episode, not only on failures: validate the pending
-  // proposals, accept the ones whose evidence holds, and reconcile duplicates.
-  // Without this the pipeline only ever wrote `proposed` rows that nothing
-  // downstream could see (getPendingProposals had no consumer), so learning
-  // never reached the prompt. Running it here — outside the failure guard — also
-  // self-heals a store that another, older runtime is still writing duplicate
-  // rows into: a pending copy of an already-accepted rule is expired instead of
-  // being applied a second time. Deterministic, LLM-free, idempotent.
-  result.proposalReview = reviewProposals(home);
-
-  // 4. If there are accepted lessons/proposals, run regression guard
+  // 4. Evaluate regression guard BEFORE closing proposal acceptance so a failing
+  // holdout suite blocks uncalibrated auto-promotion into applied.json.
   if (lessons.length > 0 || result.newProposals.length > 0) {
     const holdout = holdoutEpisodes.length > 0 ? holdoutEpisodes : [];
     const others = otherEpisodes.length > 0 ? otherEpisodes : [];
@@ -158,6 +153,19 @@ export function runSelfImprovingPipeline(options: {
       }
     }
   }
+
+  // Close the proposal loop on every episode when holdout checks did not fail:
+  // without explicit Sleep held-out evidence, accepted proposals remain strictly "scoped".
+  const holdoutFailed = result.regressionGate?.holdout?.verdict === "FAIL";
+  const promotionOptions = options.promotionEvidence
+    ? "proposalHash" in options.promotionEvidence
+      ? { defaultPromotion: options.promotionEvidence as PromotionEvidence }
+      : { promotionByProposalId: options.promotionEvidence as Record<string, PromotionEvidence> }
+    : undefined;
+  result.proposalReview =
+    holdoutFailed && !promotionOptions
+      ? { validated: [], accepted: [], expired: 0 }
+      : reviewProposals(home, promotionOptions);
 
   // 5. Mine repeated failure/opportunity mechanisms while keeping reserved
   // holdouts out of every mining input. This is observational only; the bounded
@@ -205,10 +213,21 @@ export function runSelfImprovingPipeline(options: {
   }
 
   if (result.proposalReview && result.proposalReview.accepted.length > 0) {
+    const appliedById = new Map(listAppliedProposals(home).map((p) => [p.id, p]));
+    const details = result.proposalReview.accepted
+      .map((id) => {
+        const entry = appliedById.get(id);
+        const tier = entry?.promotionTier ?? "scoped";
+        const tokens = entry?.verificationTokens;
+        return tokens !== undefined
+          ? `- ${id}: tier=${tier}, verificationTokens=${tokens}`
+          : `- ${id}: tier=${tier}`;
+      })
+      .join("\n");
     reportParts.push(
       `## Accepted Proposals\n\n` +
         `${result.proposalReview.accepted.length} proposal(s) validated and accepted ` +
-        `(expired duplicates: ${result.proposalReview.expired}).`,
+        `(expired duplicates: ${result.proposalReview.expired}).\n${details}`,
     );
   }
 

@@ -321,7 +321,7 @@ describe("semantic fact writeback", () => {
 					return new Response(JSON.stringify({ results: [] }), { status: 200 });
 				}
 				ingest = JSON.parse(String(init?.body)) as Record<string, unknown>;
-				return new Response("{}", { status: 200 });
+				return new Response(JSON.stringify({ ok: true, ids: [1], stored: 1 }), { status: 200 });
 			};
 			const result = await writeSemanticFacts({
 				provider: fakeProvider(JSON.stringify([testFact()])),
@@ -402,6 +402,28 @@ describe("semantic fact writeback", () => {
 		});
 		expect(result).toEqual({ extracted: 0, stored: 0, failed: false });
 		expect(called).toBe(false);
+	});
+
+	it("rejects empty or unacknowledged HTTP 200 ingest responses when writing facts", async () => {
+		process.env.NAKATA_MEMORY_SEMANTIC_FACTS = "1";
+		for (const payload of [{ ok: false }, { ok: true, ids: [], stored: 0 }, {}]) {
+			const result = await writeSemanticFacts({
+				provider: fakeProvider(JSON.stringify([testFact()])),
+				userText: "Use GPT-6 Sol for Nakata.",
+				assistantText: "Verified.",
+				cwd: "/repo/a",
+				sessionId: "reject-empty-ingest",
+				outcome: "VERIFIED",
+				url: "http://memory",
+				fetchImpl: async (input) => {
+					if (String(input).endsWith("/retrieve")) {
+						return new Response(JSON.stringify({ results: [] }), { status: 200 });
+					}
+					return new Response(JSON.stringify(payload), { status: 200 });
+				},
+			});
+			expect(result).toEqual({ extracted: 1, stored: 0, failed: true });
+		}
 	});
 
 	it("fails open on malformed model output", async () => {

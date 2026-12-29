@@ -21,7 +21,7 @@ import {
 	recordLessonUse,
 	type AgentLessonRecord,
 } from "./auto-lesson.ts";
-import { identifierTokens, injectableLessons } from "./lesson-retrieval.ts";
+import { identifierTokens, injectableLessons, type LessonContext } from "./lesson-retrieval.ts";
 import {
 	activeGuardrailRecordsForInjection,
 	recordGuardrailEvidence,
@@ -173,8 +173,9 @@ function usefulSnippet(value: string, matchedTokens: readonly string[], maxLengt
 			const path = /(?:[\w.-]+\/){1,}[\w.-]+/.test(part);
 			const error = /\b(?:error|failed|exception|stack|traceback|enoent|assertion|regression)\b/i.test(part);
 			const check = /\b(?:test|verify|check|assert|passed)\b/i.test(part);
+			const precondition = /^Preconditions?:/i.test(part);
 			const instruction = /(?:^-\s*Lesson:|^Preserve\b|^Avoid\b)/i.test(part);
-			return { part, index, score: matches * 12 + Number(command) * 12 + Number(path) * 10 + Number(error) * 3 + Number(check) * 2 + Number(instruction) * 12 + Number(/^Verified runbook:/i.test(part)) * 16 };
+			return { part, index, score: matches * 12 + Number(command) * 12 + Number(path) * 10 + Number(error) * 3 + Number(check) * 2 + Number(instruction) * 12 + Number(/^Verified runbook:/i.test(part)) * 16 + Number(precondition) * 30 };
 		})
 		.sort((a, b) => b.score - a.score || a.index - b.index);
 	const picked: string[] = [];
@@ -197,15 +198,30 @@ const skillCandidateCache = new WeakMap<AgentSkillRecord, { stamp: string; candi
 function lessonCandidate(record: AgentLessonRecord): Candidate {
 	const cached = lessonCandidateCache.get(record);
 	if (cached) return cached;
-	const evidence = [record.description, record.body, ...record.tags, ...record.provenance.checks].join(" ");
+	const checks = record.applicability?.requiredChecks.length
+		? record.applicability.requiredChecks
+		: record.provenance.checks;
+	const rawBody = record.body || record.description;
+	const body =
+		checks.length > 0 && !/^Preconditions?:/im.test(rawBody)
+			? `Preconditions: required checks: ${checks.join("; ")}.\n\n${rawBody}`
+			: rawBody;
+	const evidence = [
+		record.description,
+		body,
+		...record.tags,
+		...checks,
+		...(record.applicability?.triggerTokens ?? []),
+	].join(" ");
 	const candidate: Candidate = {
 		source: "lesson",
 		name: record.name,
 		evidence,
-		body: record.body || record.description,
+		body,
 		tokens: tokens(evidence),
 		quality: empiricalQuality(record.successCount, record.failureCount, record.recentUses),
 		successCount: record.successCount,
+		evidenceCount: record.applicability?.supportingEpisodeIds.length,
 	};
 	lessonCandidateCache.set(record, candidate);
 	return candidate;
@@ -251,8 +267,8 @@ export async function primeLearningCandidates(home: string): Promise<void> {
 	}
 }
 
-function candidates(home: string): Candidate[] {
-	const lessonCandidates = injectableLessons([...listAgentLessonsReadOnly(home)]).map(lessonCandidate);
+function candidates(home: string, context?: LessonContext): Candidate[] {
+	const lessonCandidates = injectableLessons([...listAgentLessonsReadOnly(home)], context).map(lessonCandidate);
 	const skillMode = parseAgentSkillInjectionMode(process.env.SVELKA_SKILL_EVIDENCE_MODE);
 	const skillCandidates = injectableAgentSkills([...listAgentSkillsReadOnly(home)], skillMode).flatMap((record) => {
 		const candidate = skillCandidate(home, record);
@@ -322,11 +338,16 @@ export function prepareLearningExecution(options: {
 	executionId?: string;
 	limit?: number;
 	maxChars?: number;
+	toolSchemaDigest?: string;
 }): LearningExecutionReceipt {
 	// Repository membership is not relevance. A greeting in a familiar cwd must
 	// not pull project lessons into the prompt; admission is driven by the task.
 	const queryTokens = tokens(options.task);
-	const all = [...candidates(options.home), ...developmentCandidates(options.cwd)];
+	const context: LessonContext = {
+		cwdDigest: hash(resolve(options.cwd)),
+		...(options.toolSchemaDigest ? { toolSchemaDigest: options.toolSchemaDigest } : {}),
+	};
+	const all = [...candidates(options.home, context), ...developmentCandidates(options.cwd)];
 	const documentFrequency = new Map<string, number>();
 	for (const candidate of all) {
 		for (const token of queryTokens) {
@@ -440,8 +461,16 @@ export function applyLearningOutcome(options: {
 		options.episode.stopReason,
 	].join(" "));
 	const scored: string[] = [];
+	const outcomeContext: LessonContext = {
+		...(options.episode.repository?.cwdDigest
+			? { cwdDigest: options.episode.repository.cwdDigest }
+			: {}),
+		...(options.episode.hashes?.toolSchema
+			? { toolSchemaDigest: options.episode.hashes.toolSchema }
+			: {}),
+	};
 	const currentByIdentity = new Map(
-		candidates(options.home).map((candidate) => [
+		candidates(options.home, outcomeContext).map((candidate) => [
 			`${candidate.source}:${candidate.name}`,
 			candidate,
 		]),

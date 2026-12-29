@@ -7,6 +7,7 @@
 //   - Strategy/policy/genome/learning/localization/adaptive-surface/plan guidance
 //   - Cache-preserving `[dynamic task context]` deduplication & `[turn boundary]`
 
+import { createHash } from "node:crypto";
 import { policyPrompt, synthesizeAdaptivePolicy } from "./adaptive-policy.ts";
 import { loadTaskState, renderWorkStateCompact } from "./workstate.ts";
 import { currentDateSection } from "./current-date.ts";
@@ -42,6 +43,16 @@ import {
 	getInstructionFiles,
 	getMemoryFiles,
 } from "../utils/instruction-files.ts";
+
+function resolveToolSchemaDigest(tools: QueryOptions["tools"]): string | undefined {
+	try {
+		const list = typeof tools === "function" ? tools() : tools;
+		if (!list) return undefined;
+		return createHash("sha256").update(JSON.stringify(list)).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
 
 export function isAutonomousActionDirective(line: string): boolean {
 	return /\b(otonom|devam et|autonomous|keep going|durma|backlog|derhal)\b/iu.test(line);
@@ -338,6 +349,7 @@ export async function enrichQueryContext(
 				home: learningHome,
 				cwd: opts.evolution?.cwd ?? opts.session?.cwd ?? process.cwd(),
 				task: taskContext,
+				toolSchemaDigest: resolveToolSchemaDigest(opts.tools),
 			});
 			if (learningReceipt.promptSection) dynamicTailSections.push(learningReceipt.promptSection);
 		} catch {

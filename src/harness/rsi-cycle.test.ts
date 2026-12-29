@@ -355,6 +355,36 @@ describe("RSI evidence cycle — finite real checks, Red Team and memory", () =>
    else process.env.SVELKA_MEMORY_WRITEBACK=previousWriteback;
   }
  });
+ test("requireDurableLearning rejects empty HTTP 200 ingest receipt without ids", async () => {
+  const f=fixture();
+  const previousWriteback=process.env.SVELKA_MEMORY_WRITEBACK;
+  delete process.env.SVELKA_MEMORY_WRITEBACK;
+  const server=Bun.serve({
+   hostname:"127.0.0.1",port:0,
+   fetch:async request=>{
+    const pathname=new URL(request.url).pathname;
+    if(pathname==="/health") return Response.json({status:"ok"});
+    if(pathname==="/ingest") return Response.json({ok:true,ids:[],stored:0});
+    return new Response("not found",{status:404});
+   },
+  });
+  try {
+   const report=await runRsiEvidenceCycle({
+    cwd:f.cwd,home:f.home,model:"fixture",memoryUrl:`http://127.0.0.1:${server.port}`,
+    tasks:[{id:"alpha",goal:"set-alpha",proof:["bun","test","proof-alpha.test.ts"]}],
+    minFreeBytes:0,deadlineMs:35000,
+    requireDurableLearning:true,
+    runner:harnessRunner(goal=>goal,[]),
+   });
+   expect(report.status).toBe("rejected");
+   expect(report.tasks[0]?.memory).toEqual({stored:false});
+   expect(report.tasks[0]?.sprScore).toBeLessThan(1.0);
+  }finally{
+   server.stop(true);f.cleanup();
+   if(previousWriteback===undefined) delete process.env.SVELKA_MEMORY_WRITEBACK;
+   else process.env.SVELKA_MEMORY_WRITEBACK=previousWriteback;
+  }
+ });
  test("parseRsiCycleFlags validates --deadline-minutes, --rounds, and --apply", () => {
   const parsed=parseRsiCycleFlags(["--run","--apply","--deadline-minutes","25","--rounds","1","--config","/tmp/tasks.json","--model","fixture","--memory-url","http://127.0.0.1:7810"]);
   expect(parsed.run).toBe(true);

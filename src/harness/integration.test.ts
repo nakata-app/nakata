@@ -185,4 +185,73 @@ describe("runSelfImprovingPipeline", () => {
 			rmSync(isolated, { recursive: true, force: true });
 		}
 	});
+
+	test("failing holdout blocks proposal acceptance and Sleep evidence reports verificationTokens", () => {
+		const isolated = mkdtempSync(join(tmpdir(), "svelka-cls-rsi-int-"));
+		try {
+			const lesson = {
+				name: "int-lesson",
+				kind: "do" as const,
+				description: "Run bun test before finishing",
+				body: "Verify bun test passes",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				lastUsedAt: "2026-01-01T00:00:00.000Z",
+				useCount: 3,
+				successCount: 3,
+				failureCount: 0,
+				recentUses: [{ success: true, at: "2026-01-01T00:00:00.000Z" }],
+				provenance: { episodeId: "src", outcome: "VERIFIED" as const, checks: ["unit"], failedTools: [] },
+				tags: ["tool:Edit", "check:unit"],
+				verified: true,
+				injectionCount: 1,
+				lastInjectedAt: null,
+			};
+			// Seed 2 failures so the 3rd triggers proposal generation
+			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "f-1" }), home: isolated });
+			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "f-2" }), home: isolated });
+			// 3rd failure with a FAILING holdout episode must block auto-acceptance
+			const blocked = runSelfImprovingPipeline({
+				episode: baseEpisode({ episodeId: "f-3" }),
+				lessons: [lesson],
+				holdoutEpisodes: [baseEpisode({ episodeId: "holdout-bad" })],
+				home: isolated,
+			});
+			expect(blocked.regressionGate?.verdict).toBe("REJECT");
+			expect(blocked.newProposals.length).toBeGreaterThan(0);
+			expect(blocked.proposalReview?.accepted).toEqual([]);
+
+			// Passing holdout + Sleep PromotionEvidence promotes pending proposals and logs verificationTokens
+			const promoted = runSelfImprovingPipeline({
+				episode: baseEpisode({
+					episodeId: "ok-4",
+					outcome: "VERIFIED",
+					toolTrace: [tool("Edit", false)],
+					checks: [check("unit", "passed")],
+					stopReason: "stop",
+				}),
+				lessons: [lesson],
+				holdoutEpisodes: [baseEpisode({
+					episodeId: "holdout-good",
+					outcome: "VERIFIED",
+					checks: [check("unit", "passed")],
+				})],
+				promotionEvidence: {
+					proposalHash: "prop-int-1",
+					baselineHash: "base-int-1",
+					fixed: 2,
+					negativeFlips: 0,
+					heldOutDelta: 0.03,
+					noiseFloor: 0.01,
+					verificationTokens: 777,
+				},
+				home: isolated,
+			});
+			expect(promoted.regressionGate?.verdict).toBe("ACCEPT");
+			expect(promoted.proposalReview?.accepted.length).toBeGreaterThan(0);
+			expect(promoted.report).toContain("tier=permanent");
+			expect(promoted.report).toContain("verificationTokens=777");
+		} finally {
+			rmSync(isolated, { recursive: true, force: true });
+		}
+	});
 });

@@ -22,10 +22,93 @@ export interface WriteTurnMemoryOptions {
 	timeoutMs?: number;
 }
 
+export type IngestAction = "add" | "update" | "deduplicated";
+
+export interface IngestReceipt {
+	stored: boolean;
+	id?: number;
+	ids: number[];
+	action?: IngestAction;
+	superseded?: number;
+}
+
 export interface WriteTurnMemoryResult {
 	stored: boolean;
 	id?: number;
 	action?: string;
+	superseded?: number;
+}
+
+export function parseIngestReceipt(body: unknown): IngestReceipt {
+	if (!body || typeof body !== "object" || Array.isArray(body)) {
+		return { stored: false, ids: [] };
+	}
+	const record = body as Record<string, unknown>;
+	if (record.ok === false) {
+		return { stored: false, ids: [] };
+	}
+
+	const canonical =
+		record.canonical && typeof record.canonical === "object" && !Array.isArray(record.canonical)
+			? (record.canonical as Record<string, unknown>)
+			: null;
+
+	const ids: number[] = Array.isArray(record.ids)
+		? record.ids.filter(
+				(id): id is number =>
+					typeof id === "number" && Number.isSafeInteger(id) && id > 0,
+			)
+		: [];
+	const canonicalId =
+		canonical &&
+		typeof canonical.id === "number" &&
+		Number.isSafeInteger(canonical.id) &&
+		canonical.id > 0
+			? canonical.id
+			: undefined;
+	if (canonicalId !== undefined && !ids.includes(canonicalId)) {
+		ids.push(canonicalId);
+	}
+
+	const rawAction =
+		typeof canonical?.action === "string"
+			? canonical.action
+			: typeof record.action === "string"
+				? record.action
+				: undefined;
+	const parsedAction: IngestAction | undefined =
+		rawAction === "add" || rawAction === "update" || rawAction === "deduplicated"
+			? rawAction
+			: undefined;
+
+	const skippedDuplicates =
+		typeof record.skipped_duplicates === "number" &&
+		Number.isFinite(record.skipped_duplicates)
+			? Math.max(0, Math.floor(record.skipped_duplicates))
+			: 0;
+	const superseded =
+		typeof record.superseded === "number" && Number.isFinite(record.superseded)
+			? Math.max(0, Math.floor(record.superseded))
+			: undefined;
+
+	const explicitZeroStored = record.stored === 0 || record.stored === false;
+	const deduplicated =
+		parsedAction === "deduplicated" ||
+		(record.ok === true && skippedDuplicates > 0);
+	const action = parsedAction ?? (deduplicated ? "deduplicated" : undefined);
+	const stored =
+		(ids.length > 0 && !explicitZeroStored) ||
+		deduplicated ||
+		(canonicalId !== undefined && action !== undefined);
+
+	const id = canonicalId ?? ids[0];
+	return {
+		stored,
+		...(id !== undefined ? { id } : {}),
+		ids,
+		...(action !== undefined ? { action } : {}),
+		...(superseded !== undefined ? { superseded } : {}),
+	};
 }
 
 // Match complete worktree paths before generic temporary paths. In particular,
@@ -189,19 +272,13 @@ async function writeTurnMemoryRequest(
 			signal: controller.signal,
 		});
 		if (!response.ok) return { stored: false };
-		const body = (await response.json()) as Record<string, unknown>;
-		const canonical =
-			body.canonical && typeof body.canonical === "object"
-				? body.canonical as Record<string, unknown>
-				: null;
+		const body = (await response.json()) as unknown;
+		const receipt = parseIngestReceipt(body);
 		return {
-			stored: true,
-			...(canonical && typeof canonical.id === "number"
-				? { id: canonical.id }
-				: {}),
-			...(canonical && typeof canonical.action === "string"
-				? { action: canonical.action }
-				: {}),
+			stored: receipt.stored,
+			...(receipt.id !== undefined ? { id: receipt.id } : {}),
+			...(receipt.action !== undefined ? { action: receipt.action } : {}),
+			...(receipt.superseded !== undefined ? { superseded: receipt.superseded } : {}),
 		};
 	} catch {
 		return { stored: false };

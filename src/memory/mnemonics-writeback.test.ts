@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	buildTurnMemoryPayload,
+	parseIngestReceipt,
 	turnMemoryCanonicalKey,
 	writeTurnMemory,
 } from "./mnemonics-writeback.ts";
@@ -194,6 +195,58 @@ describe("writeTurnMemory", () => {
 		});
 		expect(result).toBeNull();
 		expect(called).toBe(false);
+	});
+
+	it("rejects empty or unacknowledged HTTP 200 ingest receipts while accepting ids and deduplication", async () => {
+		expect(parseIngestReceipt({ ok: false })).toEqual({ stored: false, ids: [] });
+		expect(parseIngestReceipt({ ok: true, ids: [], stored: 0 })).toEqual({
+			stored: false,
+			ids: [],
+		});
+		expect(parseIngestReceipt({})).toEqual({ stored: false, ids: [] });
+		expect(parseIngestReceipt({ ok: true, ids: [42], stored: 1, superseded: 2 })).toEqual({
+			stored: true,
+			id: 42,
+			ids: [42],
+			superseded: 2,
+		});
+		expect(
+			parseIngestReceipt({ ok: true, ids: [], stored: 0, skipped_duplicates: 1 }),
+		).toEqual({
+			stored: true,
+			ids: [],
+			action: "deduplicated",
+		});
+
+		for (const badBody of [{ ok: false }, { ok: true, ids: [], stored: 0 }, {}]) {
+			const res = await writeTurnMemory({
+				userText: "fix provider timeout",
+				assistantText: "restored timeout cleanup and tests passed",
+				cwd: "/repo",
+				sessionId: "session-empty-check",
+				outcome: "VERIFIED",
+				fetchImpl: async () =>
+					new Response(JSON.stringify(badBody), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					}),
+			});
+			expect(res).toEqual({ stored: false });
+		}
+
+		const idOnly = await writeTurnMemory({
+			userText: "fix provider timeout",
+			assistantText: "restored timeout cleanup and tests passed",
+			cwd: "/repo",
+			sessionId: "session-id-only",
+			outcome: "VERIFIED",
+			fetchImpl: async () =>
+				new Response(JSON.stringify({ ok: true, ids: [77], stored: 1, superseded: 1 }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+		});
+		expect(idOnly).toEqual({ stored: true, id: 77, superseded: 1 });
 	});
 
 	it("blocks goal-check, system-reminder, and trivial ack pollution from writeback", () => {

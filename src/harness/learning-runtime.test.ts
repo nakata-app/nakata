@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import { createAgentSkill, createSkillFromVerifiedEpisode, listAgentSkills } from "../skills/store.ts";
+import { autoHarnessEpisode, listAgentLessons } from "./auto-lesson.ts";
 import {
 	applyLearningOutcome,
 	prepareLearningExecution,
@@ -295,6 +297,84 @@ describe("query-scoped learning runtime", () => {
 			const guardrailItem = receipt.selected.find((item) => item.source === "guardrail");
 			expect(guardrailItem).toBeDefined();
 			expect(receipt.promptSection).toContain("[ANTI-PATTERN]");
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	test("PR2: two independent verified episodes unlock scoped trial, then verification, while blocking replay and cross-repo/schema drift", () => {
+		const home = mkdtempSync(join(tmpdir(), "learning-runtime-pr2-"));
+		const repoA = join(home, "repo-a");
+		const repoB = join(home, "repo-b");
+		const cwdDigestA = createHash("sha256").update(resolve(repoA)).digest("hex");
+		const cwdDigestB = createHash("sha256").update(resolve(repoB)).digest("hex");
+		const schemaA = "schema-alpha";
+		const schemaB = "schema-beta";
+		const longTask = `Repair parseRetryAfterMs retry loop when upstream returns stale backoff headers across ${"module ".repeat(35)}gateway`;
+		const makeScopedEpisode = (id: string, outcome: EpisodeOutcome["outcome"], cwdDigest: string, schema: string): EpisodeOutcome => ({
+			version: 1,
+			episodeId: id,
+			sessionId: "sess",
+			repository: { cwdDigest, initialHead: "head", attestation: "git:head" },
+			hashes: { model: "model", prompt: "prompt", toolSchema: schema },
+			toolTrace: [{ sequence: 1, name: "Edit", inputHash: "i", resultHash: "r", isError: outcome !== "VERIFIED", durationMs: 1 }],
+			workspace: { beforeHash: "a", afterHash: outcome === "VERIFIED" ? "b" : "a" },
+			mutations: outcome === "VERIFIED" ? [{ path: "src/retry/parseRetryAfterMs.ts", kind: "modified" }] : [],
+			checks: [{ name: "bun test src/retry", status: outcome === "VERIFIED" ? "passed" : "failed", required: true, durationMs: 1 }],
+			stopReason: outcome === "VERIFIED" ? "stop" : "tool failed",
+			durationMs: 1,
+			tokens: { input: 1, output: 1 },
+			costUsd: 0,
+			startedAt: "2026-12-30T00:00:00Z",
+			finishedAt: "2026-12-30T00:00:01Z",
+			outcome,
+		});
+		try {
+			// 1st VERIFIED episode + duplicate replay: must stay at supportingEpisodeIds.length === 1 (not trial-admitted)
+			autoHarnessEpisode({ home, taskContext: longTask, episode: makeScopedEpisode("ep-1", "VERIFIED", cwdDigestA, schemaA) });
+			autoHarnessEpisode({ home, taskContext: longTask, episode: makeScopedEpisode("ep-1", "VERIFIED", cwdDigestA, schemaA) });
+			let lessons = listAgentLessons(home);
+			expect(lessons).toHaveLength(1);
+			expect(lessons[0]!.verified).toBe(false);
+			expect(lessons[0]!.applicability?.supportingEpisodeIds).toEqual(["ep-1"]);
+			const beforeSecond = prepareLearningExecution({ home, cwd: repoA, task: "Repair parseRetryAfterMs backoff", toolSchemaDigest: schemaA });
+			expect(beforeSecond.selected.filter((s) => s.source === "lesson")).toHaveLength(0);
+
+			// 2nd independent VERIFIED episode unlocks scoped trial in matching repo + schema
+			autoHarnessEpisode({ home, taskContext: longTask, episode: makeScopedEpisode("ep-2", "VERIFIED", cwdDigestA, schemaA) });
+			lessons = listAgentLessons(home);
+			expect(lessons[0]!.applicability?.supportingEpisodeIds).toEqual(["ep-1", "ep-2"]);
+
+			// Wrong repo or wrong schema MUST stay blocked
+			expect(prepareLearningExecution({ home, cwd: repoB, task: "Repair parseRetryAfterMs backoff", toolSchemaDigest: schemaA }).selected.filter((s) => s.source === "lesson")).toHaveLength(0);
+			expect(prepareLearningExecution({ home, cwd: repoA, task: "Repair parseRetryAfterMs backoff", toolSchemaDigest: schemaB }).selected.filter((s) => s.source === "lesson")).toHaveLength(0);
+
+			// Same repo + same schema admits the trial lesson AND preserves Preconditions in truncated snippet
+			const trialReceipt = prepareLearningExecution({ home, cwd: repoA, task: "Repair parseRetryAfterMs backoff", toolSchemaDigest: schemaA });
+			const pickedLesson = trialReceipt.selected.find((s) => s.source === "lesson");
+			expect(pickedLesson).toBeDefined();
+			expect(trialReceipt.promptSection).toContain("Preconditions:");
+			expect(trialReceipt.promptSection).toContain("bun test src/retry");
+
+			// Completing trial VERIFIED closes the loop -> verified flips true
+			const outcomeRes = applyLearningOutcome({ home, receipt: trialReceipt, episode: makeScopedEpisode("ep-3", "VERIFIED", cwdDigestA, schemaA) });
+			expect(outcomeRes.scored).toContain(pickedLesson!.name);
+			lessons = listAgentLessons(home);
+			expect(lessons[0]!.verified).toBe(true);
+			expect(lessons[0]!.successCount).toBe(1);
+
+			// Repeated FAILED episodes produce an avoid lesson that NEVER earns verified=true or successCount>0 or trial injection
+			autoHarnessEpisode({ home, taskContext: "Avoid failing retry script", episode: makeScopedEpisode("fail-1", "FAILED", cwdDigestA, schemaA) });
+			autoHarnessEpisode({ home, taskContext: "Avoid failing retry script", episode: makeScopedEpisode("fail-2", "FAILED", cwdDigestA, schemaA) });
+			const avoidLesson = listAgentLessons(home).find((l) => l.kind === "avoid")!;
+			expect(avoidLesson.verified).toBe(false);
+			expect(avoidLesson.successCount).toBe(0);
+			expect(avoidLesson.applicability?.supportingEpisodeIds).toEqual(["fail-1", "fail-2"]);
+			expect(prepareLearningExecution({ home, cwd: repoA, task: "Avoid failing retry script", toolSchemaDigest: schemaA }).selected.some((s) => s.name === avoidLesson.name)).toBe(false);
+
+			// Cross-repo lesson with same task stays separate (does not merge with repoA)
+			autoHarnessEpisode({ home, taskContext: longTask, episode: makeScopedEpisode("ep-b1", "VERIFIED", cwdDigestB, schemaA) });
+			expect(listAgentLessons(home).filter((l) => l.kind === "do")).toHaveLength(2);
 		} finally {
 			rmSync(home, { recursive: true, force: true });
 		}

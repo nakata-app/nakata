@@ -51,6 +51,63 @@ export interface EpisodeSummary {
   stopReason: string;
 }
 
+export type PromotionDecision = "scoped" | "promote" | "reject" | "needs_data";
+
+export type PromotionTier = "scoped" | "permanent";
+
+export interface PromotionEvidence {
+  proposalHash: string;
+  baselineHash: string;
+  fixed: number;
+  negativeFlips: number;
+  heldOutDelta?: number;
+  noiseFloor?: number;
+  verificationTokens: number;
+}
+
+/**
+ * CLS-RSI (arXiv:2612.35114) two-speed promotion gate:
+ * - Wake: paired task comparison with fixed > negativeFlips -> "scoped"
+ * - Sleep: held-out delta within calibrated noiseFloor -> "promote"
+ * - Regression (negativeFlips >= fixed or heldOutDelta < -noiseFloor) -> "reject"
+ * - Incomplete hashes/metrics -> "needs_data"
+ */
+export function evaluatePromotion(evidence: PromotionEvidence): PromotionDecision {
+  if (!evidence.proposalHash.trim() || !evidence.baselineHash.trim()) {
+    return "needs_data";
+  }
+  if (
+    !Number.isFinite(evidence.fixed) ||
+    !Number.isFinite(evidence.negativeFlips) ||
+    !Number.isFinite(evidence.verificationTokens) ||
+    evidence.fixed < 0 ||
+    evidence.negativeFlips < 0 ||
+    evidence.verificationTokens < 0
+  ) {
+    return "reject";
+  }
+  if (evidence.heldOutDelta !== undefined && !Number.isFinite(evidence.heldOutDelta)) {
+    return "reject";
+  }
+  if (
+    evidence.noiseFloor !== undefined &&
+    (!Number.isFinite(evidence.noiseFloor) || evidence.noiseFloor < 0)
+  ) {
+    return "reject";
+  }
+  if (evidence.negativeFlips > 0 && evidence.fixed <= evidence.negativeFlips) {
+    return "reject";
+  }
+  if (evidence.heldOutDelta !== undefined) {
+    const floor = evidence.noiseFloor ?? 0;
+    if (evidence.heldOutDelta < -floor) return "reject";
+    if (evidence.fixed > evidence.negativeFlips) return "promote";
+    return "needs_data";
+  }
+  if (evidence.fixed > evidence.negativeFlips) return "scoped";
+  return "needs_data";
+}
+
 export interface ImprovementProposal {
   id: string;
   createdAt: string;
@@ -74,6 +131,11 @@ export interface ImprovementProposal {
   validated: boolean;
   /** When accepted/applied. */
   appliedAt?: string;
+  /** CLS-RSI promotion tier: "scoped" (Wake) or "permanent" (Sleep held-out verified). */
+  promotionTier?: PromotionTier;
+  promotionDecision?: PromotionDecision;
+  verificationTokens?: number;
+  promotionEvidenceHash?: string;
   /**
    * Provenance: the counter-free key of the detected pattern this came from
    * (`tool_selection:tool-failures:Bash`). Grouping for dedup uses the
@@ -573,20 +635,105 @@ export function validateProposal(
 
 /**
  * Accept a validated proposal into durable evidence. This does not mutate source/config.
+ * Without Sleep held-out PromotionEvidence, proposals remain strictly "scoped" (Wake)
+ * and never receive unverified "permanent" promotion.
  */
 export function acceptProposal(
   proposalId: string,
   home: string = runtimeHome(),
+  promotion?: PromotionEvidence,
 ): boolean {
   return withMetaLock(home, (paths) => {
     const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
     const proposal = proposals.find((p) => p.id === proposalId);
     if (!proposal) return false;
+    if (proposal.status === "rejected" || proposal.status === "expired") return false;
+
+    if (promotion !== undefined) {
+      const decision = evaluatePromotion(promotion);
+      const tokenCost = Math.max(
+        0,
+        Number.isFinite(promotion.verificationTokens) ? promotion.verificationTokens : 0,
+      );
+      proposal.verificationTokens = (proposal.verificationTokens ?? 0) + tokenCost;
+
+      if (decision === "reject") {
+        proposal.status = "rejected";
+        proposal.promotionDecision = "reject";
+        delete proposal.promotionTier;
+        writeJsonArray(paths.proposals, proposals);
+        const applied = readJsonArray<ImprovementProposal>(paths.applied);
+        const remaining = applied.filter((entry) => entry.id !== proposal.id);
+        if (remaining.length !== applied.length) {
+          writeJsonArray(paths.applied, remaining);
+        }
+        appendMetaLog(paths.proposalLog, {
+          at: new Date().toISOString(),
+          action: "reject",
+          proposalId: proposal.id,
+          domain: proposal.domain,
+          reason: "cls_rsi_regression",
+          verificationTokens: tokenCost,
+        });
+        return false;
+      }
+
+      if (decision === "needs_data") {
+        proposal.promotionDecision = "needs_data";
+        writeJsonArray(paths.proposals, proposals);
+        return false;
+      }
+
+      // Guard against mixing evidence from distinct candidate versions.
+      if (
+        proposal.promotionEvidenceHash &&
+        proposal.promotionEvidenceHash !== promotion.proposalHash
+      ) {
+        return false;
+      }
+
+      const nextTier: PromotionTier = decision === "promote" ? "permanent" : "scoped";
+      if (proposal.status !== "accepted" && (!proposal.validated || proposal.status !== "validated")) {
+        return false;
+      }
+
+      const now = new Date().toISOString();
+      const firstAccept = proposal.status !== "accepted";
+      proposal.status = "accepted";
+      proposal.appliedAt = proposal.appliedAt ?? now;
+      proposal.promotionTier =
+        proposal.promotionTier === "permanent" ? "permanent" : nextTier;
+      proposal.promotionDecision = decision;
+      proposal.promotionEvidenceHash = promotion.proposalHash;
+      writeJsonArray(paths.proposals, proposals);
+
+      const applied = readJsonArray<ImprovementProposal>(paths.applied);
+      const idx = applied.findIndex((entry) => entry.id === proposal.id);
+      if (idx >= 0) applied[idx] = proposal;
+      else applied.push(proposal);
+      writeJsonArray(paths.applied, applied);
+
+      if (firstAccept || proposal.promotionTier === "permanent") {
+        appendMetaLog(paths.proposalLog, {
+          at: now,
+          action: "accept",
+          proposalId: proposal.id,
+          domain: proposal.domain,
+          promotionTier: proposal.promotionTier,
+          promotionDecision: decision,
+          verificationTokens: proposal.verificationTokens,
+        });
+      }
+      return true;
+    }
+
     if (proposal.status === "accepted") return true;
     if (!proposal.validated || proposal.status !== "validated") return false;
 
     proposal.status = "accepted";
     proposal.appliedAt = new Date().toISOString();
+    proposal.promotionTier = proposal.promotionTier ?? "scoped";
+    proposal.promotionDecision = proposal.promotionDecision ?? "scoped";
     writeJsonArray(paths.proposals, proposals);
 
     const applied = readJsonArray<ImprovementProposal>(paths.applied);
@@ -600,6 +747,7 @@ export function acceptProposal(
       action: "accept",
       proposalId: proposal.id,
       domain: proposal.domain,
+      promotionTier: proposal.promotionTier,
     });
     return true;
   });
@@ -750,7 +898,13 @@ function reconcileProposals(
  * the real evidence, and so the store shrinks back to one proposal per rule
  * instead of growing without bound.
  */
-export function reviewProposals(home: string = runtimeHome()): {
+export function reviewProposals(
+  home: string = runtimeHome(),
+  options?: {
+    promotionByProposalId?: Record<string, PromotionEvidence>;
+    defaultPromotion?: PromotionEvidence;
+  },
+): {
   validated: string[];
   accepted: string[];
   expired: number;
@@ -772,9 +926,16 @@ export function reviewProposals(home: string = runtimeHome()): {
     // An already validated survivor can advance without another validation.
     if (candidate.status === "proposed" && !validateProposal(candidate.id, home)) continue;
     if (candidate.status === "proposed") validated.push(candidate.id);
-    if (acceptProposal(candidate.id, home)) accepted.push(candidate.id);
+    const promotion =
+      options?.promotionByProposalId?.[candidate.id] ?? options?.defaultPromotion;
+    if (acceptProposal(candidate.id, home, promotion)) accepted.push(candidate.id);
   }
   return { validated, accepted, expired: pending.expired };
+}
+
+/** Read durable accepted proposals (including promotionTier and verificationTokens). */
+export function listAppliedProposals(home: string = runtimeHome()): ImprovementProposal[] {
+  return readJsonArray<ImprovementProposal>(metaPaths(home).applied);
 }
 
 /**

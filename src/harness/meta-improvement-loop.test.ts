@@ -13,9 +13,12 @@ import { join } from "node:path";
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import { learnedGuidanceSection } from "./integration.ts";
 import {
+	acceptProposal,
 	analyzePatterns,
 	acceptedImprovementsForInjection,
+	evaluatePromotion,
 	generateProposals,
+	listAppliedProposals,
 	recordEpisode,
 	reviewProposals,
 	validateProposal,
@@ -306,4 +309,128 @@ test("two accepted entries for one rule reconcile to the earliest", () => {
 	const identities = after.map((p) => `${p.domain}:${p.improvement.content}`);
 	expect(new Set(identities).size).toBe(after.length);
 	expect(acceptedImprovementsForInjection(h)).toHaveLength(after.length);
+});
+
+test("CLS-RSI: evaluatePromotion and acceptProposal prevent unverified permanent promotion and reject regressions", () => {
+	expect(
+		evaluatePromotion({
+			proposalHash: "",
+			baselineHash: "base-1",
+			fixed: 2,
+			negativeFlips: 0,
+			verificationTokens: 100,
+		}),
+	).toBe("needs_data");
+	expect(
+		evaluatePromotion({
+			proposalHash: "prop-1",
+			baselineHash: "base-1",
+			fixed: 3,
+			negativeFlips: 0,
+			verificationTokens: 250,
+		}),
+	).toBe("scoped");
+	expect(
+		evaluatePromotion({
+			proposalHash: "prop-1",
+			baselineHash: "base-1",
+			fixed: 3,
+			negativeFlips: 0,
+			heldOutDelta: -0.01,
+			noiseFloor: 0.02,
+			verificationTokens: 400,
+		}),
+	).toBe("promote");
+	expect(
+		evaluatePromotion({
+			proposalHash: "prop-1",
+			baselineHash: "base-1",
+			fixed: 3,
+			negativeFlips: 0,
+			heldOutDelta: -0.05,
+			noiseFloor: 0.02,
+			verificationTokens: 400,
+		}),
+	).toBe("reject");
+	expect(
+		evaluatePromotion({
+			proposalHash: "prop-1",
+			baselineHash: "base-1",
+			fixed: 1,
+			negativeFlips: 2,
+			verificationTokens: 150,
+		}),
+	).toBe("reject");
+
+	// Without Sleep held-out evidence, reviewProposals only grants "scoped" (zero unverified permanent promotions)
+	const h = home();
+	for (let i = 1; i <= 3; i++) {
+		recordEpisode(failedEpisode(`cls-a-${i}`), h);
+		recordEpisode(
+			{
+				...failedEpisode(`cls-b-${i}`),
+				toolTrace: [
+					{
+						sequence: 1,
+						name: "Bash",
+						inputHash: "ib",
+						resultHash: "rb",
+						isError: true,
+						durationMs: 1,
+					},
+				],
+			},
+			h,
+		);
+	}
+	const generated = generateProposals(h);
+	expect(generated.length).toBeGreaterThanOrEqual(2);
+	const wakeReview = reviewProposals(h);
+	expect(wakeReview.accepted.length).toBe(generated.length);
+	const appliedWake = listAppliedProposals(h);
+	expect(appliedWake.every((p) => p.promotionTier === "scoped")).toBe(true);
+
+	// Regressing candidate is rejected even after prior scoped acceptance
+	const [first, second] = appliedWake;
+	expect(first).toBeDefined();
+	expect(second).toBeDefined();
+	expect(
+		acceptProposal(first!.id, h, {
+			proposalHash: "prop-v1",
+			baselineHash: "base-v1",
+			fixed: 4,
+			negativeFlips: 0,
+			heldOutDelta: 0.05,
+			noiseFloor: 0.01,
+			verificationTokens: 600,
+		}),
+	).toBe(true);
+	// Different proposal version hash cannot reuse first version's upgrade
+	expect(
+		acceptProposal(first!.id, h, {
+			proposalHash: "prop-v2",
+			baselineHash: "base-v1",
+			fixed: 4,
+			negativeFlips: 0,
+			heldOutDelta: 0.05,
+			verificationTokens: 50,
+		}),
+	).toBe(false);
+	// Sleep regression rolls back second proposal
+	expect(
+		acceptProposal(second!.id, h, {
+			proposalHash: "prop-second",
+			baselineHash: "base-v1",
+			fixed: 2,
+			negativeFlips: 1,
+			heldOutDelta: -0.1,
+			noiseFloor: 0.01,
+			verificationTokens: 320,
+		}),
+	).toBe(false);
+
+	const finalApplied = listAppliedProposals(h);
+	expect(finalApplied.find((p) => p.id === first!.id)?.promotionTier).toBe("permanent");
+	expect(finalApplied.find((p) => p.id === first!.id)?.verificationTokens).toBe(600);
+	expect(finalApplied.some((p) => p.id === second!.id)).toBe(false);
 });

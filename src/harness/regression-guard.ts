@@ -68,15 +68,40 @@ export function runHoldoutTests(options: {
 
   const tests: HoldoutTest[] = [];
 
-  // Check 1: holdout episodes should still pass their verification checks
+  // Check 1: holdout episodes must have non-empty verification checks and no failed/inconclusive required checks
   for (const episode of holdoutEpisodes) {
-    const failedChecks = episode.checks.filter((c) => c.status === "failed" && c.required);
-    if (failedChecks.length > 0) {
+    if (episode.checks.length === 0) {
       tests.push({
         id: `holdout:${episode.episodeId}`,
-        description: `Episode ${episode.episodeId} has failed required checks`,
+        description: `Episode ${episode.episodeId} has no verification checks`,
         passed: false,
-        regression: `Failed checks: ${failedChecks.map((c) => c.name).join(", ")}`,
+        regression: "Holdout episode recorded no verification checks",
+      });
+      continue;
+    }
+    if (episode.outcome === "FAILED" || episode.outcome === "BLOCKED") {
+      tests.push({
+        id: `holdout:${episode.episodeId}`,
+        description: `Episode ${episode.episodeId} ended with ${episode.outcome}`,
+        passed: false,
+        regression: `Holdout episode outcome was ${episode.outcome}`,
+      });
+      continue;
+    }
+    const nonPassingRequired = episode.checks.filter((c) => c.required && c.status !== "passed");
+    if (nonPassingRequired.length > 0) {
+      tests.push({
+        id: `holdout:${episode.episodeId}`,
+        description: `Episode ${episode.episodeId} has non-passing required checks`,
+        passed: false,
+        regression: `Non-passing required checks: ${nonPassingRequired.map((c) => `${c.name} (${c.status})`).join(", ")}`,
+      });
+    } else if (!episode.checks.some((c) => c.status === "passed")) {
+      tests.push({
+        id: `holdout:${episode.episodeId}`,
+        description: `Episode ${episode.episodeId} has no passing verification checks`,
+        passed: false,
+        regression: "No passed verification checks recorded for holdout episode",
       });
     } else {
       tests.push({
@@ -87,15 +112,15 @@ export function runHoldoutTests(options: {
     }
   }
 
-  // Check 2: holdout checks should still pass
+  // Check 2: holdout checks should still pass (required non-passing checks never count as PASS)
   if (holdoutChecks) {
     for (const check of holdoutChecks) {
-      if (check.status === "failed" && check.required) {
+      if (check.required && check.status !== "passed") {
         tests.push({
           id: `holdout-check:${check.name}`,
-          description: `Holdout check "${check.name}" failed`,
+          description: `Holdout check "${check.name}" ${check.status}`,
           passed: false,
-          regression: `Check regressed: ${check.name}`,
+          regression: `Check ${check.status}: ${check.name}`,
         });
       } else {
         tests.push({

@@ -7,7 +7,13 @@
 // complements the existing toolset-tag matching in auto-lesson.ts (GAP C).
 // Deterministic and cheap — no network, no model, no flakiness.
 
-import { lessonRollingRatio, ROLLING_HARMFUL_RATIO, type AgentLessonRecord } from "./auto-lesson.ts";
+import {
+	LESSON_TRIAL_MIN_EVIDENCE,
+	lessonHasCheckableClaim,
+	lessonRollingRatio,
+	ROLLING_HARMFUL_RATIO,
+	type AgentLessonRecord,
+} from "./auto-lesson.ts";
 
 // Preserve the exact compound symbol AND its words. Split before case folding:
 // XMLHttpParser -> xml, http, parser; auth_gateway -> auth, gateway.
@@ -48,12 +54,66 @@ export function normalizeTokens(text: string): Set<string> {
 	return new Set([...identifierTokens(text, 2)].filter((token) => !STOPWORDS.has(token)));
 }
 
+export interface LessonContext {
+	cwdDigest?: string;
+	toolSchemaDigest?: string;
+	requiredChecks?: readonly string[];
+}
+
+/**
+ * Unverified "do" lessons earn a scoped trial slot once backed by independent
+ * VERIFIED episodes with checkable claims and required checks. Repeated "avoid"
+ * failures never unlock trial admission.
+ */
+export function isLessonTrialEligible(lesson: AgentLessonRecord): boolean {
+	if (lesson.kind !== "do") return false;
+	if (lesson.provenance?.outcome !== "VERIFIED") return false;
+	if (lesson.failureCount > 0) return false;
+	const app = lesson.applicability;
+	if (!app?.cwdDigest) return false;
+	if ((app.supportingEpisodeIds?.length ?? 0) < LESSON_TRIAL_MIN_EVIDENCE) return false;
+	const reqChecks =
+		app.requiredChecks.length > 0 ? app.requiredChecks : (lesson.provenance.checks ?? []);
+	if (reqChecks.length === 0) return false;
+	return lessonHasCheckableClaim(lesson.description) || lessonHasCheckableClaim(lesson.body);
+}
+
+/** Enforce repository and tool-schema boundaries when applicability scope exists. */
+export function isLessonApplicable(lesson: AgentLessonRecord, context?: LessonContext): boolean {
+	if (!context) return true;
+	const app = lesson.applicability;
+	if (!app) return true;
+	if (app.cwdDigest && context.cwdDigest && app.cwdDigest !== context.cwdDigest) {
+		return false;
+	}
+	if (
+		app.toolSchemaDigest &&
+		context.toolSchemaDigest &&
+		app.toolSchemaDigest !== context.toolSchemaDigest
+	) {
+		return false;
+	}
+	if (
+		context.requiredChecks &&
+		context.requiredChecks.length > 0 &&
+		app.requiredChecks.length > 0
+	) {
+		const available = new Set(context.requiredChecks.map((check) => check.toLowerCase()));
+		if (!app.requiredChecks.every((check) => available.has(check.toLowerCase()))) return false;
+	}
+	return true;
+}
+
 /** Only lessons safe enough for direct worker-prompt injection. */
-export function injectableLessons(lessons: AgentLessonRecord[]): AgentLessonRecord[] {
+export function injectableLessons(
+	lessons: AgentLessonRecord[],
+	context?: LessonContext,
+): AgentLessonRecord[] {
 	return lessons.filter((lesson) => {
-		if (!lesson.verified) return false;
+		if (!lesson.verified && !isLessonTrialEligible(lesson)) return false;
 		const rolling = lessonRollingRatio(lesson);
-		return rolling === null || rolling > ROLLING_HARMFUL_RATIO;
+		if (rolling !== null && rolling <= ROLLING_HARMFUL_RATIO) return false;
+		return isLessonApplicable(lesson, context);
 	});
 }
 

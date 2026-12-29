@@ -107,3 +107,38 @@ test("fresh-context critic treats several tags from one prefix as narrow", () =>
 	const broad = freshContextCritic({ lesson: lesson({ tags: ["tool:Read", "check:verify"] }), otherEpisodes: [] });
 	expect(broad.overfitted).toBe(false);
 });
+
+test("regression gate rejects empty checks and inconclusive required holdout checks", () => {
+	const emptyChecksEpisode: EpisodeOutcome = {
+		...episode("holdout-empty", false),
+		checks: [],
+	};
+	const emptyRes = regressionGate({
+		lesson: lesson(),
+		holdoutEpisodes: [emptyChecksEpisode],
+		otherEpisodes: [],
+	});
+	expect(emptyRes.verdict).toBe("REJECT");
+	expect(emptyRes.holdout?.verdict).toBe("FAIL");
+
+	const inconclusiveEpisode: EpisodeOutcome = {
+		...episode("holdout-inconclusive", false),
+		checks: [{ name: "verify", status: "inconclusive", required: true, durationMs: 1 }],
+	};
+	const inconclusiveRes = regressionGate({
+		lesson: lesson(),
+		holdoutEpisodes: [inconclusiveEpisode],
+		otherEpisodes: [],
+	});
+	expect(inconclusiveRes.verdict).toBe("REJECT");
+	expect(inconclusiveRes.holdout?.verdict).toBe("FAIL");
+
+	const inconclusiveCheckRes = regressionGate({
+		lesson: lesson(),
+		holdoutEpisodes: [episode("holdout-pass")],
+		holdoutChecks: [{ name: "canary", status: "inconclusive", required: true, durationMs: 1 }],
+		otherEpisodes: [],
+	});
+	expect(inconclusiveCheckRes.verdict).toBe("REJECT");
+	expect(inconclusiveCheckRes.holdout?.verdict).toBe("FAIL");
+});

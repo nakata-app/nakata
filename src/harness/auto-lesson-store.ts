@@ -20,6 +20,33 @@ import { primeJsonRecordsCache, readJsonRecordsCached, type RecordCache } from "
 
 export type LessonKind = "do" | "avoid";
 
+export interface LessonApplicability {
+	cwdDigest: string;
+	triggerTokens: string[];
+	requiredChecks: string[];
+	toolSchemaDigest?: string;
+	supportingEpisodeIds: string[];
+}
+
+export const LESSON_TRIAL_MIN_EVIDENCE = 2;
+
+export function normalizeSupportingEpisodeIds(
+	ids: readonly string[] | undefined,
+	fallbackId?: string,
+): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const source = ids && ids.length > 0 ? ids : fallbackId ? [fallbackId] : [];
+	for (const raw of source) {
+		if (typeof raw !== "string") continue;
+		const clean = redactLessonText(raw).trim();
+		if (!clean || seen.has(clean)) continue;
+		seen.add(clean);
+		out.push(clean);
+	}
+	return out;
+}
+
 export interface LessonProvenance {
 	episodeId: string;
 	outcome: EpisodeOutcome["outcome"];
@@ -51,6 +78,8 @@ export interface AgentLessonRecord {
 	/** Number of system-prompt injections observed for this lesson (GAP F). */
 	injectionCount: number;
 	lastInjectedAt: string | null;
+	/** Scope & multi-episode support for safe trial admission before verification. */
+	applicability?: LessonApplicability;
 }
 
 export interface LessonPaths {
@@ -156,6 +185,26 @@ function appendTelemetry(paths: LessonPaths, entry: Record<string, unknown>): vo
 
 function parseRecord(text: string): AgentLessonRecord {
 	const raw = JSON.parse(text) as Partial<AgentLessonRecord>;
+	const rawApp = raw.applicability;
+	const applicability: LessonApplicability | undefined =
+		rawApp && typeof rawApp === "object"
+			? {
+					cwdDigest: typeof rawApp.cwdDigest === "string" ? rawApp.cwdDigest : "",
+					triggerTokens: Array.isArray(rawApp.triggerTokens)
+						? rawApp.triggerTokens.filter((t): t is string => typeof t === "string")
+						: [],
+					requiredChecks: Array.isArray(rawApp.requiredChecks)
+						? rawApp.requiredChecks.filter((c): c is string => typeof c === "string")
+						: [],
+					...(typeof rawApp.toolSchemaDigest === "string" && rawApp.toolSchemaDigest
+						? { toolSchemaDigest: rawApp.toolSchemaDigest }
+						: {}),
+					supportingEpisodeIds: normalizeSupportingEpisodeIds(
+						rawApp.supportingEpisodeIds,
+						raw.provenance?.episodeId,
+					),
+				}
+			: undefined;
 	return {
 		...raw,
 		recentUses: raw.recentUses ?? [],
@@ -164,6 +213,7 @@ function parseRecord(text: string): AgentLessonRecord {
 		verified: raw.verified ?? false,
 		injectionCount: raw.injectionCount ?? 0,
 		lastInjectedAt: raw.lastInjectedAt ?? null,
+		...(applicability ? { applicability } : {}),
 	} as AgentLessonRecord;
 }
 
@@ -211,23 +261,91 @@ export function createAgentLesson(options: {
 	body: string;
 	provenance: LessonProvenance;
 	tags?: string[];
+	applicability?: LessonApplicability;
 }): { created: boolean; record: AgentLessonRecord; strengthened: boolean } {
 	const home = options.home ?? runtimeHome();
-	const name = safeLessonName(options.name);
+	let targetName = safeLessonName(options.name);
 	const paths = lessonLearningPaths(home);
 	return withLessonLock(paths, () => {
 		ensureLessonPaths(paths);
-		const metadata = lessonRecordPath(paths, name);
+		let metadata = lessonRecordPath(paths, targetName);
 		const now = new Date().toISOString();
 
 		if (existsSync(metadata)) {
-			const record = readRecord(metadata);
-			appendTelemetry(paths, { at: now, name, action: "strengthen" });
-			return { created: false, record, strengthened: true };
+			const existing = readRecord(metadata);
+			const existingCwd = existing.applicability?.cwdDigest;
+			const incomingCwd = options.applicability?.cwdDigest;
+			if (existingCwd && incomingCwd && existingCwd !== incomingCwd) {
+				targetName = safeLessonName(`${targetName}-${incomingCwd.slice(0, 8)}`.slice(0, 64));
+				assertLessonPathsSafe(paths, targetName);
+				metadata = lessonRecordPath(paths, targetName);
+			}
 		}
 
+		if (existsSync(metadata)) {
+			const record = readRecord(metadata);
+			const incomingIds = normalizeSupportingEpisodeIds(
+				options.applicability?.supportingEpisodeIds,
+				options.provenance?.episodeId,
+			);
+			const existingIds = normalizeSupportingEpisodeIds(
+				record.applicability?.supportingEpisodeIds,
+				record.provenance?.episodeId,
+			);
+			const addedIds = incomingIds.filter((id) => !existingIds.includes(id));
+
+			if (incomingIds.length > 0 && addedIds.length === 0) {
+				return { created: false, record, strengthened: false };
+			}
+
+			let updatedRecord = record;
+			if (options.applicability || record.applicability || addedIds.length > 0) {
+				const mergedIds = [...existingIds, ...addedIds];
+				const mergedTriggers = [
+					...new Set([
+						...(record.applicability?.triggerTokens ?? []),
+						...(options.applicability?.triggerTokens ?? []),
+					]),
+				];
+				const mergedChecks = [
+					...new Set([
+						...(record.applicability?.requiredChecks ?? []),
+						...(options.applicability?.requiredChecks ?? []),
+					]),
+				];
+				const cwdDigest =
+					record.applicability?.cwdDigest || options.applicability?.cwdDigest || "";
+				const toolSchemaDigest =
+					record.applicability?.toolSchemaDigest ?? options.applicability?.toolSchemaDigest;
+				updatedRecord = {
+					...record,
+					tags: [...new Set([...record.tags, ...(options.tags ?? [])])],
+					applicability: {
+						cwdDigest,
+						triggerTokens: mergedTriggers,
+						requiredChecks: mergedChecks,
+						...(toolSchemaDigest ? { toolSchemaDigest } : {}),
+						supportingEpisodeIds: mergedIds,
+					},
+				};
+				writeLessonRecord(paths, updatedRecord);
+			}
+			appendTelemetry(paths, { at: now, name: targetName, action: "strengthen" });
+			return { created: false, record: updatedRecord, strengthened: true };
+		}
+
+		const normalizedApp = options.applicability
+			? {
+					...options.applicability,
+					supportingEpisodeIds: normalizeSupportingEpisodeIds(
+						options.applicability.supportingEpisodeIds,
+						options.provenance?.episodeId,
+					),
+				}
+			: undefined;
+
 		const record: AgentLessonRecord = {
-			name,
+			name: targetName,
 			kind: options.kind,
 			description: redactLessonText(options.description).trim() || "Learned lesson",
 			body: redactLessonText(options.body).trim(),
@@ -242,9 +360,10 @@ export function createAgentLesson(options: {
 			verified: false,
 			injectionCount: 0,
 			lastInjectedAt: null,
+			...(normalizedApp ? { applicability: normalizedApp } : {}),
 		};
 		writeLessonRecord(paths, record);
-		appendTelemetry(paths, { at: now, name, action: "create", kind: record.kind });
+		appendTelemetry(paths, { at: now, name: targetName, action: "create", kind: record.kind });
 		return { created: true, record, strengthened: false };
 	});
 }

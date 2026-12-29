@@ -198,7 +198,7 @@ describe("GEN-040 ephemeral leakage and evidence tail (4/4; q_leak=0)", () => {
 		const fetchImpl: FetchLike = async (url, init) => {
 			if (String(url).endsWith("/retrieve")) return new Response('{"results":[]}', { status: 200 });
 			payload = JSON.parse(String(init?.body));
-			return new Response("{}", { status: 200 });
+			return new Response(JSON.stringify({ ok: true, ids: [1], stored: 1 }), { status: 200 });
 		};
 		const prev = process.env.NAKATA_MEMORY_SEMANTIC_FACTS;
 		process.env.NAKATA_MEMORY_SEMANTIC_FACTS = "1";

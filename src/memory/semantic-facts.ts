@@ -6,7 +6,7 @@ import { smallFastModel } from "../provider/index.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { profileMemoryNamespace } from "../profile/runtime.ts";
 import { memoryEvidenceScore, type FetchLike, type RetrievedMemoryMeta } from "./mnemonics-turn.ts";
-import { sanitizeEphemeralLeakage } from "./mnemonics-writeback.ts";
+import { parseIngestReceipt, sanitizeEphemeralLeakage } from "./mnemonics-writeback.ts";
 
 const MAX_USER_CHARS = 2_000;
 const MAX_ASSISTANT_CHARS = 4_000;
@@ -556,7 +556,12 @@ async function postFact(
 			}),
 			signal: controller.signal,
 		});
-		return response.ok;
+		if (!response.ok) return false;
+		try {
+			return parseIngestReceipt(await response.json()).stored;
+		} catch {
+			return false;
+		}
 	} finally {
 		clearTimeout(timer);
 		options.signal?.removeEventListener("abort", onAbort);

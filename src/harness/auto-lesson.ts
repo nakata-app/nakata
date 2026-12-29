@@ -19,9 +19,12 @@ import {
 import {
 	type AgentLessonRecord,
 	DEFAULT_MAX_ACTIVE_LESSONS,
+	LESSON_TRIAL_MIN_EVIDENCE,
+	type LessonApplicability,
 	type LessonKind,
 	type LessonPaths,
 	type LessonProvenance,
+	normalizeSupportingEpisodeIds,
 	ROLLING_HARMFUL_RATIO,
 	ROLLING_MIN_USES,
 	ROLLING_WINDOW,
@@ -52,6 +55,7 @@ import {
 
 export {
 	DEFAULT_MAX_ACTIVE_LESSONS,
+	LESSON_TRIAL_MIN_EVIDENCE,
 	ROLLING_HARMFUL_RATIO,
 	ROLLING_MIN_USES,
 	ROLLING_WINDOW,
@@ -68,12 +72,14 @@ export {
 	lessonRollingRatio,
 	listAgentLessons,
 	listAgentLessonsReadOnly,
+	normalizeSupportingEpisodeIds,
 	primeAgentLessonsReadOnly,
 	recordLessonInjection,
 	recordLessonUse,
 	setLastInjectedLessons,
 	verifyLesson,
 	type AgentLessonRecord,
+	type LessonApplicability,
 	type LessonKind,
 	type LessonPaths,
 	type LessonProvenance,
@@ -130,17 +136,22 @@ function consolidateLessonsUnlocked(
 		if (lessons.length === 0) return { merged, archived, kept: 0 };
 		ensureLessonPaths(paths);
 
-		// 1) Merge duplicates by normalized description.
+		// 1) Merge duplicates by normalized description + repository/schema scope.
 		const byKey = new Map<string, AgentLessonRecord>();
 		const order: string[] = [];
 		for (const lesson of lessons) {
-			const key = lesson.description.trim().toLowerCase();
+			const key = `${lesson.description.trim().toLowerCase()}::${lesson.applicability?.cwdDigest ?? ""}::${lesson.applicability?.toolSchemaDigest ?? ""}`;
 			const existing = byKey.get(key);
 			if (!existing) {
 				byKey.set(key, lesson);
 				order.push(key);
 				continue;
 			}
+			const existingApp = existing.applicability ?? lesson.applicability;
+			const mergedSupporting = normalizeSupportingEpisodeIds([
+				...(existing.applicability?.supportingEpisodeIds ?? []),
+				...(lesson.applicability?.supportingEpisodeIds ?? []),
+			]);
 			const mergedRecord: AgentLessonRecord = {
 				...existing,
 				name: existing.name,
@@ -165,6 +176,26 @@ function consolidateLessonsUnlocked(
 							: lesson.lastInjectedAt
 						: (existing.lastInjectedAt ?? lesson.lastInjectedAt),
 				verified: false,
+				...(existingApp
+					? {
+							applicability: {
+								...existingApp,
+								triggerTokens: [
+									...new Set([
+										...(existing.applicability?.triggerTokens ?? []),
+										...(lesson.applicability?.triggerTokens ?? []),
+									]),
+								],
+								requiredChecks: [
+									...new Set([
+										...(existing.applicability?.requiredChecks ?? []),
+										...(lesson.applicability?.requiredChecks ?? []),
+									]),
+								],
+								supportingEpisodeIds: mergedSupporting,
+							},
+						}
+					: {}),
 			};
 			byKey.set(key, verifyLesson(mergedRecord));
 			merged.push(lesson.name);

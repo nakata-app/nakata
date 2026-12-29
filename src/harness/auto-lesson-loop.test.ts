@@ -797,5 +797,44 @@ describe("lessonUtilityScore & capacity pruning (arXiv:2610.34938)", () => {
       rmSync(staleHome, { recursive: true, force: true });
     }
   });
+
+  test("consolidateLessons keeps same-description lessons isolated across repos", () => {
+    const repoHome = mkdtempSync(join(tmpdir(), "repo-scope-"));
+    try {
+      createAgentLesson({
+        home: repoHome,
+        name: "shared-lesson",
+        kind: "do",
+        description: "Run bun test before committing",
+        body: "Run bun test in repo A",
+        provenance: { episodeId: "ep-a", outcome: "VERIFIED", checks: ["bun test"], failedTools: [] },
+        applicability: {
+          cwdDigest: "digest-repo-a",
+          triggerTokens: ["test"],
+          requiredChecks: ["bun test"],
+          supportingEpisodeIds: ["ep-a"],
+        },
+      });
+      createAgentLesson({
+        home: repoHome,
+        name: "shared-lesson",
+        kind: "do",
+        description: "Run bun test before committing",
+        body: "Run bun test in repo B",
+        provenance: { episodeId: "ep-b", outcome: "VERIFIED", checks: ["bun test"], failedTools: [] },
+        applicability: {
+          cwdDigest: "digest-repo-b",
+          triggerTokens: ["test"],
+          requiredChecks: ["bun test"],
+          supportingEpisodeIds: ["ep-b"],
+        },
+      });
+      const res = consolidateLessons(repoHome);
+      expect(res.merged).toEqual([]);
+      expect(listAgentLessons(repoHome)).toHaveLength(2);
+    } finally {
+      rmSync(repoHome, { recursive: true, force: true });
+    }
+  });
 });
 

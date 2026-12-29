@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import {
 	createAgentLesson,
+	type LessonApplicability,
 	type LessonKind,
 	type LessonProvenance,
+	normalizeSupportingEpisodeIds,
 	redactLessonText,
 } from "./auto-lesson-store.ts";
 
@@ -171,6 +173,7 @@ export function deriveLessonFromEpisode(
 	body: string;
 	provenance: LessonProvenance;
 	tags: string[];
+	applicability?: LessonApplicability;
 } | null {
 	const sig = summarizeEpisodeSignals(episode);
 	const task = redactLessonText(taskContext ?? "").trim().slice(0, 240);
@@ -182,6 +185,9 @@ export function deriveLessonFromEpisode(
 
 	const repoAttestation =
 		episode.repository?.initialHead ?? episode.repository?.attestation ?? undefined;
+	const cwdDigest = episode.repository?.cwdDigest?.trim() ?? "";
+	const toolSchemaDigest = episode.hashes?.toolSchema?.trim() || undefined;
+	const supportingEpisodeIds = normalizeSupportingEpisodeIds(undefined, episode.episodeId);
 	const provenanceBase = {
 		episodeId: episode.episodeId,
 		outcome: episode.outcome,
@@ -192,6 +198,9 @@ export function deriveLessonFromEpisode(
 	if (episode.outcome === "VERIFIED") {
 		if (episode.mutations.length === 0) return null;
 		if (task && !sig.passedCheckRecords.some((check) => check.required)) return null;
+		const requiredChecks = [
+			...new Set(sig.passedCheckRecords.filter((check) => check.required).map((check) => check.name)),
+		];
 		const baseFailureTags = [
 			...sig.failedTools.map((t) => `tool:${t}`),
 			...sig.failedChecks.map((c) => `check:${c}`),
@@ -199,6 +208,9 @@ export function deriveLessonFromEpisode(
 		const doTags = [...new Set([...baseFailureTags, ...sig.positiveTags, ...taskTags])];
 		const mutationLines = episode.mutations.map((m) => `${m.path} (${m.kind})`);
 		const bodyLines = [
+			...(requiredChecks.length
+				? [`Preconditions: matching repo scope; required checks: ${requiredChecks.join("; ")}.`]
+				: []),
 			...(task ? [`Task context: ${task}.`] : []),
 			"Repeat this verified sequence as a starting point, then inspect the current repository before acting.",
 			mutationLines.length
@@ -209,11 +221,21 @@ export function deriveLessonFromEpisode(
 				: "Repeat the repository's applicable checks before claiming completion.",
 			"Never treat this lesson as permission to skip normal review, permissions, or verification.",
 		];
+		const triggerTokens = [
+			...new Set(
+				[
+					...taskTags.map((t) => t.replace(/^topic:/, "")),
+					...requiredChecks.map((c) => c.toLowerCase()),
+				].filter(Boolean),
+			),
+		];
 		return {
 			name: `verified-do-${
 				task
 					? stableSuffix({
 							task,
+							cwdDigest,
+							toolSchemaDigest: toolSchemaDigest ?? "",
 							mutations: episode.mutations.map((m) => m.path).sort(),
 							passedChecks: [...sig.passedChecks].sort(),
 						})
@@ -229,6 +251,13 @@ export function deriveLessonFromEpisode(
 				...provenanceBase,
 				checks: sig.passedChecks,
 				failedTools: [],
+			},
+			applicability: {
+				cwdDigest,
+				triggerTokens,
+				requiredChecks,
+				...(toolSchemaDigest ? { toolSchemaDigest } : {}),
+				supportingEpisodeIds,
 			},
 		};
 	}
@@ -261,6 +290,8 @@ export function deriveLessonFromEpisode(
 			task
 				? stableSuffix({
 						task,
+						cwdDigest,
+						toolSchemaDigest: toolSchemaDigest ?? "",
 						failedTools: [...sig.failedTools].sort(),
 						failedChecks: [...sig.failedChecks].sort(),
 						stopClass: sig.stopClass,
@@ -277,6 +308,13 @@ export function deriveLessonFromEpisode(
 			...provenanceBase,
 			checks: sig.failedChecks,
 			failedTools: sig.failedTools,
+		},
+		applicability: {
+			cwdDigest,
+			triggerTokens: [...new Set(taskTags.map((t) => t.replace(/^topic:/, "")).filter(Boolean))],
+			requiredChecks: [...new Set(sig.failedChecks)],
+			...(toolSchemaDigest ? { toolSchemaDigest } : {}),
+			supportingEpisodeIds,
 		},
 	};
 }
