@@ -46,73 +46,96 @@ test("wireDirectors installs every director dispatcher on the context", () => {
 	}
 });
 
-test("Zeus progress reaches the listener tagged with source zeus", async () => {
-	const events: Array<ZeusProgressEvent & { source?: string }> = [];
-	const { ctx, cleanup } = wire((event) => events.push(event));
-	try {
-		await ctx.dispatchZeus!([{ type: "reader", task: "read src/a.ts" }]);
-		expect(events.length).toBeGreaterThan(0);
-		expect(events.every((event) => event.source === "zeus")).toBe(true);
-	} finally {
-		cleanup();
+const WORKER_ENV_KEYS = [
+	"NAKATA_ZEUS_MODEL",
+	"SVELKA_ZEUS_MODEL",
+	"NAKATA_SMALL_FAST_MODEL",
+	"SVELKA_SMALL_FAST_MODEL",
+	"NAKATA_FLEET_ROUTER_MODEL",
+	"SVELKA_FLEET_ROUTER_MODEL",
+] as const;
+
+async function withIsolatedWorkerEnv<T>(fn: () => Promise<T>): Promise<T> {
+	const saved = new Map<string, string | undefined>();
+	for (const k of WORKER_ENV_KEYS) {
+		saved.set(k, process.env[k]);
+		delete process.env[k];
 	}
+	try {
+		return await fn();
+	} finally {
+		for (const [k, v] of saved) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
+}
+
+test("Zeus progress reaches the listener tagged with source zeus", async () => {
+	await withIsolatedWorkerEnv(async () => {
+		const events: Array<ZeusProgressEvent & { source?: string }> = [];
+		const { ctx, cleanup } = wire((event) => events.push(event));
+		try {
+			await ctx.dispatchZeus!([{ type: "reader", task: "read src/a.ts" }]);
+			expect(events.length).toBeGreaterThan(0);
+			expect(events.every((event) => event.source === "zeus")).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
 });
 
 test("background Zeus progress is tagged with source zeus too", async () => {
-	const events: Array<ZeusProgressEvent & { source?: string }> = [];
-	const { ctx, cleanup } = wire((event) => events.push(event));
-	try {
-		const { sessionId } = ctx.dispatchZeusBackground!([{ type: "reader", task: "read src/a.ts" }]);
-		await ctx.joinZeus!(sessionId);
-		expect(events.length).toBeGreaterThan(0);
-		expect(events.every((event) => event.source === "zeus")).toBe(true);
-	} finally {
-		cleanup();
-	}
+	await withIsolatedWorkerEnv(async () => {
+		const events: Array<ZeusProgressEvent & { source?: string }> = [];
+		const { ctx, cleanup } = wire((event) => events.push(event));
+		try {
+			const { sessionId } = ctx.dispatchZeusBackground!([{ type: "reader", task: "read src/a.ts" }]);
+			await ctx.joinZeus!(sessionId);
+			expect(events.length).toBeGreaterThan(0);
+			expect(events.every((event) => event.source === "zeus")).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
 });
 
 test("wireDirectors routes Nest and Fleet workers to zeusWorkerModel instead of the flagship main model", async () => {
-	const seenModels: string[] = [];
-	const trackingProvider: LLMProvider = {
-		type: "openai",
-		model: "gpt-6-astra",
-		async *complete(req: { model: string }) {
-			seenModels.push(req.model);
-			yield { type: "text", content: "worker done" };
-			yield { type: "done", stopReason: "stop" };
-		},
-		async completeSync() { return ""; },
-		async healthCheck() { return true; },
-		async listModels() { return ["gpt-6-astra", "gpt-6-luna"]; },
-	} as unknown as LLMProvider;
-
-	const prevZeus = process.env.SVELKA_ZEUS_MODEL;
-	const prevSmall = process.env.SVELKA_SMALL_FAST_MODEL;
-	const cwd = mkdtempSync(join(tmpdir(), "nakata-wire-nest-"));
-	delete process.env.SVELKA_ZEUS_MODEL;
-	delete process.env.SVELKA_SMALL_FAST_MODEL;
-	try {
-		const ctx = { cwd, env: {}, readFileState: new Map() } as ToolContext;
-		wireDirectors({
-			ctx,
-			provider: trackingProvider,
+	await withIsolatedWorkerEnv(async () => {
+		const seenModels: string[] = [];
+		const trackingProvider: LLMProvider = {
+			type: "openai",
 			model: "gpt-6-astra",
-			maxTokens: 100,
-			registry: buildRegistry(),
-			permission: undefined,
-			hooks: undefined,
-			signal: undefined,
-		});
-		await ctx.dispatchNest!([{ type: "nest-reader", task: "check src/a.ts" }]);
-		expect(seenModels).toContain("gpt-6-luna");
-		expect(seenModels).not.toContain("gpt-6-astra");
-	} finally {
-		rmSync(cwd, { recursive: true, force: true });
-		if (prevZeus === undefined) delete process.env.SVELKA_ZEUS_MODEL;
-		else process.env.SVELKA_ZEUS_MODEL = prevZeus;
-		if (prevSmall === undefined) delete process.env.SVELKA_SMALL_FAST_MODEL;
-		else process.env.SVELKA_SMALL_FAST_MODEL = prevSmall;
-	}
+			async *complete(req: { model: string }) {
+				seenModels.push(req.model);
+				yield { type: "text", content: "worker done" };
+				yield { type: "done", stopReason: "stop" };
+			},
+			async completeSync() { return ""; },
+			async healthCheck() { return true; },
+			async listModels() { return ["gpt-6-astra", "gpt-6-luna"]; },
+		} as unknown as LLMProvider;
+
+		const cwd = mkdtempSync(join(tmpdir(), "nakata-wire-nest-"));
+		try {
+			const ctx = { cwd, env: {}, readFileState: new Map() } as ToolContext;
+			wireDirectors({
+				ctx,
+				provider: trackingProvider,
+				model: "gpt-6-astra",
+				maxTokens: 100,
+				registry: buildRegistry(),
+				permission: undefined,
+				hooks: undefined,
+				signal: undefined,
+			});
+			await ctx.dispatchNest!([{ type: "nest-reader", task: "check src/a.ts" }]);
+			expect(seenModels).toContain("gpt-6-luna");
+			expect(seenModels).not.toContain("gpt-6-astra");
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 });
 
 test("resolveWorkerProvider builds a distinct provider for cross-custom-provider worker routing and reuses mainProvider for same-provider models", () => {
