@@ -75,10 +75,13 @@ export class OpenAIProvider implements LLMProvider {
 	protected client: OpenAICompatClient;
 	/** Baseline effort from ProviderConfig (SVELKA_EFFORT at startup). */
 	private readonly configEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultracode";
+	/** Preserved custom-provider OpenRouter routing rules after prefix stripping. */
+	private readonly providerRouting?: Record<string, unknown>;
 
 	constructor(config: ProviderConfig) {
 		this.model = config.model;
 		this.configEffort = config.reasoningEffort;
+		this.providerRouting = config.providerRouting;
 		this.client = new OpenAICompatClient({
 			apiKey: config.apiKey,
 			baseURL: config.baseUrl,
@@ -92,6 +95,7 @@ export class OpenAIProvider implements LLMProvider {
 			providerType: this.type,
 			baseURL: this.client.baseURL,
 			configEffort: this.configEffort,
+			providerRouting: this.providerRouting,
 		});
 		let activeTools = wire.activeTools;
 		if (process.env.SVELKA_DEBUG_PROVIDER === "1") {

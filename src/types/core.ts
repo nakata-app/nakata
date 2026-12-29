@@ -152,6 +152,8 @@ export interface ProviderConfig {
 	 * type differs from this primary, so an NVIDIA choice can never fall through to
 	 * Ollama. Same-provider failover (credential/model) is unaffected. */
 	explicit?: boolean;
+	/** Custom OpenRouter provider routing rules preserved across prefix stripping. */
+	providerRouting?: Record<string, unknown>;
 	/** Immutable routing decision made at model-selection time. Downstream layers
 	 * consume this provenance; they must not re-detect provider identity. */
 	route?: Readonly<RoutePlan>;

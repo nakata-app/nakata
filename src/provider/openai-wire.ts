@@ -19,7 +19,7 @@ import type {
 import { sanitizeToolPairing } from "./message-sanitize.ts";
 import { openAICompatibleWireModel } from "./ollama-wire.ts";
 import { freeOpenRouterModel } from "./model-catalog.ts";
-import { matchCustomProvider } from "./custom-providers.ts";
+import { matchCustomProvider, matchOpenRouterModelRouting } from "./custom-providers.ts";
 import { condenseErrorBody } from "./error-body.ts";
 import { capabilitiesOf, modelTail } from "./model-capabilities.ts";
 import { resolveWireEffort } from "./wire-effort.ts";
@@ -482,6 +482,7 @@ export interface OpenAIRequestOptions {
 	providerType: ProviderType;
 	baseURL: string;
 	configEffort?: CompletionRequest["reasoningEffort"];
+	providerRouting?: Record<string, unknown>;
 }
 
 export interface PreparedOpenAIWire {
@@ -591,9 +592,14 @@ export function prepareOpenAIWire(
 				return cacheKey ? { session_id: cacheKey, prompt_cache_key: cacheKey } : {};
 			})(),
 			// Pass through OpenRouter provider routing rules (e.g. only/order/allow_fallbacks)
-			// configured on a custom-providers.json entry (per-model override first).
+			// configured on a custom-providers.json entry (per-model override first,
+			// preserved across prefix stripping, or matched for bare OpenRouter slugs).
 			...(() => {
-				const routing = customMatch?.providerRouting ?? customMatch?.config.provider;
+				const routing =
+					customMatch?.providerRouting ??
+					customMatch?.config.provider ??
+					options.providerRouting ??
+					matchOpenRouterModelRouting(options.baseURL, wireModel);
 				return routing ? { provider: routing } : {};
 			})(),
 		};

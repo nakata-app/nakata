@@ -871,8 +871,18 @@ export function createProvider(
 		case "refuseless":
 		case "custom": {
 			const matchedCustom = matchCustomProvider(config.model);
+			const matchedRouting =
+				matchedCustom?.providerRouting ?? matchedCustom?.config.provider;
 			provider = new OpenAIProvider(
-				matchedCustom ? { ...config, model: matchedCustom.wireModel } : config,
+				matchedCustom
+					? {
+							...config,
+							model: matchedCustom.wireModel,
+							...(matchedRouting && !config.providerRouting
+								? { providerRouting: matchedRouting }
+								: {}),
+						}
+					: config,
 			);
 			break;
 		}

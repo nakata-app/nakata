@@ -9,11 +9,13 @@ import {
 	resolveCustomProviderKeys,
 } from "./custom-providers.ts";
 import {
+	createProvider,
 	credentialsMessage,
 	hasCredentials,
 	modelCatalog,
 	resolveProviderConfig,
 } from "./index.ts";
+import { withFallback } from "../agent/fallback.ts";
 import { prepareOpenAIWire } from "./openai-wire.ts";
 import { resolveCompactionThreshold } from "../agent/compaction.ts";
 import { prepareProviderWorkingSet } from "../agent/engine-working-set.ts";
@@ -388,5 +390,131 @@ describe("custom-providers", () => {
 			"fireworks/flex",
 			"modelrun/fp4",
 		]);
+	});
+
+	test("preserves provider routing across createProvider prefix-stripping and withFallback over real HTTP", async () => {
+		const home = makeTempHome();
+		mkdirSync(join(home, ".nakata"), { recursive: true });
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_CUSTOM_GW_KEY = "sk-or-test-live";
+		resetCustomProvidersCacheForTest();
+
+		const capturedBodies: Array<Record<string, unknown>> = [];
+		const srv = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch(req) {
+				capturedBodies.push((await req.json()) as Record<string, unknown>);
+				const sse = [
+					'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n',
+					'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\n',
+					"data: [DONE]\n\n",
+				].join("");
+				return new Response(sse, {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			},
+		});
+		try {
+			const baseUrl = `http://127.0.0.1:${srv.port}/v1`;
+			writeFileSync(
+				join(home, ".nakata", "custom-providers.json"),
+				JSON.stringify({
+					providers: {
+						orcache: {
+							baseUrl,
+							apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+							stripPrefix: true,
+							provider: { only: ["fireworks/spot/flex"], order: ["fireworks/spot/flex"], allow_fallbacks: false },
+							modelProviders: {
+								"deepseek/deepseek-v4.1-flash-1214": {
+									only: ["baidu", "modelrun/fp4", "ornn/fp8"],
+									order: ["baidu", "modelrun/fp4", "ornn/fp8"],
+									allow_fallbacks: false,
+								},
+							},
+							models: ["deepseek/deepseek-v4.1-flash-1214"],
+						},
+					},
+				}),
+			);
+			resetCustomProvidersCacheForTest();
+
+			const cfg = resolveProviderConfig("orcache/deepseek/deepseek-v4.1-flash-1214");
+			const primary = createProvider(cfg);
+			expect(primary.model).toBe("deepseek/deepseek-v4.1-flash-1214");
+			const wrapped = withFallback([primary]);
+
+			for await (const _ev of wrapped.complete({
+				model: "orcache/deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "ping" }],
+				tools: [],
+				maxTokens: 64,
+			})) {
+				// drain
+			}
+
+			expect(capturedBodies).toHaveLength(1);
+			expect(capturedBodies[0]?.model).toBe("deepseek/deepseek-v4.1-flash-1214");
+			expect(capturedBodies[0]?.provider).toEqual({
+				only: ["baidu", "modelrun/fp4", "ornn/fp8"],
+				order: ["baidu", "modelrun/fp4", "ornn/fp8"],
+				allow_fallbacks: false,
+			});
+		} finally {
+			srv.stop(true);
+		}
+	});
+
+	test("applies configured OpenRouter modelProviders routing even on bare slug without orcache prefix", () => {
+		const home = makeTempHome();
+		mkdirSync(join(home, ".nakata"), { recursive: true });
+		writeFileSync(
+			join(home, ".nakata", "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					orcache: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						modelProviders: {
+							"deepseek/deepseek-v4.1-flash-1214": {
+								only: ["baidu", "modelrun/fp4", "ornn/fp8"],
+								order: ["baidu", "modelrun/fp4", "ornn/fp8"],
+								allow_fallbacks: false,
+							},
+						},
+						models: ["deepseek/deepseek-v4.1-flash-1214"],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		resetCustomProvidersCacheForTest();
+
+		const bareWire = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 256,
+			},
+			{ providerType: "openrouter", baseURL: "https://openrouter.ai/api/v1" },
+		);
+		const body = bareWire.buildBody(undefined) as unknown as {
+			model: string;
+			provider?: { only?: string[]; order?: string[]; allow_fallbacks?: boolean };
+		};
+		expect(body.model).toBe("deepseek/deepseek-v4.1-flash-1214");
+		expect(body.provider).toEqual({
+			only: ["baidu", "modelrun/fp4", "ornn/fp8"],
+			order: ["baidu", "modelrun/fp4", "ornn/fp8"],
+			allow_fallbacks: false,
+		});
 	});
 });

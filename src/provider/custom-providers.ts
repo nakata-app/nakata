@@ -188,6 +188,24 @@ export function matchCustomProvider(
 	};
 }
 
+/** Resolve per-model OpenRouter routing even when called without a custom-provider prefix (e.g. bare slug). */
+export function matchOpenRouterModelRouting(
+	baseUrl: string | undefined,
+	wireModel: string,
+	home?: string,
+): Record<string, unknown> | undefined {
+	if (!baseUrl || !/^https:\/\/openrouter\.ai\//i.test(baseUrl.trim())) {
+		return undefined;
+	}
+	const { providers } = loadCustomProviders(home);
+	for (const entry of Object.values(providers)) {
+		if (!/^https:\/\/openrouter\.ai\//i.test(entry.baseUrl)) continue;
+		const routing = entry.modelProviders?.[wireModel];
+		if (routing) return routing;
+	}
+	return undefined;
+}
+
 function readKeystoreCustomKeys(name: string, home: string): string[] {
 	const paths = [
 		join(home, ".nakata", "keys.json"),
