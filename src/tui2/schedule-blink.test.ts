@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { homedir } from "node:os";
-import { renderStatusBar } from "./view-surfaces.ts";
-import type { ViewState } from "./view-state.ts";
 import { getTheme } from "./shared/theme.ts";
+import type { ViewState } from "./view-state.ts";
+import { renderStatusBar } from "./view-surfaces.ts";
 
 const theme = getTheme("graphite");
 

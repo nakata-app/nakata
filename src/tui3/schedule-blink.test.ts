@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { homedir } from "node:os";
 import { stripVTControlCharacters } from "node:util";
-import { renderTui3Footer } from "./shell.ts";
 import type { ViewState } from "../tui2/view-state.ts";
+import { renderTui3Footer } from "./shell.ts";
 import { getTui3Theme } from "./theme.ts";
 
 const theme = getTui3Theme("nocturne");
