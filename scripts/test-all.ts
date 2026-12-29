@@ -398,13 +398,16 @@ process.stdout.write(
 	`\n${SUITES.length - failed}/${SUITES.length} suites passed.\n`,
 );
 
-// Also run every `bun test` unit file (src/**/*.test.ts[x]). The battery has
-// grown to hundreds of files, so its aggregate watchdog must scale with the
-// number of files instead of assuming the old small-suite runtime. Individual
-// tests still retain the strict per-case timeout below; this only prevents a
-// healthy full battery from being killed by its outer process budget.
-process.stdout.write("\nRunning bun unit tests (src/**/*.test.ts)...\n");
-const unitTestFiles = collectTestFiles(join(here, "..", "src"));
+// Also run every `bun test` unit file (src/**/*.test.ts[x] and scripts/**/*.test.ts[x]).
+// The battery has grown to hundreds of files, so its aggregate watchdog must
+// scale with the number of files instead of assuming the old small-suite runtime.
+// Individual tests still retain the strict per-case timeout below; this only
+// prevents a healthy full battery from being killed by its outer process budget.
+process.stdout.write("\nRunning bun unit tests (src & scripts **/*.test.ts)...\n");
+const unitTestFiles = [
+	...collectTestFiles(join(here, "..", "src")),
+	...collectTestFiles(here),
+];
 const defaultUnitTimeoutMs = Math.max(180_000, unitTestFiles.length * 500);
 const unitTimeoutMs = positiveInteger(
 	process.env.SVELKA_UNIT_TEST_TIMEOUT_MS,
