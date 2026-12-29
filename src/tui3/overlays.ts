@@ -1,5 +1,4 @@
 import { homedir } from "node:os";
-import { stripVTControlCharacters } from "node:util";
 import type { QuestionState } from "../tui2/question-state.ts";
 import { sessionAge } from "../tui2/session-format.ts";
 import type { PermissionPrompt } from "../tui2/shared/types.ts";
@@ -14,6 +13,7 @@ import {
 	paintFgBold,
 	RESET,
 	type StyledSpan,
+	sanitizeSurfaceText,
 	visibleWidth,
 	wrapStyledSpans,
 } from "./ansi-compose.ts";
@@ -66,7 +66,7 @@ function shortenHome(path: string): string {
 }
 
 function sanitizeLine(raw: string): string {
-	return stripVTControlCharacters(raw).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+	return sanitizeSurfaceText(raw);
 }
 
 function headAndTailWindow(lines: string[], limit: number, theme: Tui3Theme): string[] {

@@ -85,7 +85,8 @@ function toolDiffLines(row: TranscriptRow, width: number, theme: Theme): string[
 				newNo++;
 			}
 		}
-		const gutter = lineNo ? `\x1b[2m${lineNo.padStart(4)} \x1b[22m` : "";
+		const gutterPlain = lineNo ? `${lineNo.padStart(4)} ` : "";
+		const gutter = gutterPlain ? `\x1b[2m${gutterPlain}\x1b[22m` : "";
 		const sign = add ? "+" : remove ? "-" : " ";
 		const body = add || remove ? line.slice(1) : line;
 		let fg: string;
@@ -99,18 +100,21 @@ function toolDiffLines(row: TranscriptRow, width: number, theme: Theme): string[
 		} else {
 			fg = theme.toolDiffContext ?? theme.system;
 		}
-		const painted = `${gutter}${paint(sign, fg)}${paint(body, fg)}`;
-		if (bg) {
-			const keepBg = painted.split(RESET).join(`${RESET}${bg}`);
-			const visibleW = ansiVisibleWidth(painted);
-			out.push(
-				...wrapLine(
-					`${bg}${keepBg}${" ".repeat(Math.max(0, width - visibleW))}${RESET}`,
-					width,
-				),
-			);
-		} else {
-			out.push(...wrapLine(painted, width));
+		const prefixW = gutterPlain.length + 1;
+		const bodyW = Math.max(1, width - prefixW);
+		const wrappedBodies = wrapLine(paint(body, fg), bodyW);
+		if (wrappedBodies.length === 0) wrappedBodies.push("");
+		const contGutter = " ".repeat(prefixW);
+		for (let wi = 0; wi < wrappedBodies.length; wi++) {
+			const headPrefix = wi === 0 ? `${gutter}${paint(sign, fg)}` : contGutter;
+			const paintedLine = `${headPrefix}${wrappedBodies[wi]!}`;
+			if (bg) {
+				const keepBg = paintedLine.split(RESET).join(`${RESET}${bg}`);
+				const visibleW = ansiVisibleWidth(paintedLine);
+				out.push(`${bg}${keepBg}${" ".repeat(Math.max(0, width - visibleW))}${RESET}`);
+			} else {
+				out.push(paintedLine);
+			}
 		}
 	}
 	return out;
@@ -149,17 +153,19 @@ function timelineActionText(row: TranscriptRow, theme: Theme): string {
 		row.activityPhase === "verify"
 			? "Verified"
 			: activityDetailLabel(kind === "edit" ? (name === "Write" ? "Write" : "Edit") : name);
-	const verbColor = row.status === "error" ? theme.toolError : (theme.toolTitle ?? theme.assistant);
+	const isSearchTool = name === "Grep" || name === "Glob" || name === "WebSearch";
+	const verbColor = row.status === "error" ? theme.toolError : isSearchTool ? (theme.toolName ?? theme.header) : (theme.toolTitle ?? theme.assistant);
 	const targetColor = theme.toolTarget ?? theme.question;
 	const label = paint(labelText, verbColor);
 	const rangeMatch = preview.match(/^(.*?):(\d+(?:-\d+)?)$/);
 	if ((name === "Read" || kind === "edit") && rangeMatch) {
 		return `${actorPrefix}${label} ${paint(rangeMatch[1]!, targetColor)}${paint(`:${rangeMatch[2]}`, theme.toolRange ?? theme.permission)}`;
 	}
-	const display = preview.startsWith("{") ? humanArgHint(preview) : preview;
+	const rawDisplay = preview.startsWith("{") ? humanArgHint(preview) : preview;
+	const display = isSearchTool && rawDisplay.length > 52 ? `${rawDisplay.slice(0, 51)}…` : rawDisplay;
 	const target =
 		display && display !== labelText
-			? name === "Bash" && theme.name === "aurora"
+			? name === "Bash" && (theme.name === "aurora" || theme.name === "graphite")
 				? highlightShellCommand(display, theme)
 				: paint(display, targetColor)
 			: "";
@@ -346,11 +352,19 @@ export function renderTimelineToolRow(
 			for (let i = 0; i < row.group.length; i++) {
 				const e = row.group[i]!;
 				const branch = i === row.group.length - 1 ? "└─" : "├─";
+				const isMemberSearch = e.name === "Grep" || e.name === "Glob" || e.name === "WebSearch";
 				const labelPart =
 					e.name === "Bash"
 						? paintBold("$", theme.toolTarget ?? theme.toolName ?? theme.assistant)
 						: paintBold(activityDetailLabel(e.name), theme.toolName ?? theme.assistant);
-				const previewPart = e.preview ? ` ${paint(e.preview, theme.system)}` : "";
+				const memberPreview = isMemberSearch && e.preview && e.preview.length > 52 ? `${e.preview.slice(0, 51)}…` : e.preview;
+				const previewPart = memberPreview
+					? ` ${
+							e.name === "Bash" && (theme.name === "aurora" || theme.name === "graphite")
+								? highlightShellCommand(memberPreview, theme)
+								: paint(memberPreview, isMemberSearch ? (theme.toolTarget ?? theme.question) : theme.system)
+						}`
+					: "";
 				out.push(...wrapLine(`  ${paint(branch, theme.system)} ${labelPart}${previewPart}`, inner));
 				if (e.diff && e.diff.trim()) {
 					const member: TranscriptRow = { ...row, diff: e.diff };

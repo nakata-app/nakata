@@ -158,10 +158,12 @@ export function supportsLanguage(name: string): boolean {
 	return hljs.getLanguage(name) !== undefined;
 }
 
-/** Color shell previews without evaluating them. Only Aurora opts into this
- * treatment; preserve every character, including incomplete streamed quotes. */
+/** Color shell previews without evaluating them. Aurora and Graphite opt into
+ * syntax-colored shell previews; preserve every character cleanly. */
 export function highlightShellCommand(command: string, theme: Theme): string {
-	if (theme.name !== "aurora") return `${colorToAnsi(theme.toolTarget ?? theme.question)}${command}\x1b[39m`;
+	if (theme.name !== "aurora" && theme.name !== "graphite") {
+		return `${colorToAnsi(theme.toolTarget ?? theme.question)}${command}\x1b[39m`;
+	}
 	const fg = (text: string, color: string | undefined) =>
 		`${colorToAnsi(color ?? theme.markdown.code)}${text}\x1b[39m`;
 	const tokens = command.match(/\s+|#[^\n]*|'[^']*(?:'|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|&&|\|\||[;|&()<>]|(?:\\[\s\S]|[^\s'";|&()<>])+/g) ?? [];

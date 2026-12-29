@@ -7,6 +7,7 @@ import {
 	paintFg,
 	paintFgBold,
 	paintSurfaceBand,
+	sanitizeSurfaceText,
 	visibleWidth,
 	wrapStyledSpans,
 } from "./ansi-compose.ts";
@@ -20,7 +21,100 @@ import {
 import type { Tui3Theme } from "./theme.ts";
 
 const INLINE_TOOL_NAMES = new Set(["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch"]);
+const SEARCH_TOOL_NAMES = new Set(["Grep", "Glob", "WebSearch"]);
 const EDIT_TOOL_NAMES = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "ApplyPatch", "apply_patch"]);
+const COMPACT_SEARCH_MAX_COLS = 52;
+const SHELL_TOKEN_RE =
+	/\s+|#[^\n]*|'[^']*(?:'|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|&&|\|\||[;|&()<>]|(?:\\[\s\S]|[^\s'";|&()<>])+/g;
+
+function compactSingleLine(raw: string, maxCols: number): string {
+	const clean = sanitizeSurfaceText(raw).replace(/\n+/g, " ").replace(/\s{2,}/g, " ").trim();
+	if (!clean || maxCols <= 0) return "";
+	if (visibleWidth(clean) <= maxCols) return clean;
+	if (maxCols === 1) return "…";
+	let out = "";
+	let cols = 0;
+	for (const ch of clean) {
+		const w = visibleWidth(ch);
+		if (cols + w > maxCols - 1) break;
+		out += ch;
+		cols += w;
+	}
+	return `${out.trimEnd()}…`;
+}
+
+/** Paint shell commands without red accents so only failed calls signal errors. */
+function paintShellCommand(command: string, theme: Tui3Theme): string {
+	const clean = sanitizeSurfaceText(command);
+	const tokens = clean.match(SHELL_TOKEN_RE);
+	if (!tokens) return paintFg(clean, theme.textPrimary);
+	let expectCommand = true;
+	let wordBoundary = true;
+	let redirectTarget = false;
+	let assignmentValue = false;
+	return tokens
+		.map((token) => {
+			if (/^\s/.test(token)) {
+				if (token.includes("\n")) expectCommand = true;
+				wordBoundary = true;
+				assignmentValue = false;
+				return token;
+			}
+			if (token.startsWith("#") && wordBoundary) return paintFg(token, theme.syntax.comment);
+			wordBoundary = false;
+			if (/^(?:&&|\|\||[;|&()])$/.test(token)) {
+				expectCommand = true;
+				wordBoundary = true;
+				return paintFg(token, theme.syntax.operator);
+			}
+			if (/^[<>]$/.test(token)) {
+				redirectTarget = true;
+				return paintFg(token, theme.syntax.operator);
+			}
+			const assignment = expectCommand && /^([A-Za-z_][A-Za-z0-9_]*=)(.*)$/.exec(token);
+			if (assignment) {
+				assignmentValue = true;
+				return `${paintFg(assignment[1]!, theme.accentSecondary)}${paintFg(assignment[2]!, theme.syntax.string)}`;
+			}
+			const isPathLike = /^[~/.]|\/./.test(token);
+			const color =
+				token.startsWith("'") || token.startsWith('"')
+					? theme.syntax.string
+					: redirectTarget || isPathLike
+						? theme.accentSecondary
+						: expectCommand
+							? theme.syntax.function
+							: token.startsWith("-")
+								? theme.textMuted
+								: theme.textPrimary;
+			if (!redirectTarget && !assignmentValue) expectCommand = false;
+			redirectTarget = false;
+			return paintFg(token, color);
+		})
+		.join("");
+}
+
+function renderGroupedTitle(
+	title: string,
+	group: readonly NonNullable<TranscriptRow["group"]>[number][],
+	theme: Tui3Theme,
+	hovered: boolean,
+	maxTargetCols: number,
+): string {
+	const hasSearch = group.some((m) => SEARCH_TOOL_NAMES.has(m.name));
+	const m = /^(?:(.*? · ))?(Searching|Searched|Researching|Researched)(?:\s+(.+))?$/.exec(title);
+	if (!m) {
+		const baseColor = hovered ? theme.textPrimary : hasSearch ? theme.accentPrimary : theme.textMuted;
+		return paintFg(title, baseColor);
+	}
+	const actor = m[1] ? paintFg(m[1], theme.textMuted) : "";
+	const verbColor = hovered ? theme.textPrimary : theme.accentPrimary;
+	const verb = paintFg(m[2]!, verbColor);
+	const rawTarget = m[3]?.trim() ?? "";
+	if (!rawTarget) return `${actor}${verb}`;
+	const compactTarget = compactSingleLine(rawTarget, Math.max(12, Math.min(COMPACT_SEARCH_MAX_COLS, maxTargetCols)));
+	return `${actor}${verb} ${paintFg(compactTarget, theme.accentSecondary)}`;
+}
 
 export function isInlineToolRow(row: TranscriptRow): boolean {
 	if (row.kind !== "tool") return false;
@@ -106,20 +200,35 @@ function renderTier1InlineTool(
 	theme: Tui3Theme,
 	hovered: boolean,
 ): string[] {
-	const fgMain = hovered ? theme.textPrimary : theme.textMuted;
+	const isSearch = SEARCH_TOOL_NAMES.has(row.name ?? "");
+	const fgMain = hovered ? theme.textPrimary : isSearch ? theme.accentPrimary : theme.textMuted;
 	const { glyph, verb } = toolGlyph(row.name, row.status);
 	const glyphColor =
 		row.status === "live"
 			? theme.accentSecondary
 			: row.status === "error"
 				? theme.accentError
-				: hovered
+				: hovered || isSearch
 					? theme.accentPrimary
 					: theme.textMuted;
-	const target = formatToolTarget(row.preview);
+	const rawTarget = formatToolTarget(row.preview);
 	const countMeta = summarizeDiscoveryResult(row);
-	const body = `${paintFg(verb, fgMain)}${target ? ` ${paintFg(target, hovered ? theme.accentSecondary : fgMain)}` : ""}${countMeta ? ` ${paintFg(countMeta, theme.textDim)}` : ""}`;
-	const wrapped = wrapLine(body, Math.max(1, width - 9));
+	const innerMax = Math.max(1, width - 9);
+	if (isSearch) {
+		const overhead =
+			visibleWidth(verb) +
+			(rawTarget ? 1 : 0) +
+			(countMeta ? visibleWidth(countMeta) + 1 : 0);
+		const targetBudget = Math.max(10, Math.min(COMPACT_SEARCH_MAX_COLS, innerMax - overhead));
+		const compactTarget = rawTarget ? compactSingleLine(rawTarget, targetBudget) : "";
+		const targetColor = row.status === "error" ? theme.accentError : theme.accentSecondary;
+		const body = `${paintFg(verb, fgMain)}${compactTarget ? ` ${paintFg(compactTarget, targetColor)}` : ""}${countMeta ? ` ${paintFg(countMeta, theme.textDim)}` : ""}`;
+		return [
+			paintSurfaceBand(`     ${paintFg(glyph, glyphColor)} ${body}`, width, theme.canvasBg),
+		];
+	}
+	const body = `${paintFg(verb, fgMain)}${rawTarget ? ` ${paintFg(rawTarget, hovered ? theme.accentSecondary : fgMain)}` : ""}${countMeta ? ` ${paintFg(countMeta, theme.textDim)}` : ""}`;
+	const wrapped = wrapLine(body, innerMax);
 	return wrapped.map((w, idx) =>
 		paintSurfaceBand(`${idx === 0 ? `     ${paintFg(glyph, glyphColor)} ` : "       "}${w}`, width, theme.canvasBg),
 	);
@@ -274,12 +383,19 @@ function renderGroupedActivityRow(
 		if (items.length === 1 && items[0]!.member.name === "Bash") {
 			const item = items[0]!;
 			const badge = formatGroupMemberBadge(item, theme);
-			const cmdText = item.target || stripRepeatedHeaderTarget(title, item.target);
-			const body = `${paintFg("$", theme.accentSecondary)} ${paintFg(cmdText, hovered ? theme.textPrimary : theme.textSecondary)}${badge ? `  ${badge}` : ""} ${paintFg("▸", theme.textDim)}`;
-			const wrapped = wrapLine(body, Math.max(1, width - 9));
-			return wrapped.map((w, idx) =>
-				paintSurfaceBand(`${idx === 0 ? `     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ` : "       "}${w}`, width, theme.canvasBg),
-			);
+			const cmdRaw = item.target || stripRepeatedHeaderTarget(title, item.target);
+			const innerMax = Math.max(1, width - 9);
+			const badgeCols = badge ? visibleWidth(badge) + 2 : 0;
+			const cmdBudget = Math.max(16, innerMax - 4 - badgeCols);
+			const isSearchCmd = /\b(?:rg|grep|ag|ack)\b/i.test(cmdRaw);
+			const cmdText = isSearchCmd
+				? compactSingleLine(cmdRaw, Math.min(COMPACT_SEARCH_MAX_COLS, cmdBudget))
+				: compactSingleLine(cmdRaw, cmdBudget);
+			const cmdPainted = paintShellCommand(cmdText, theme);
+			const body = `${paintFg("$", theme.accentSecondary)} ${cmdPainted}${badge ? `  ${badge}` : ""} ${paintFg("▸", theme.textDim)}`;
+			return [
+				paintSurfaceBand(`     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ${body}`, width, theme.canvasBg),
+			];
 		}
 		let collapsedMeta = "";
 		if (row.activityPhase === "wait") {
@@ -297,7 +413,8 @@ function renderGroupedActivityRow(
 		} else if (group.length > 1 && items.length === 1) {
 			collapsedMeta = ` ${paintFg(`×${group.length}`, theme.textDim)}`;
 		}
-		const body = `${paintFg(title, hovered ? theme.textPrimary : theme.textMuted)}${collapsedMeta} ${paintFg("▸", theme.textDim)}`;
+		const styledTitle = renderGroupedTitle(title, group, theme, hovered, Math.max(12, width - 22 - visibleWidth(collapsedMeta)));
+		const body = `${styledTitle}${collapsedMeta} ${paintFg("▸", theme.textDim)}`;
 		const wrapped = wrapLine(body, Math.max(1, width - 9));
 		return wrapped.map((w, idx) =>
 			paintSurfaceBand(`${idx === 0 ? `     ${paintFg("●", hovered ? theme.accentPrimary : dotColor)} ` : "       "}${w}`, width, theme.canvasBg),
@@ -320,7 +437,7 @@ function renderGroupedActivityRow(
 		];
 		if (item.target) {
 			const cmdWrapped = wrapLine(
-				`${paintFg("$", theme.accentSecondary)} ${paintFg(item.target, theme.textPrimary)}`,
+				`${paintFg("$", theme.accentSecondary)} ${paintShellCommand(item.target, theme)}`,
 				cardInnerW,
 			);
 			for (const cl of cmdWrapped) {
@@ -341,7 +458,7 @@ function renderGroupedActivityRow(
 
 	const out: string[] = [
 		paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
-		paintCardRow(`${paintFg(title, theme.textMuted)} ${paintFg("▾", theme.textDim)}`, width, theme.canvasBg, cardBg, 2, rail),
+		paintCardRow(`${renderGroupedTitle(title, group, theme, false, Math.max(16, cardInnerW - 14))} ${paintFg("▾", theme.textDim)}`, width, theme.canvasBg, cardBg, 2, rail),
 	];
 
 	for (let i = 0; i < items.length; i++) {
@@ -351,11 +468,16 @@ function renderGroupedActivityRow(
 		const left =
 			m.name === "Bash"
 				? item.target
-					? `${paintFg(branch, theme.textDim)} ${paintFg("$", theme.accentSecondary)} ${paintFg(item.target, theme.textPrimary)}`
+					? `${paintFg(branch, theme.textDim)} ${paintFg("$", theme.accentSecondary)} ${paintShellCommand(item.target, theme)}`
 					: `${paintFg(branch, theme.textDim)} ${paintFg("Shell", theme.textPrimary)}`
 				: (() => {
 						const { verb } = toolGlyph(m.name, item.status);
-						return `${paintFg(branch, theme.textDim)} ${paintFg(verb, theme.textPrimary)}${item.target ? ` ${paintFg(item.target, theme.accentSecondary)}` : ""}`;
+						const isSearch = SEARCH_TOOL_NAMES.has(m.name);
+						const verbFg = item.status === "error" ? theme.accentError : isSearch ? theme.accentPrimary : theme.textPrimary;
+						const shownTarget = isSearch && item.target
+							? compactSingleLine(item.target, Math.max(12, Math.min(COMPACT_SEARCH_MAX_COLS, cardInnerW - visibleWidth(verb) - 14)))
+							: item.target;
+						return `${paintFg(branch, theme.textDim)} ${paintFg(verb, verbFg)}${shownTarget ? ` ${paintFg(shownTarget, theme.accentSecondary)}` : ""}`;
 					})();
 		const right = formatGroupMemberBadge(item, theme);
 		for (const tl of alignTitleRows(left, right, cardInnerW)) {
@@ -410,7 +532,7 @@ function renderShellOutputLines(
 	isError: boolean,
 	maxLines?: number,
 ): string[] {
-	const raw = resolveTerminalCarriageReturns(output, false).trimEnd().split("\n");
+	const raw = resolveTerminalCarriageReturns(output, false).trimEnd().split("\n").map(sanitizeSurfaceText);
 	const cap = maxLines ?? (expanded ? 36 : 8);
 	const truncated = raw.length > cap;
 	const visible = truncated ? raw.slice(-cap) : raw;
@@ -471,7 +593,7 @@ function renderCodePreviewLines(
 	cardBg: string,
 	expanded: boolean,
 ): string[] {
-	const raw = output.replace(/\r\n/g, "\n").trimEnd().split("\n");
+	const raw = output.replace(/\r\n/g, "\n").trimEnd().split("\n").map(sanitizeSurfaceText);
 	const cap = expanded ? 36 : 12;
 	const visible = raw.slice(0, cap);
 	const out: string[] = [];
@@ -557,10 +679,18 @@ export function renderTui3ToolRow(
 
 	const titleLeft =
 		row.name === "Bash"
-			? `${paintFg("#", theme.textMuted)} ${paintFg(target || "Shell", theme.textMuted)}`
+			? `${paintFg("#", theme.accentSecondary)} ${paintShellCommand(target || "Shell", theme)}`
 			: row.name === "AskUserQuestion"
 				? `${paintFg("●", theme.accentSecondary)} ${paintFg("Question", theme.textSecondary)}${target ? ` ${paintFg(target, theme.textPrimary)}` : ""}`
-				: `${paintFg(glyph, isErr ? theme.accentError : theme.textMuted)} ${paintFg(verb, theme.textMuted)}${target ? ` ${paintFg(target, theme.textMuted)}` : ""}`;
+				: (() => {
+						const isSearch = SEARCH_TOOL_NAMES.has(row.name ?? "");
+						const verbFg = isErr ? theme.accentError : isSearch ? theme.accentPrimary : theme.textMuted;
+						const targetFg = isErr ? theme.accentError : isSearch ? theme.accentSecondary : theme.textMuted;
+						const shownTarget = isSearch && target
+							? compactSingleLine(target, Math.max(12, Math.min(COMPACT_SEARCH_MAX_COLS, cardInnerW - 16)))
+							: target;
+						return `${paintFg(glyph, isErr ? theme.accentError : isSearch ? theme.accentPrimary : theme.textMuted)} ${paintFg(verb, verbFg)}${shownTarget ? ` ${paintFg(shownTarget, targetFg)}` : ""}`;
+					})();
 
 	const out: string[] = [
 		paintCardRow("", width, theme.canvasBg, cardBg, 2, rail),
@@ -589,7 +719,7 @@ export function renderTui3ToolRow(
 			out.push(paintCardRow(line, width, theme.canvasBg, cardBg, 2, rail));
 		}
 	} else if (row.name === "Bash" && target) {
-		const cmdWrapped = wrapLine(paintFg(`$ ${target}`, theme.textPrimary), cardInnerW);
+		const cmdWrapped = wrapLine(`${paintFg("$", theme.accentSecondary)} ${paintShellCommand(target, theme)}`, cardInnerW);
 		for (const cl of cmdWrapped) {
 			out.push(paintCardRow(cl, width, theme.canvasBg, cardBg, 2, rail));
 		}

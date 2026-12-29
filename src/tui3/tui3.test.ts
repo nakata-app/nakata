@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { createFrameWriter } from "../interactive-core/frame-writer.ts";
 import { createTurnState, type TranscriptRow } from "../interactive-core/turn-state.ts";
+import { buildActivityStream } from "../tui2/activity-model.ts";
 import { AnsiScreen } from "../tui2/ansi-screen.ts";
 import { renderInsightsPanel } from "../tui2/insights-panel.ts";
 import { handleMouseEvent, initialMouseDragState } from "../tui2/mouse-handler.ts";
@@ -3056,5 +3057,101 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(unclosedPlain).toContain("↳ reminder");
 		expect(unclosedPlain).toContain("(+4 lines)");
 		expect(unclosedPlain).not.toContain("file3");
+	});
+
+	test("expands diff tabs cleanly without terminal overflow and keeps split wrap rectangles even", () => {
+		clearTui3DiffCache();
+		const graphite = getTui3Theme("graphite");
+		const tabDiff =
+			"@@ -10,3 +10,3 @@\n" +
+			" \tconst base = 1;\n" +
+			"-\t\tconst oldVeryLongFunction = computeSomething(alphaArg, betaArg);\n" +
+			"+\t\tconst newVeryLongFunction = computeSomething(alphaArg, betaArg, gammaArg);";
+
+		for (const mode of ["split", "unified"] as const) {
+			const lines = renderTui3InlineDiff(tabDiff, "src/app.ts", 80, graphite, false, mode);
+			expect(lines.length).toBeGreaterThan(0);
+			for (const line of lines) {
+				const plain = stripVTControlCharacters(line);
+				expect(plain).not.toContain("\t");
+				expect(visibleWidth(line)).toBe(80);
+			}
+		}
+
+		// Card wrapper with tab diff preserves exact outer width and zero raw tabs.
+		const editRow = renderTui3ToolRow(
+			makeRow({
+				id: "tab-edit-card",
+				kind: "tool",
+				name: "Edit",
+				preview: "src/app.ts",
+				collapsed: false,
+				diff: tabDiff,
+			}),
+			88,
+			graphite,
+		);
+		for (const line of editRow) {
+			expect(stripVTControlCharacters(line)).not.toContain("\t");
+			expect(visibleWidth(line)).toBe(88);
+		}
+	});
+
+	test("styles Grep/Searched/Bash(grep) without red error tones and compacts long inline grep patterns", () => {
+		const graphite = getTui3Theme("graphite");
+		const longPattern =
+			"enable-async-dns|chrome://flags|example\\.com|browser_navigate|nakata\\.app/pro|cua-driver|very-long-regex-suffix";
+
+		const inlineGrep = renderTui3ToolRow(
+			makeRow({
+				id: "grep-inline-long",
+				kind: "tool",
+				name: "Grep",
+				preview: longPattern,
+				content: "src/a.ts:1\nsrc/b.ts:2\nsrc/c.ts:3",
+				collapsed: true,
+			}),
+			100,
+			graphite,
+		);
+		expect(inlineGrep).toHaveLength(1);
+		expect(inlineGrep[0]).toContain(fgSgr(graphite.accentPrimary));
+		expect(inlineGrep[0]).toContain(fgSgr(graphite.accentSecondary));
+		expect(inlineGrep[0]).not.toContain(fgSgr(graphite.accentError));
+		expect(stripVTControlCharacters(inlineGrep[0]!)).toContain("…");
+
+		// Grouped Grep via real buildActivityStream keeps collapsed search single-line and non-red.
+		const grouped = buildActivityStream([
+			makeRow({
+				id: "grep-group-1",
+				kind: "tool",
+				name: "Grep",
+				preview: longPattern,
+				content: "4 matches",
+				collapsed: true,
+			}),
+		]);
+		const renderedGroup = renderTui3ToolRow(grouped[0]!, 100, graphite);
+		expect(renderedGroup).toHaveLength(1);
+		expect(renderedGroup[0]).toContain(fgSgr(graphite.accentPrimary));
+		expect(renderedGroup[0]).toContain(fgSgr(graphite.accentSecondary));
+		expect(renderedGroup[0]).not.toContain(fgSgr(graphite.accentError));
+
+		// Collapsed Bash grep gets non-red syntax coloring and stays on 1 compact line.
+		const bashGrouped = buildActivityStream([
+			makeRow({
+				id: "bash-grep-1",
+				kind: "tool",
+				name: "Bash",
+				preview: `rg -n "${longPattern}" src/tui3/ src/tui2/`,
+				content: "hit",
+				collapsed: true,
+			}),
+		]);
+		const renderedBash = renderTui3ToolRow(bashGrouped[0]!, 100, graphite);
+		expect(renderedBash).toHaveLength(1);
+		expect(renderedBash[0]).toContain(fgSgr(graphite.syntax.function));
+		expect(renderedBash[0]).toContain(fgSgr(graphite.syntax.string));
+		expect(renderedBash[0]).not.toContain(fgSgr(graphite.accentError));
 	});
 });

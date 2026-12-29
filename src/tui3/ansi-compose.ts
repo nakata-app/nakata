@@ -1,6 +1,16 @@
+import { stripVTControlCharacters } from "node:util";
 import { stringWidth } from "../termio/stringWidth.ts";
 import { colorToAnsi } from "../tui2/shared/theme.ts";
 import { getGraphemeSegmenter } from "../utils/intl.ts";
+
+/** Normalize raw text for exact terminal column accounting (expands tabs, strips VT/control bytes). */
+export function sanitizeSurfaceText(raw: string): string {
+	return stripVTControlCharacters(raw)
+		.replace(/\r/g, "")
+		.replace(/\t/g, "  ")
+		.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "")
+		.replace(/[\u0080-\u009f]/g, "\ufffd");
+}
 
 export const RESET = "\x1b[0m";
 export const FG_RESET = "\x1b[39m";

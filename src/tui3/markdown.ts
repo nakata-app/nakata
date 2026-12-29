@@ -11,6 +11,7 @@ import {
 	paintSurfaceBand,
 	RESET,
 	type StyledSpan,
+	sanitizeSurfaceText,
 	visibleWidth,
 	wrapStyledSpans,
 } from "./ansi-compose.ts";
@@ -164,7 +165,8 @@ function renderCodeFenceCard(
 	if (langLabel) {
 		out.push(paintSurfaceBand(` ${paintFg(langLabel, theme.textDim)}`, width, theme.codeBg, headerRail));
 	}
-	const spanLines = highlightBlockToSpanLines(codeLines, lang, theme, theme.textPrimary);
+	const sanitizedLines = codeLines.map(sanitizeSurfaceText);
+	const spanLines = highlightBlockToSpanLines(sanitizedLines, lang, theme, theme.textPrimary);
 	const indentSpan: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }];
 	for (const spans of spanLines) {
 		for (const codePainted of wrapStyledSpans(spans, theme.codeBg, innerWidth, {

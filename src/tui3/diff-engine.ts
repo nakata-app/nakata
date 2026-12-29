@@ -8,6 +8,7 @@ import {
 	paintFgBold,
 	paintSurfaceBand,
 	type StyledSpan,
+	sanitizeSurfaceText,
 	visibleWidth,
 	wrapStyledSpans,
 } from "./ansi-compose.ts";
@@ -506,7 +507,7 @@ export function computeIntraLineWordRanges(
 
 /** Parse either a full git diff or a compact hunk/line diff into structured files. */
 export function parseDiffFiles(diffText: string, defaultFilePath?: string): ParsedDiffFile[] {
-	const lines = diffText.split("\n");
+	const lines = diffText.split(/\r?\n/);
 	const files: ParsedDiffFile[] = [];
 	let current: ParsedDiffFile | null = null;
 	let oldNo = 0;
@@ -555,7 +556,7 @@ export function parseDiffFiles(diffText: string, defaultFilePath?: string): Pars
 			oldNo = parseInt(hunk[1]!, 10);
 			newNo = parseInt(hunk[2]!, 10);
 			sawHunk = true;
-			f.rows.push({ kind: "hunk", text: raw });
+			f.rows.push({ kind: "hunk", text: sanitizeSurfaceText(raw) });
 			continue;
 		}
 		if (raw.startsWith("\\ No newline")) continue;
@@ -565,22 +566,22 @@ export function parseDiffFiles(diffText: string, defaultFilePath?: string): Pars
 			f.rows.push({
 				kind: "add",
 				newNo: sawHunk ? newNo++ : undefined,
-				text: raw.slice(1),
+				text: sanitizeSurfaceText(raw.slice(1)),
 			});
 		} else if (raw.startsWith("-")) {
 			f.deletions += 1;
 			f.rows.push({
 				kind: "del",
 				oldNo: sawHunk ? oldNo++ : undefined,
-				text: raw.slice(1),
+				text: sanitizeSurfaceText(raw.slice(1)),
 			});
 		} else {
-			const text = raw.startsWith(" ") ? raw.slice(1) : raw;
+			const body = raw.startsWith(" ") ? raw.slice(1) : raw;
 			f.rows.push({
 				kind: "context",
 				oldNo: sawHunk ? oldNo++ : undefined,
 				newNo: sawHunk ? newNo++ : undefined,
-				text,
+				text: sanitizeSurfaceText(body),
 			});
 		}
 	}
@@ -878,6 +879,16 @@ function renderSplitCellRows(
 	return wrapStyledSpans(spans, lineBg, colWidth, { prefixFirst, prefixRest });
 }
 
+function splitCellLineBg(
+	cell: { row: ParsedDiffRow; spans: StyledSpan[] } | undefined,
+	theme: Tui3Theme,
+): string {
+	if (!cell) return theme.panelBg;
+	if (cell.row.kind === "add") return theme.diffAddLineBg;
+	if (cell.row.kind === "del") return theme.diffDelLineBg;
+	return theme.diffContextBg;
+}
+
 function renderSplitDiffRows(
 	pair: PairedSplitRow,
 	width: number,
@@ -897,8 +908,8 @@ function renderSplitDiffRows(
 	const leftLines = renderSplitCellRows(pair.left, "left", leftW, theme);
 	const rightLines = renderSplitCellRows(pair.right, "right", rightW, theme);
 	const divider = composeSurfaceSpans([{ text: "│", fg: theme.hairline, bg: theme.panelBg }], theme.panelBg, 1);
-	const emptyLeft = composeSurfaceSpans([], pair.left ? theme.diffContextBg : theme.panelBg, leftW);
-	const emptyRight = composeSurfaceSpans([], pair.right ? theme.diffContextBg : theme.panelBg, rightW);
+	const emptyLeft = composeSurfaceSpans([], splitCellLineBg(pair.left, theme), leftW);
+	const emptyRight = composeSurfaceSpans([], splitCellLineBg(pair.right, theme), rightW);
 	const rowCount = Math.max(leftLines.length, rightLines.length);
 	const out: string[] = [];
 	for (let i = 0; i < rowCount; i += 1) {
