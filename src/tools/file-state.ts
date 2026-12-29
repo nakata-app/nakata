@@ -7,9 +7,9 @@
 // changing bytes). Keeping the rule here prevents the five implementations
 // from drifting apart.
 
-import { stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve } from "node:path";
+import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import type { ToolContext } from "./types.ts";
 
 export const READ_REQUIRED_MESSAGE =
@@ -89,6 +89,45 @@ export async function recordFileState(
 		content: normalizeNewlines(content),
 		timestamp: mtime,
 	});
+}
+
+/**
+ * Ensure `dir` exists without invoking recursive mkdir on already-present
+ * ancestors (which on macOS `/private/var/folders/_g/...` can raise EACCES).
+ */
+export async function ensureParentDir(dir: string): Promise<void> {
+	try {
+		const st = await stat(dir);
+		if (st.isDirectory()) return;
+	} catch (err: unknown) {
+		if ((err as { code?: string }).code !== "ENOENT") throw err;
+	}
+	const missing: string[] = [];
+	let cur = dir;
+	while (true) {
+		try {
+			await stat(cur);
+			break;
+		} catch (err: unknown) {
+			if ((err as { code?: string }).code !== "ENOENT") throw err;
+			missing.push(cur);
+			const parent = dirname(cur);
+			if (parent === cur) break;
+			cur = parent;
+		}
+	}
+	for (let i = missing.length - 1; i >= 0; i--) {
+		const target = missing[i]!;
+		try {
+			await mkdir(target);
+		} catch (err: unknown) {
+			if ((err as { code?: string }).code === "EEXIST") {
+				const st = await stat(target);
+				if (st.isDirectory()) continue;
+			}
+			throw err;
+		}
+	}
 }
 
 /** Sync variant for callers that already know the post-write mtime. */

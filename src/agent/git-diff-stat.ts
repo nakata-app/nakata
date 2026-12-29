@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { isGitDirectorySync } from "../utils/git-detect.ts";
 
 export interface GitDiffTotals { files: number; added: number; removed: number }
 
@@ -43,6 +44,7 @@ async function untrackedTotals(cwd: string): Promise<{ files: number; added: num
 }
 
 export async function readGitDiffStat(cwd: string): Promise<string | null> {
+	if (!isGitDirectorySync(cwd)) return null;
 	const trackedStat = await execGit(cwd, ["diff", "--stat"]);
 	if (trackedStat === null) return null;
 	const untracked = await untrackedTotals(cwd);

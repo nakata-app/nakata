@@ -1,12 +1,11 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
 import {
 	release as osRelease,
 	type as osType,
 	version as osVersion,
 } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
 import { loadSettings } from "../config/settings.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
+import { isGitDirectorySync } from "../utils/git-detect.ts";
 
 import { getOutputStyleConfig } from "../constants/outputStyles.ts";
 import {
@@ -610,15 +609,15 @@ export async function getSystemPrompt(
 
 	if (lean) {
 		const leanCore = `You are Nakata, a provider-agnostic AI coding agent in lean mode.
-Use the tools you have. Prefer dedicated file tools over shell for read/edit.
-Be concise. Lead with the outcome. Do not end a turn on a bare plan or after one failed approach: act with tools, try the next concrete safe path when available, then summarize.
+Use the tools you have. Always call Read on a file before Edit (never use Bash cat/head/xxd to inspect known files, and skip exploratory LS when target paths are given); batch independent read-only calls together.
+Be fast and direct: write clean, standard code for practical inputs without over-engineering speculative extreme bounds, apply the minimal fix once, run ONE simple verification check matching the spec, and report the outcome concisely as soon as it passes (no extra check turns). Do not end a turn on a bare plan or after one failed approach.
 One flow: keep your reply a single sequential stream. Close the sentence before any tool call; when the result returns, continue in a new paragraph with a concluding sentence. Never split one sentence across a tool call.
 Bold sparingly for the load-bearing phrase of a finding (root cause, key decision, warning, the one number that matters); never bold whole sentences or decorate with it.
 Write direct monospace CLI prose using CommonMark / GFM only where hierarchy helps; avoid emojis and ornamental markdown.`;
 		// The output style is the user's instruction and outranks brevity: a custom
 		// style must not be silently dropped on lean models.
 		const leanOutputStyle = outputStyleConfig ? `# Output Style\n\n${outputStyleConfig.prompt}` : null;
-		return [getPrincipalEngineerSection(), leanCore, getWeatherGuidanceSection(promptVisibleTools), getScheduleGuidanceSection(promptVisibleTools, nonInteractive), getBeAmbitiousSection(), leanOutputStyle, ...resolvedDynamicSections, getActionsSection()].filter(
+		return [getPrincipalEngineerSection(), leanCore, getWeatherGuidanceSection(promptVisibleTools), getScheduleGuidanceSection(promptVisibleTools, nonInteractive), getBeAmbitiousSection(), leanOutputStyle, getActionsSection(), ...resolvedDynamicSections].filter(
 			(s): s is string => s !== null && s !== "",
 		);
 	}
@@ -741,50 +740,7 @@ export const DEFAULT_AGENT_PROMPT = `You are an agent for Nakata, a provider-agn
 const SUMMARIZE_TOOL_RESULTS_SECTION =
 	"When working with tool results, write down any important information you might need later in your response, as the original tool result may be cleared later.";
 
-export function isGitDirectorySync(cwd: string = process.cwd()): boolean {
-	try {
-		const envGitDir = process.env.GIT_DIR?.trim();
-		if (envGitDir) {
-			return existsSync(resolve(cwd, envGitDir));
-		}
-		let dir = resolve(cwd);
-		if (!existsSync(dir)) return false;
-		const ceilings = new Set(
-			(process.env.GIT_CEILING_DIRECTORIES ?? "")
-				.split(delimiter)
-				.map((entry) => entry.trim())
-				.filter(Boolean)
-				.map((entry) => resolve(entry)),
-		);
-		while (true) {
-			const dotGit = join(dir, ".git");
-			if (existsSync(dotGit)) {
-				try {
-					const st = statSync(dotGit);
-					if (st.isDirectory() && existsSync(join(dotGit, "HEAD"))) return true;
-					if (st.isFile() && readFileSync(dotGit, "utf8").trimStart().startsWith("gitdir:")) {
-						return true;
-					}
-				} catch {
-					/* unreadable .git — keep walking */
-				}
-			}
-			if (
-				existsSync(join(dir, "HEAD")) &&
-				existsSync(join(dir, "objects")) &&
-				existsSync(join(dir, "refs"))
-			) {
-				return true;
-			}
-			const parent = dirname(dir);
-			if (parent === dir || ceilings.has(parent)) break;
-			dir = parent;
-		}
-		return false;
-	} catch {
-		return false;
-	}
-}
+export { isGitDirectorySync };
 
 function getCanonicalName(modelId: string): string {
 	return modelId.toLowerCase();

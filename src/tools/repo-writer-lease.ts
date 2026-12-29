@@ -12,6 +12,7 @@ import {
 import { isAbsolute, join, resolve } from "node:path";
 import { isReadOnlyBashCommand } from "../permission/shell-classifier.ts";
 import { withDirLock } from "../utils/dir-lock.ts";
+import { isGitDirectorySync } from "../utils/git-detect.ts";
 import type { ToolContext } from "./types.ts";
 
 const FILE_MUTATORS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
@@ -62,6 +63,12 @@ function repoIdentity(cwd: string): RepoIdentity | null {
 	const now = Date.now();
 	const cached = repoIdentityCache.get(cwd);
 	if (cached && cached.expiresAt > now) return cached.value;
+
+	if (!isGitDirectorySync(cwd)) {
+		if (repoIdentityCache.size > 64) repoIdentityCache.clear();
+		repoIdentityCache.set(cwd, { value: null, expiresAt: now + REPO_IDENTITY_CACHE_TTL_MS });
+		return null;
+	}
 
 	// Fetch all 3 paths in a single bounded git rev-parse call instead of 3 separate spawns.
 	const raw = git(cwd, ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"]);

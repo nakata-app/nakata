@@ -105,7 +105,7 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 		expect("prompt_cache_key" in body).toBe(false);
 	});
 
-	test("emits stable OpenRouter session_id and prompt_cache_key across turns, dynamic context, and compaction markers", () => {
+	test("emits stable OpenRouter prompt_cache_key across turns and shared static prefixes while preserving gateway session_id", () => {
 		const orBase = "https://openrouter.ai/api/v1";
 		const turn1 = prepareOpenAIWire(
 			{
@@ -119,6 +119,7 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 				],
 				tools: [],
 				maxTokens: 1024,
+				cacheSessionId: "sess-1",
 			},
 			{ providerType: "openrouter", baseURL: orBase },
 		).buildBody(undefined);
@@ -134,6 +135,7 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 				],
 				tools: [],
 				maxTokens: 1024,
+				cacheSessionId: "sess-1",
 			},
 			{ providerType: "openrouter", baseURL: orBase },
 		).buildBody(undefined);
@@ -145,14 +147,42 @@ describe("openai-wire local Ollama and DeepSeek preparation", () => {
 				messages: [{ type: "user", content: "Different task altogether" }],
 				tools: [],
 				maxTokens: 1024,
+				cacheSessionId: "sess-2",
 			},
 			{ providerType: "openrouter", baseURL: orBase },
 		).buildBody(undefined);
 
-		expect(typeof turn1.session_id).toBe("string");
-		expect(turn1.session_id).toBe(turn1.prompt_cache_key);
-		expect(turn2Compacted.session_id).toBe(turn1.session_id);
-		expect(otherSession.session_id).not.toBe(turn1.session_id);
+		expect(typeof turn1.prompt_cache_key).toBe("string");
+		expect("session_id" in turn1).toBe(false);
+		expect(turn2Compacted.prompt_cache_key).toBe(turn1.prompt_cache_key);
+		expect(otherSession.prompt_cache_key).toBe(turn1.prompt_cache_key);
+
+		// Different system prompts still receive distinct OpenRouter prefix keys, and
+		// empty-system calls fall back to session_id + prompt_cache_key.
+		const otherSys = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "other-sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 1024,
+			},
+			{ providerType: "openrouter", baseURL: orBase },
+		).buildBody(undefined);
+		expect(otherSys.prompt_cache_key).not.toBe(turn1.prompt_cache_key);
+
+		const noSys = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 1024,
+				cacheSessionId: "sess-nosys",
+			},
+			{ providerType: "openrouter", baseURL: orBase },
+		).buildBody(undefined);
+		expect(noSys.session_id).toBe(noSys.prompt_cache_key);
 
 		// Non-OpenRouter endpoints and empty histories never receive OpenRouter routing fields.
 		expect(openRouterCacheKey("http://127.0.0.1:11434/v1", "deepseek-v4.1-flash", [{ type: "user", content: "hi" }])).toBeUndefined();
@@ -254,5 +284,81 @@ describe("OpenAIProvider stream error cleanup", () => {
 			role: "system",
 			content: "sys prompt",
 		});
+	});
+
+	test("skips DeepSeek reasoning_content round-trip on OpenRouter & Go gateway while preserving direct DeepSeek", () => {
+		const history: CompletionRequest["messages"] = [
+			{ type: "user", content: "hi" },
+			{ type: "assistant", content: "done", thinking: "huge reasoning block" },
+			{ type: "user", content: "next" },
+		];
+		const orWire = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: history,
+				tools: [],
+				maxTokens: 256,
+			},
+			{ providerType: "openrouter", baseURL: "https://openrouter.ai/api/v1" },
+		).buildBody(undefined);
+		const orAsst = orWire.messages[2] as { reasoning_content?: string };
+		expect(orAsst.reasoning_content).toBeUndefined();
+
+		const gwWire = prepareOpenAIWire(
+			{
+				model: "deepseek-v4.1-flash",
+				systemPrompt: "sys",
+				messages: history,
+				tools: [],
+				maxTokens: 256,
+			},
+			{ providerType: "custom", baseURL: "https://nakata.app/cli-v1" },
+		).buildBody(undefined);
+		const gwAsst = gwWire.messages[2] as { reasoning_content?: string };
+		expect(gwAsst.reasoning_content).toBeUndefined();
+
+		const directWire = prepareOpenAIWire(
+			{
+				model: "deepseek-reasoner",
+				systemPrompt: "sys",
+				messages: history,
+				tools: [],
+				maxTokens: 256,
+			},
+			{ providerType: "deepseek", baseURL: "https://api.deepseek.com/v1" },
+		).buildBody(undefined);
+		const directAsst = directWire.messages[2] as { reasoning_content?: string };
+		expect(directAsst.reasoning_content).toBe("huge reasoning block");
+	});
+
+	test("caps OpenRouter DeepSeek low effort via reasoning.max_tokens instead of open-ended reasoning_effort", () => {
+		const orWire = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 256,
+				reasoningEffort: "low",
+			},
+			{ providerType: "openrouter", baseURL: "https://openrouter.ai/api/v1" },
+		).buildBody(undefined);
+		expect(orWire.reasoning_effort).toBeUndefined();
+		expect(orWire.reasoning).toEqual({ max_tokens: 512 });
+
+		const orHighWire = prepareOpenAIWire(
+			{
+				model: "deepseek/deepseek-v4.1-flash-1214",
+				systemPrompt: "sys",
+				messages: [{ type: "user", content: "hi" }],
+				tools: [],
+				maxTokens: 256,
+				reasoningEffort: "high",
+			},
+			{ providerType: "openrouter", baseURL: "https://openrouter.ai/api/v1" },
+		).buildBody(undefined);
+		expect(orHighWire.reasoning_effort).toBe("high");
+		expect(orHighWire.reasoning).toBeUndefined();
 	});
 });

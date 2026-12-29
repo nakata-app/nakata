@@ -135,7 +135,7 @@ export async function setupHeadlessHooksAndPlugins(
 		...((opts.env ?? process.env) as Record<string, string>),
 		SVELKA_PROJECT_DIR: opts.cwd,
 	};
-	if (!opts.developmentChild) {
+	if (!opts.developmentChild && !opts.lean) {
 		await loadConfiguredPlugins(opts.settings.plugins as never, opts.cwd);
 	}
 	return new HookManager({
@@ -157,6 +157,7 @@ export interface WireHeadlessShadowUniverseOptions {
 	registry: ToolRegistry;
 	ctx: ToolContext;
 	sessionId: string;
+	lean?: boolean;
 }
 
 /** Wire Shadow Universe counterfactual explorer + optional auto-capture hooks. */
@@ -166,10 +167,13 @@ export async function wireHeadlessShadowUniverse(
 	shadowCapture: ((call: ToolCall) => void) | undefined;
 	shadowPriors: ((call: ToolCall) => Promise<string>) | undefined;
 }> {
-	const { createShadowUniverse } = await import("../shadow/engine.js");
 	const shadowSettings = opts.settings.shadow as
 		| import("../shadow/types.js").ShadowSettings
 		| undefined;
+	if (opts.lean && shadowSettings?.autoCapture !== true) {
+		return { shadowCapture: undefined, shadowPriors: undefined };
+	}
+	const { createShadowUniverse } = await import("../shadow/engine.js");
 	const shadowUniverse = createShadowUniverse(
 		{
 			provider: opts.provider,
@@ -276,7 +280,7 @@ export async function startHeadlessMcpAndLsp(opts: {
 	process.once("exit", () => mcp.shutdown());
 
 	const lsp = new LspManager(opts.ctx.cwd);
-	if (!opts.developmentChild) lsp.start((msg) => writeStderr(`${msg}\n`));
+	if (!opts.developmentChild && !opts.lean) lsp.start((msg) => writeStderr(`${msg}\n`));
 	if (lsp.hasServers()) {
 		opts.ctx.lspDiagnostics = (p, t) =>
 			Promise.race([

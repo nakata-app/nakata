@@ -17,7 +17,7 @@
 //   • trailing-newline strip on deletion
 
 import { readdirSync, realpathSync, statSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -25,7 +25,7 @@ import {
   join,
   sep,
 } from "node:path";
-import { detectBufferEncoding, expandToolPath, freshReadError, recordFileState } from "./file-state.ts";
+import { detectBufferEncoding, ensureParentDir, expandToolPath, freshReadError, recordFileState } from "./file-state.ts";
 import { withDiagnostics } from "./lsp-diagnostics.ts";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 
@@ -386,7 +386,7 @@ async function executeEdit(
     if (fileContent === null) {
       // File doesn't exist yet, create it (with parent dirs).
       try {
-        await mkdir(dirname(absoluteFilePath), { recursive: true });
+        await ensureParentDir(dirname(absoluteFilePath));
         await writeFile(absoluteFilePath, new_string, "utf-8");
       } catch (err: unknown) {
         return {

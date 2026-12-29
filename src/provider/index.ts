@@ -148,10 +148,6 @@ function resolveEffort(): WireEffort | undefined {
 	return resolveRuntimeEffort();
 }
 
-function defaultEffort(_type: ProviderType, model: string): "low" | undefined {
-	return defaultModelEffort(model);
-}
-
 /** Runtime effort from env, for sub-agent spawns where the baked-in provider configEffort may be stale after /effort. */
 export function runtimeEffort(): WireEffort | undefined {
 	return resolveRuntimeEffort();
@@ -266,6 +262,16 @@ export function isLocalOllamaModel(model: string): boolean {
 	return !(model in OLLAMA_MODEL_IDS) && !catalogForType("ollama").includes(model);
 }
 
+function runtimeModelSettings(model: string): Pick<ProviderConfig, "maxTokens" | "temperature" | "reasoningEffort"> {
+	return {
+		maxTokens: effectiveMaxTokens(model, Number.parseInt(process.env.SVELKA_MAX_TOKENS ?? "8192", 10)),
+		temperature: process.env.SVELKA_TEMPERATURE
+			? Number.parseFloat(process.env.SVELKA_TEMPERATURE)
+			: undefined,
+		reasoningEffort: resolveEffort() ?? defaultModelEffort(model),
+	};
+}
+
 function buildConfig(
 	type: ProviderType,
 	model: string,
@@ -295,11 +301,7 @@ function buildConfig(
 		apiKey,
 		baseUrl,
 		model,
-		maxTokens: effectiveMaxTokens(model, Number.parseInt(process.env.SVELKA_MAX_TOKENS ?? "8192", 10)),
-		temperature: process.env.SVELKA_TEMPERATURE
-			? Number.parseFloat(process.env.SVELKA_TEMPERATURE)
-			: undefined,
-		reasoningEffort: resolveEffort() ?? defaultEffort(type, model),
+		...runtimeModelSettings(model),
 		...(explicitSelection ? { explicit: true } : {}),
 		route: Object.freeze({
 			model, provider: type, endpoint: baseUrl, transport: transportFor(type),
@@ -383,6 +385,7 @@ function customProviderConfig(
 		model,
 		apiKey,
 		baseUrl: matched.config.baseUrl,
+		...runtimeModelSettings(matched.wireModel),
 		explicit: true,
 	};
 }

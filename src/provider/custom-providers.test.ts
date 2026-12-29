@@ -517,4 +517,60 @@ describe("custom-providers", () => {
 			allow_fallbacks: false,
 		});
 	});
+
+	test("applies defaultModelEffort and effectiveMaxTokens to custom provider configs", () => {
+		const home = makeTempHome();
+		const prevEffort = process.env.SVELKA_EFFORT;
+		const prevNakataEffort = process.env.NAKATA_EFFORT;
+		delete process.env.SVELKA_EFFORT;
+		delete process.env.NAKATA_EFFORT;
+		mkdirSync(join(home, ".nakata"), { recursive: true });
+		writeFileSync(
+			join(home, ".nakata", "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					oropenrouter: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						models: ["deepseek/deepseek-v4.1-flash-1214"],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		process.env.TEST_CUSTOM_GW_KEY = "sk-test-123";
+		resetCustomProvidersCacheForTest();
+
+		try {
+			const cfg = resolveProviderConfig("oropenrouter/deepseek/deepseek-v4.1-flash-1214");
+			expect(cfg.reasoningEffort).toBe("low");
+			expect(cfg.maxTokens).toBeGreaterThanOrEqual(16384);
+
+			const wire = prepareOpenAIWire(
+				{
+					model: "deepseek/deepseek-v4.1-flash-1214",
+					systemPrompt: "sys",
+					messages: [{ type: "user", content: "hi" }],
+					tools: [],
+					maxTokens: cfg.maxTokens ?? 8192,
+				},
+				{
+					providerType: cfg.type,
+					baseURL: cfg.baseUrl ?? "https://openrouter.ai/api/v1",
+					configEffort: cfg.reasoningEffort,
+				},
+			);
+			const body = wire.buildBody(undefined) as unknown as {
+				reasoning?: { max_tokens?: number };
+			};
+			expect(body.reasoning).toEqual({ max_tokens: 512 });
+		} finally {
+			if (prevEffort === undefined) delete process.env.SVELKA_EFFORT;
+			else process.env.SVELKA_EFFORT = prevEffort;
+			if (prevNakataEffort === undefined) delete process.env.NAKATA_EFFORT;
+			else process.env.NAKATA_EFFORT = prevNakataEffort;
+		}
+	});
 });

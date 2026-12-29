@@ -223,11 +223,6 @@ async function main(): Promise<void> {
 			process.exit(1);
 		}
 	}
-	// Wire the filesystem undo log so Write/Edit/MultiEdit record mutations and
-	// /undo can roll them back. Per-session + per-cwd (stored under .svelka/undo/).
-	ctx.undoLog = createUndoLog(ctx.cwd, started.handle.id);
-	// Wire the audit trail so every tool call is recorded (redacted) to disk.
-	ctx.auditLog = createAuditLog(ctx.cwd, started.handle.id);
 	// Lean: core tool surface only. Cuts ~10k tool-schema tokens/turn.
 	// Opt-in via --lean or SVELKA_LEAN=1 (headless micro-fixes, CI, dogfood).
 	const developmentChild = isDevelopmentChild();
@@ -237,6 +232,15 @@ async function main(): Promise<void> {
 		isEnvTruthy(process.env.SVELKA_LEAN);
 	// getSystemPrompt / memdir read SVELKA_LEAN from env; mirror --lean into env.
 	if (lean) process.env.SVELKA_LEAN = "1";
+	// Lean single-shot runs skip workspace .svelka/{undo,audit} directory creation so
+	// clean git working trees never gain untracked `.svelka/` entries or extra fsyncs.
+	if (!lean) {
+		// Wire the filesystem undo log so Write/Edit/MultiEdit record mutations and
+		// /undo can roll them back. Per-session + per-cwd (stored under .svelka/undo/).
+		ctx.undoLog = createUndoLog(ctx.cwd, started.handle.id);
+		// Wire the audit trail so every tool call is recorded (redacted) to disk.
+		ctx.auditLog = createAuditLog(ctx.cwd, started.handle.id);
+	}
 	const commandRegistry = buildCommandRegistry();
 	// User-defined slash commands from .nakata/commands/*.md.
 	// Built-ins win on a name collision (a stray file can't shadow /help).
@@ -353,9 +357,17 @@ async function main(): Promise<void> {
 		permFlags,
 		ctx,
 	});
-	// Discover skills (built-in + ~/.svelka/skills + <cwd>/.svelka/skills). Built
-	// before the system prompt so the available-skills section can be appended.
-	const skillRegistry = buildSkillRegistry(ctx.cwd);
+	// Discover skills (built-in + ~/.svelka/skills + <cwd>/.svelka/skills). In lean
+	// mode the skill catalog is omitted from prompts, so build lazily only if invoked.
+	let loadedSkillRegistry: ReturnType<typeof buildSkillRegistry> | undefined;
+	const getSkillRegistry = () => (loadedSkillRegistry ??= buildSkillRegistry(ctx.cwd));
+	const skillRegistry = lean
+		? {
+				load: (name: string) => getSkillRegistry().load(name),
+				all: () => getSkillRegistry().all(),
+			}
+		: getSkillRegistry();
+	const discoveredSkills = lean ? [] : skillRegistry.all();
 
 	// --model <id> override (parsed up top): pass it THROUGH resolveProviderConfig
 	// so it re-derives type/baseUrl/apiKey for that model's provider, spreading +
@@ -387,7 +399,7 @@ async function main(): Promise<void> {
 		undefined,
 		mcp.promptConnections(),
 		ctx.cwd,
-		skillRegistry.all(),
+		discoveredSkills,
 		{ nonInteractive: true, visibleToolNames },
 	);
 	const envSectionIdx = promptSections.findIndex((s) =>
@@ -474,45 +486,50 @@ async function main(): Promise<void> {
 		signal: ac.signal,
 	});
 
-	// Load persistent agent definitions from .svelka/agents/*.md
-	agentRegistry.load(ctx.cwd);
+	if (!lean) {
+		// Load persistent agent definitions from .svelka/agents/*.md
+		agentRegistry.load(ctx.cwd);
 
-	// Wire the sub-agent spawner onto the context so the Agent tool can run
-	// nested agents (each sub-agent is its own runQuery, with a
-	// tool set that excludes Agent, no recursive spawning). The same hook
-	// manager is threaded in so a sub-agent fires SubagentStop when it finishes.
-	const agentRunner = makeAgentRunner({
-		provider,
-		model: providerConfig.model,
-		maxTokens: providerConfig.maxTokens ?? 8192,
-		buildSystemPrompt: async (subTools) =>
-			(
-				await getSystemPrompt(
-					subTools,
-					providerConfig.model,
-					undefined,
-					undefined,
-					ctx.cwd,
-					skillRegistry.all(),
-					{ nonInteractive: true },
-				)
-			).join("\n\n"),
-		baseRegistry: registry,
-		baseCtx: ctx,
-		permission: { config: permConfig, ctx: { cwd: ctx.cwd } },
-		hooks,
-		signal: ac.signal,
-	});
-	ctx.spawnAgent = agentRunner.spawn;
-	ctx.swarmSessionId = session.id;
-	ctx.continueAgent = agentRunner.continueAgent;
-	ctx.readAgentOutput = agentRunner.readAgentOutput;
+		// Wire the sub-agent spawner onto the context so the Agent tool can run
+		// nested agents (each sub-agent is its own runQuery, with a
+		// tool set that excludes Agent, no recursive spawning). The same hook
+		// manager is threaded in so a sub-agent fires SubagentStop when it finishes.
+		const agentRunner = makeAgentRunner({
+			provider,
+			model: providerConfig.model,
+			maxTokens: providerConfig.maxTokens ?? 8192,
+			buildSystemPrompt: async (subTools) =>
+				(
+					await getSystemPrompt(
+						subTools,
+						providerConfig.model,
+						undefined,
+						undefined,
+						ctx.cwd,
+						discoveredSkills,
+						{ nonInteractive: true },
+					)
+				).join("\n\n"),
+			baseRegistry: registry,
+			baseCtx: ctx,
+			permission: { config: permConfig, ctx: { cwd: ctx.cwd } },
+			hooks,
+			signal: ac.signal,
+		});
+		ctx.spawnAgent = agentRunner.spawn;
+		ctx.swarmSessionId = session.id;
+		ctx.continueAgent = agentRunner.continueAgent;
+		ctx.readAgentOutput = agentRunner.readAgentOutput;
 
-	// Director dispatchers (Zeus, background Zeus, Nest, Fleet, Workflow).
-	wireDirectors({
-		ctx, provider, model: providerConfig.model, maxTokens: providerConfig.maxTokens ?? 8192,
-		registry, permission: { config: permConfig, ctx: { cwd: ctx.cwd } }, hooks, signal: ac.signal,
-	});
+		// Director dispatchers (Zeus, background Zeus, Nest, Fleet, Workflow).
+		wireDirectors({
+			ctx, provider, model: providerConfig.model, maxTokens: providerConfig.maxTokens ?? 8192,
+			registry, permission: { config: permConfig, ctx: { cwd: ctx.cwd } }, hooks, signal: ac.signal,
+		});
+	} else {
+		// Still keep exact sub-agent ctx.cwd contract visible even when lean skips eager wiring.
+		ctx.swarmSessionId = session.id;
+	}
 
 	const { shadowCapture, shadowPriors } = await wireHeadlessShadowUniverse({
 		settings: settings as Record<string, unknown>,
@@ -522,6 +539,7 @@ async function main(): Promise<void> {
 		registry,
 		ctx,
 		sessionId: session.id,
+		lean,
 	});
 
 	// A read-only snapshot of session state for slash commands.

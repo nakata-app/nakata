@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { execFile, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { rememberAdaptiveRuntimeContext } from "./adaptive-runtime-context.ts";
+import { isGitDirectorySync } from "../utils/git-detect.ts";
 import type { ProjectAttestation, SessionAttestation } from "./types.ts";
 
 const projectAttestations = new WeakSet<object>();
@@ -64,6 +65,9 @@ export async function attestRuntimeContextAsync(
 }> {
 	if (!input.sessionId.trim()) throw new Error("session attestation requires an id");
 	const canonical = realpathSync(input.cwd);
+	if (!isGitDirectorySync(canonical)) {
+		throw new Error("project attestation requires an initialized git repository with HEAD");
+	}
 	const [top, head, common] = await Promise.all([
 		execGit(canonical, ["rev-parse", "--show-toplevel"]),
 		execGit(canonical, ["rev-parse", "HEAD"]),
@@ -81,6 +85,9 @@ export function attestRuntimeContext(input: RuntimeAttestationInput): {
 } {
 	if (!input.sessionId.trim()) throw new Error("session attestation requires an id");
 	const canonical = realpathSync(input.cwd);
+	if (!isGitDirectorySync(canonical)) {
+		throw new Error("project attestation requires an initialized git repository with HEAD");
+	}
 	const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: canonical, encoding: "utf8" });
 	const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: canonical, encoding: "utf8" });
 	const common = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd: canonical, encoding: "utf8" });

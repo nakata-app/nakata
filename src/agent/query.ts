@@ -4,6 +4,8 @@
 // directly; runAgent is the only loop.
 
 import { ActMirror } from "../act/index.ts";
+import { nakataEnv } from "../compat/nakata-env.ts";
+import { isEnvTruthy } from "../utils/env.ts";
 import type { CheckpointRunner } from "../advisor/checkpoint-runner.ts";
 import { createAdvisorCompletionGate } from "../advisor/completion-gate.ts";
 import { composeCompletionGates } from "../advisor/gate-compose.ts";
@@ -484,13 +486,18 @@ export async function* runQuery(
 		opts.session?.cwd ??
 		opts.permission?.ctx.cwd ??
 		(guardConfig ? process.cwd() : undefined);
-	const guardDisabled = opts.executionGuard === false;
 	// Fail-closed is a promise to callers that asked for the guard. Callers that asked
 	// for nothing (plain `nakata -p`, source checkouts) keep working without the binary.
 	const guardRequired =
 		opts.executionGuard === true ||
 		guardConfig !== undefined ||
-		process.env.NAKATA_REQUIRE_EXECUTION_GUARD === "1";
+		process.env.NAKATA_REQUIRE_EXECUTION_GUARD === "1" ||
+		process.env.NAKATA_EXECUTION_GUARD === "1";
+	// Lean mode (--lean / SVELKA_LEAN=1) optimizes micro-tasks for latency and skips
+	// speculative Go guard subprocess startup + per-tool RPC unless explicitly opted in.
+	const guardDisabled =
+		opts.executionGuard === false ||
+		(!guardRequired && isEnvTruthy(nakataEnv("LEAN")));
 	const guardBinary = guardDisabled
 		? null
 		: resolveExecutionGuardBinary(guardConfig?.binaryPath);

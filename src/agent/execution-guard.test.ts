@@ -450,4 +450,56 @@ describe("Execution Guard & Evidence Engine (TS <-> Go JSON-RPC 2.0)", () => {
 		expect(classifyGuardActionType("Bash", { command: `node -e "console.log('all tests passed')"` })).toBe("command_exec");
 		expect(classifyGuardActionType("Bash", { command: `grep "node --test" README.md` })).toBe("command_exec");
 	});
+
+	test("lean mode skips unrequested guard auto-start while explicit executionGuard still fails closed", async () => {
+		const { cwd, guardHome } = fixtureGitRepo();
+		const prevLean = process.env.SVELKA_LEAN;
+		try {
+			process.env.SVELKA_LEAN = "1";
+			// Unrequested guard in lean mode runs directly without spawning/requiring binary.
+			const unrequestedProvider = scriptedProvider([[{ type: "text", content: "lean ok" }]]);
+			const unrequestedEvents: EngineEvent[] = [];
+			for await (const ev of runQuery({
+				provider: unrequestedProvider,
+				model: "mock-guard",
+				systemPrompt: "sys",
+				maxTokens: 64,
+				tools: [],
+				executeTool: async () => ({ content: "ok" }),
+				messages: [{ type: "user", content: "Do lean work" }],
+				evolution: { enabled: false, cwd, home: guardHome },
+			})) {
+				unrequestedEvents.push(ev);
+			}
+			expect(unrequestedEvents.find((e) => e.type === "done")?.outcome).toBe("VERIFIED");
+
+			// Explicit executionGuard still enforces fail-closed in lean mode.
+			const explicitEvents: EngineEvent[] = [];
+			for await (const ev of runQuery({
+				provider: scriptedProvider([[{ type: "text", content: "Done!" }]]),
+				model: "mock-guard",
+				systemPrompt: "sys",
+				maxTokens: 64,
+				tools: [],
+				executeTool: async () => ({ content: "ok" }),
+				messages: [{ type: "user", content: "Must fail closed" }],
+				evolution: { enabled: false, cwd, home: guardHome },
+				executionGuard: {
+					binaryPath: join(guardHome, "missing-guard"),
+					guardHome,
+					enforce: true,
+				},
+			})) {
+				explicitEvents.push(ev);
+			}
+			const errEv = explicitEvents.find((e) => e.type === "error");
+			expect(errEv?.type).toBe("error");
+			expect(errEv?.error).toContain("fail-closed");
+		} finally {
+			if (prevLean === undefined) delete process.env.SVELKA_LEAN;
+			else process.env.SVELKA_LEAN = prevLean;
+			rmSync(cwd, { recursive: true, force: true });
+			rmSync(guardHome, { recursive: true, force: true });
+		}
+	});
 });

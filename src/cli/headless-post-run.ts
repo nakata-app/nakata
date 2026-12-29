@@ -44,16 +44,15 @@ export async function runHeadlessPostRunVerification(
 ): Promise<HeadlessPostRunVerificationResult> {
 	const env = opts.env ?? process.env;
 	const verificationEnabled = env.SVELKA_VERIFICATION_AGENT === "1";
+	let exitCode = opts.exitCode;
+	let finalVerification: VerificationResult | null = null;
+	if (!verificationEnabled || exitCode !== 0) {
+		return { exitCode, finalVerification };
+	}
 	const verificationConversation = opts.readConversation
 		? opts.readConversation()
 		: (readSession(opts.sessionId, opts.cwd, runtimeHome(), 2000) as ConversationMessage[]);
-	let exitCode = opts.exitCode;
-	let finalVerification: VerificationResult | null = null;
-	if (
-		verificationEnabled &&
-		exitCode === 0 &&
-		hasMutationAfterLatestUser(verificationConversation)
-	) {
+	if (hasMutationAfterLatestUser(verificationConversation)) {
 		const writeStderr = opts.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
 		const verify = opts.verify ?? runVerification;
 		try {

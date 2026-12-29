@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isGitDirectorySync } from "../utils/git-detect.ts";
 import type { EngineEvent } from "../agent/engine.ts";
 import type { ToolCall, ToolDefinition } from "../types/core.ts";
 import type {
@@ -122,6 +123,9 @@ function captureWorkspaceStateWalk(cwd: string): WorkspaceSnapshot {
 }
 
 export function captureWorkspaceState(cwd: string): WorkspaceSnapshot {
+	if (!isGitDirectorySync(cwd)) {
+		return captureWorkspaceStateWalk(cwd);
+	}
 	const files = new Map<string, string>();
 	let complete = true;
 	let names: string[] = [];
@@ -197,6 +201,7 @@ export function diffWorkspace(
 }
 
 function repositoryHead(cwd: string): string | null {
+	if (!isGitDirectorySync(cwd)) return null;
 	try {
 		return execFileSync("git", ["-C", cwd, "rev-parse", "HEAD"], {
 			encoding: "utf8",

@@ -4,9 +4,9 @@
 // src/tools/write.ts + FileWriteTool/FileWriteTool.ts, stripped of all
 // TUI/analytics/LSP/VSCode coupling.
 
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, } from "node:path";
-import { detectBufferEncoding, expandToolPath, freshReadError, recordFileState } from "./file-state.ts";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { detectBufferEncoding, ensureParentDir, expandToolPath, freshReadError, recordFileState } from "./file-state.ts";
 import { withDiagnostics } from "./lsp-diagnostics.ts";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 
@@ -103,8 +103,7 @@ async function executeWrite(
 
   // ── Write ────────────────────────────────────────────────────────────────
   try {
-    // Create parent directories if needed (faithful to mkdirSync call).
-    await mkdir(dirname(filePath), { recursive: true });
+    await ensureParentDir(dirname(filePath));
 
     // Write in the file's detected encoding, content verbatim (no line-ending
     // rewrite). Faithful to writeTextContent(path, content, enc, 'LF').

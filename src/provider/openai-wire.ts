@@ -53,9 +53,22 @@ export function openRouterCacheKey(
 	wireModel: string,
 	messages: readonly ConversationMessage[],
 	cacheSessionId?: string,
+	systemPrompt?: string,
 ): string | undefined {
 	if (!baseUrl || (!/^https:\/\/openrouter\.ai\//.test(baseUrl) && !isNakataGoGatewayUrl(baseUrl))) {
 		return undefined;
+	}
+	const trimmedSys = systemPrompt?.trim();
+	// On direct OpenRouter, anchoring prompt_cache_key on (model + static system prompt)
+	// without per-session random session_id lets sequential AND concurrent runs with
+	// the same system prompt share warm Turn-1 KV cache blocks instead of scattering
+	// Turn 1 onto cold upstream replicas.
+	if (/^https:\/\/openrouter\.ai\//.test(baseUrl) && trimmedSys) {
+		const digest = createHash("sha256")
+			.update(`${wireModel}\0sys\0${trimmedSys}`)
+			.digest("hex")
+			.slice(0, 16);
+		return `nk-${digest}`;
 	}
 	const trimmedSessionId = cacheSessionId?.trim();
 	if (trimmedSessionId) {
@@ -380,15 +393,17 @@ function toImageUrlPart(img: ImageContent): ChatCompletionContentPart {
 export function toOpenAIMessages(
 	messages: CompletionRequest["messages"],
 	model?: string,
+	opts?: { retainReasoning?: boolean },
 ): ChatCompletionMessageParam[] {
 	// Retained reasoning: only wire families whose API round-trips the field
 	// may receive it. DeepSeek thinking mode REQUIRES the prior assistant
 	// reasoning_content on the follow-up call (otherwise 400 "must be passed
 	// back"); OpenAI / o-series chat completions are stateless (reasoning is
 	// never part of context per official docs), GLM/Kimi/MiniMax strict
-	// validation REJECTS unknown assistant fields. Sending it only here keeps
-	// every other wire byte-for-byte unchanged.
-	const roundTripReasoning = supportsRetainedReasoning(model ?? "");
+	// validation REJECTS unknown assistant fields. OpenRouter routes across
+	// stateless providers where replaying giant reasoning_content breaks KV-cache
+	// prefixes, so callers targeting OpenRouter disable round-tripping there.
+	const roundTripReasoning = (opts?.retainReasoning ?? true) && supportsRetainedReasoning(model ?? "");
 	const result: ChatCompletionMessageParam[] = [];
 	let pendingVisual: ChatCompletionContentPart[] = [];
 	const flushVisual = (): void => {
@@ -560,7 +575,14 @@ export function prepareOpenAIWire(
 				...(effectiveSystemPrompt?.trim()
 					? [systemMessage(effectiveSystemPrompt, wireModel)]
 					: []),
-				...toOpenAIMessages(preparedMessages, wireModel),
+				...toOpenAIMessages(preparedMessages, wireModel, {
+					retainReasoning: !(
+						options.baseURL &&
+						(/^https:\/\/openrouter\.ai\//.test(options.baseURL) ||
+							isNakataGoGatewayUrl(options.baseURL)) &&
+						modelTail(wireModel).startsWith("deepseek-")
+					),
+				}),
 			]),
 			...(toolsForCall ? { tools: toolsForCall } : {}),
 			...(toolsForCall && wireToolChoice ? { tool_choice: wireToolChoice } : {}),
@@ -571,25 +593,42 @@ export function prepareOpenAIWire(
 			// gpt-5.6-* / o-series require "none" when tools are present,
 			// otherwise tool calls fail with 400 in /v1/chat/completions.
 			// GLM-5.3 family: "medium" is rejected server-side, mapped to "low".
+			// On OpenRouter DeepSeek, cap "low" effort with reasoning.max_tokens=512
+			// rather than open-ended reasoning_effort="low" (several OpenRouter
+			// upstreams otherwise emit 1k-8k thinking tokens at low effort, while
+			// too tight a cap risks mid-thought truncation on non-trivial edits).
 			...(toolsForCall && useMaxCompletionTokens(wireModel)
 				? { reasoning_effort: "none" as const }
-				: effort && supportsReasoningEffort(wireModel)
-					? { reasoning_effort: resolveWireEffort(effort, wireModel, options.baseURL) }
-					: {}),
+				: /^https:\/\/openrouter\.ai\//.test(options.baseURL) &&
+					  effort === "low" &&
+					  modelTail(wireModel).startsWith("deepseek-")
+					? { reasoning: { max_tokens: 512 } }
+					: effort && supportsReasoningEffort(wireModel)
+						? { reasoning_effort: resolveWireEffort(effort, wireModel, options.baseURL) }
+						: {}),
 			stream: true,
 			// OpenAI/DeepSeek only stream usage when this is set; it arrives on a
 			// trailing choices-less chunk after finish_reason.
 			stream_options: { include_usage: true },
-			// Pin OpenRouter multi-turn sessions to one upstream provider + KV replica
-			// from request #1 (prevents cross-provider/worker cache misses).
+			// Pin OpenRouter multi-turn sessions (and warm Turn-1 static prefixes)
+			// to a sticky KV-cache replica. Omit per-session session_id on direct
+			// OpenRouter when anchored by static system prompt so concurrent runs
+			// converge on the same warm provider without Turn-1 scattering.
 			...(() => {
 				const cacheKey = openRouterCacheKey(
 					options.baseURL,
 					wireModel,
 					request.messages,
 					request.cacheSessionId,
+					effectiveSystemPrompt,
 				);
-				return cacheKey ? { session_id: cacheKey, prompt_cache_key: cacheKey } : {};
+				if (!cacheKey) return {};
+				const sharedPrefixRoute =
+					/^https:\/\/openrouter\.ai\//.test(options.baseURL) &&
+					Boolean(effectiveSystemPrompt?.trim());
+				return sharedPrefixRoute
+					? { prompt_cache_key: cacheKey }
+					: { session_id: cacheKey, prompt_cache_key: cacheKey };
 			})(),
 			// Pass through OpenRouter provider routing rules (e.g. only/order/allow_fallbacks)
 			// configured on a custom-providers.json entry (per-model override first,
