@@ -7,6 +7,7 @@ import { detectUltrathink } from "../agent/ultrathink.ts";
 import { createFrameWriter } from "../interactive-core/frame-writer.ts";
 import { createRenderScheduler } from "../interactive-core/render-scheduler.ts";
 import type { TurnState } from "../interactive-core/turn-state.ts";
+import { hasLiveSchedule } from "../tasks/schedule-badge.ts";
 import { listBackground } from "../tools/bg-process.ts";
 import type { ComposerAutocomplete } from "./composer-autocomplete.ts";
 import type { InputState } from "./input-state.ts";
@@ -283,7 +284,8 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 			detectUltrathink(deps.input.text) ||
 			(welcomeShowing && !remoteSession) ||
 			idleMascotVisible ||
-			deps.overlays.swarmInspector !== null;
+			deps.overlays.swarmInspector !== null ||
+			hasLiveSchedule();
 		const tickMs =
 			deps.animationTickMs ?? (busy || welcomeShowing ? BRAILLE_SPINNER_TICK_MS : ANIMATION_TICK_MS);
 		if (animate && (!animTickTimer || animTickMs !== tickMs)) {

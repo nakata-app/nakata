@@ -154,7 +154,18 @@ function projectTools(rows: TranscriptRow[], phase: ActivityPhaseKey, close = fa
 	const first = rows[0]!;
 	const actors = [...new Set(rows.map((row) => row.actor).filter((actor): actor is string => Boolean(actor)))];
 	const actor = actors.length === 1 ? actors[0] : undefined;
-	const status = !close && rows.some((row) => row.status === "live")
+	// Wait groups (BashOutput polls) flicker without this guard: each poll
+	// row completes as soon as its result returns, so between two polls the
+	// group would flip "Waiting" -> "Waited" -> "Waiting" at poll cadence
+	// while the bg process is still running. The process itself is still
+	// live exactly when the LATEST poll result shows "Status: running",
+	// so keep the group live (and titled "Waiting") until that changes.
+	const lastBgPoll = [...rows].reverse().find(
+		(row) => row.name === "BashOutput" && row.status !== "live",
+	);
+	const lastBgPollStillRunning =
+		lastBgPoll !== undefined && /^Status:\s*running\b/im.test(lastBgPoll.content ?? "");
+	const status = !close && (rows.some((row) => row.status === "live") || lastBgPollStillRunning)
 		? "live"
 		: rows.some((row) => row.status === "error")
 			? "error"

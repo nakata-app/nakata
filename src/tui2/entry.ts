@@ -64,7 +64,7 @@ import {
 	setSessionClosedAt,
 } from "../session/store.ts";
 import { loadUsage } from "../session/usage.ts";
-import { buildScheduleBadge } from "../tasks/schedule-badge.ts";
+import { buildScheduleBadge, scheduleGlyphBlinkPhase } from "../tasks/schedule-badge.ts";
 import {
 	clearAllSchedules,
 	formatScheduleFireReminder,
@@ -822,6 +822,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			hoveredSessionTabId,
 			bgShells,
 			activeScheduleBadge: buildScheduleBadge(),
+			scheduleGlyphBlink: scheduleGlyphBlinkPhase() === 1,
 			customStatus: customStatusText,
 			wireStatus: (() => {
 				const w = wireListenerStatus();

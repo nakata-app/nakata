@@ -513,6 +513,7 @@ export function renderStatusBar(
 				| "cwd"
 				| "bgShells"
 				| "activeScheduleBadge"
+				| "scheduleGlyphBlink"
 				| "needsYou"
 				| "customStatus"
 				| "wireStatus"
@@ -546,7 +547,12 @@ export function renderStatusBar(
 	// processes are still running, so a long job is not mistaken for idle.
 	const shells = state.bgShells ?? 0;
 	const schedBadge = state.activeScheduleBadge?.trim();
-	if (schedBadge) leftRaw += ` · ${schedBadge}`;
+	if (schedBadge) {
+		// Schedule active: the badge text stays readable; the ⏱ glyph
+		// bright/dim pulse marks the session as timer-waiting, not idle.
+		const glyph = state.scheduleGlyphBlink ? "·" : "⏱";
+		leftRaw += ` · ${glyph} ${schedBadge}`;
+	}
 	const needsYou = Math.max(0, state.needsYou ?? 0);
 	if (needsYou > 0) leftRaw += ` · Needs You (${needsYou})`;
 	const custom = state.customStatus?.trim();
@@ -617,6 +623,7 @@ export function renderStatusBar(
 				composerTarget: state.composerTarget,
 				todoProgress: state.todoProgress,
 				schedBadge,
+				scheduleGlyphBlink: state.scheduleGlyphBlink,
 				needsYou,
 				wireStatus: state.wireStatus,
 				shells,
@@ -671,6 +678,7 @@ function renderLedgerStatusLine(opts: {
 	composerTarget?: string;
 	todoProgress?: ViewState["todoProgress"];
 	schedBadge?: string;
+	scheduleGlyphBlink?: boolean;
 	needsYou: number;
 	wireStatus?: ViewState["wireStatus"];
 	shells: number;
@@ -689,6 +697,7 @@ function renderLedgerStatusLine(opts: {
 		composerTarget,
 		todoProgress,
 		schedBadge,
+		scheduleGlyphBlink,
 		needsYou,
 		wireStatus,
 		shells,
@@ -720,7 +729,8 @@ function renderLedgerStatusLine(opts: {
 		leftPills.push(pill(`✓${todoProgress.done}/${todoProgress.total} todos`, theme.toolOk));
 	}
 	if (schedBadge) {
-		leftPills.push(pill(schedBadge, theme.toolRunning));
+		const glyph = scheduleGlyphBlink ? "·" : "⏱";
+		leftPills.push(pill(`${glyph} ${schedBadge}`, theme.toolRunning));
 	}
 	if (needsYou > 0) {
 		leftPills.push(pill(`Needs You (${needsYou})`, theme.toolError, true));

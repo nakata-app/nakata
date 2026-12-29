@@ -347,6 +347,8 @@ export interface ViewState {
 	bgShells?: number;
 	/** Active in-session Schedule timers/crons summary badge (e.g. "1 sched @03:15"). */
 	activeScheduleBadge?: string;
+	/** True on the dim half of the schedule-glyph blink cycle (footer pulse). */
+	scheduleGlyphBlink?: boolean;
 	/** Durable control-loop items that require explicit human action. */
 	needsYou?: number;
 	/** Todo progress (footer): completed / total from the session todo list.

@@ -95,3 +95,23 @@ export function buildScheduleBadge(now: number = Date.now()): string | undefined
 	const joined = [session, wakeup, cron].filter(Boolean).join(" · ");
 	return joined || undefined;
 }
+
+/**
+ * True when any in-session Schedule timer/cron or pending /loop wakeup is
+ * live. Drives the animation clock: while a schedule is active the footer
+ * glyph blinks so an idle-looking session is visibly waiting on a timer.
+ * Persistent CronCreate jobs are NOT included (they may outlive the session
+ * and would pin the ticker forever).
+ */
+export function hasLiveSchedule(): boolean {
+	return listSessionSchedules().length > 0 || peekWakeup() !== null;
+}
+
+/**
+ * Blink phase for the schedule glyph: 0 = bright (on), 1 = dim (off).
+ * 1200ms full period keeps the ticker at the idle ANIMATION_TICK_MS cadence
+ * (300ms) cheap while still reading as a pulse.
+ */
+export function scheduleGlyphBlinkPhase(now: number = Date.now()): 0 | 1 {
+	return (Math.floor(now / 600) % 2) as 0 | 1;
+}

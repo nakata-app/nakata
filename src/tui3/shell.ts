@@ -690,7 +690,15 @@ export function renderTui3Footer(
 	const rightParts: string[] = [];
 	const schedBadge = state.activeScheduleBadge?.trim();
 	if (schedBadge) {
-		rightParts.push(paintFg(`⏱ ${schedBadge}`, theme.accentSecondary));
+		// Blink pulse on the glyph while a schedule is live; the badge text
+		// itself never disappears (no information loss between phases).
+		const glyph = state.scheduleGlyphBlink ? "·" : "⏱";
+		const on = !state.scheduleGlyphBlink;
+		rightParts.push(
+			on
+				? paintFgBold(`${glyph} ${schedBadge}`, theme.accentSecondary)
+				: paintFg(`${glyph} ${schedBadge}`, theme.textMuted),
+		);
 	}
 	if (state.bgShells && state.bgShells > 0) {
 		rightParts.push(paintFg(`↓ ${state.bgShells} shell${state.bgShells === 1 ? "" : "s"}`, theme.accentSecondary));

@@ -385,3 +385,41 @@ describe("buildActivityStream", () => {
 		expect(waitExplicit[0]?.collapsed).toBe(false);
 	});
 });
+
+describe("bg poll wait groups", () => {
+	test("stay 'Waiting' between polls while the bg process still reports running (no Waited flicker)", () => {
+		const state = createTurnState({ maxRows: 30, maxLiveTextBytes: 1_024 });
+		state.apply({ type: "tool_start", id: "poll-1", name: "BashOutput", preview: "bg_0001" });
+		state.apply({
+			type: "tool_finish",
+			id: "poll-1",
+			content: "Status: running\n(still running in background for 42s)",
+			isError: false,
+		});
+		// Between polls: no live member, but the last poll result says the
+		// process is still running. The group must stay live ("Waiting"),
+		// not flip to "Waited" until the process actually exits.
+		const group = buildActivityStream(state.snapshot().rows, { toolCollapseExplicit: state.toolCollapseExplicit }).find(
+			(r) => r.name === "@activity:wait",
+		)!;
+		expect(group.status).toBe("live");
+		expect(group.activityTitle).toContain("Waiting");
+		expect(group.activityTitle).not.toContain("Waited");
+	});
+
+	test("flip to 'Waited' once the last poll reports the process exited", () => {
+		const state = createTurnState({ maxRows: 30, maxLiveTextBytes: 1_024 });
+		state.apply({ type: "tool_start", id: "poll-1", name: "BashOutput", preview: "bg_0001" });
+		state.apply({
+			type: "tool_finish",
+			id: "poll-1",
+			content: "Status: exited (code 0)\n--- stdout ---\nok",
+			isError: false,
+		});
+		const group = buildActivityStream(state.snapshot().rows, { toolCollapseExplicit: state.toolCollapseExplicit }).find(
+			(r) => r.name === "@activity:wait",
+		)!;
+		expect(group.status).toBe("complete");
+		expect(group.activityTitle).toContain("Waited");
+	});
+});

@@ -5,8 +5,10 @@ import { join } from "node:path";
 import {
 	buildScheduleBadge,
 	countPersistentCrons,
+	hasLiveSchedule,
 	invalidatePersistentCronCache,
 	scheduleBadgeParts,
+	scheduleGlyphBlinkPhase,
 } from "./schedule-badge.ts";
 import {
 	clearAllSchedules,
@@ -65,4 +67,28 @@ test("persistent cron count matches the installed launchd agents on macOS", () =
 		}
 		expect(count).toBe(expected);
 	}
+});
+
+test("hasLiveSchedule tracks in-session timers and pending wakeups, not persistent crons", () => {
+	clearAllSchedules();
+	clearWakeup();
+	expect(hasLiveSchedule()).toBe(false);
+
+	createSessionSchedule({ id: "live-test", durationSeconds: 300, prompt: "check" });
+	expect(hasLiveSchedule()).toBe(true);
+
+	clearAllSchedules();
+	scheduleWakeup({ delayMs: 60_000, prompt: "continue", reason: "waiting" });
+	expect(hasLiveSchedule()).toBe(true);
+
+	clearWakeup();
+	expect(hasLiveSchedule()).toBe(false);
+});
+
+test("scheduleGlyphBlinkPhase alternates on 600ms half-cycles", () => {
+	expect(scheduleGlyphBlinkPhase(0)).toBe(0);
+	expect(scheduleGlyphBlinkPhase(599)).toBe(0);
+	expect(scheduleGlyphBlinkPhase(600)).toBe(1);
+	expect(scheduleGlyphBlinkPhase(1199)).toBe(1);
+	expect(scheduleGlyphBlinkPhase(1200)).toBe(0);
 });
