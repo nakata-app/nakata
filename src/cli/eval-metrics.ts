@@ -23,7 +23,7 @@ export interface EvalPricingContext {
 }
 
 /** Repeated-tool ratio = duplicate tool calls (same name+input) / total
- *  calls, a cheap loop-detection signal. Tokens sum input+output+cache. */
+ *  calls, a cheap loop-detection signal. Input already includes cached and uncached tokens. */
 export function computeEvalMetrics(
 	toolCallKeys: readonly string[],
 	usage: TokenUsage | undefined,
@@ -32,8 +32,7 @@ export function computeEvalMetrics(
 	const total = toolCallKeys.length;
 	const unique = new Set(toolCallKeys).size;
 	const repeatedToolRatio = total > 0 ? (total - unique) / total : 0;
-	const tokens =
-		(usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheHit ?? 0) + (usage?.cacheMiss ?? 0);
+	const tokens = (usage?.input ?? 0) + (usage?.output ?? 0);
 	const costUsd = usage && pricing
 		? estimateCost(
 			pricing.providerType,

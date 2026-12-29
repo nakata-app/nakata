@@ -274,11 +274,14 @@ export class OpenAIProvider implements LLMProvider {
 						const rawUsage = chunk.usage as unknown as {
 							prompt_cache_miss_tokens?: number;
 						};
+						const cacheHit = extractCacheHit(chunk.usage);
+						const input = chunk.usage.prompt_tokens;
 						capturedUsage = {
-							input: chunk.usage.prompt_tokens,
+							input,
 							output: chunk.usage.completion_tokens,
-							cacheHit: extractCacheHit(chunk.usage),
-							cacheMiss: rawUsage.prompt_cache_miss_tokens,
+							cacheHit,
+							cacheMiss: rawUsage.prompt_cache_miss_tokens ??
+								(cacheHit !== undefined && cacheHit >= 0 && cacheHit <= input ? input - cacheHit : undefined),
 						};
 					}
 					const delta = chunk.choices?.[0]?.delta;

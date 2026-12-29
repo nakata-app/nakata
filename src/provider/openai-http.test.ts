@@ -96,7 +96,7 @@ describe("OpenAICompatClient (hand-rolled HTTP + SSE)", () => {
 		expect(tc?.toolCall?.name).toBe("Read");
 		expect(tc?.toolCall?.input).toEqual({ file_path: "a.ts" });
 		const done = events.find((e) => e.type === "done");
-		expect(done?.usage).toEqual({ input: 12, output: 7, cacheHit: 8, cacheMiss: undefined });
+		expect(done?.usage).toEqual({ input: 12, output: 7, cacheHit: 8, cacheMiss: 4 });
 	});
 
 	test("surfaces HTTP 429 with lowercase retry-after header, code, and type into retryable provider error", async () => {
@@ -307,4 +307,27 @@ describe("OpenAICompatClient (hand-rolled HTTP + SSE)", () => {
 		expect(chunks.length).toBe(1);
 		expect(seenAuth).toBeNull();
 	});
+});
+
+test("preserves reported misses, zero hits and absent cache counters", async () => {
+	const usage = [
+		{ prompt_cache_hit_tokens: 8, prompt_cache_miss_tokens: 2 },
+		{ prompt_tokens_details: { cached_tokens: 0 } },
+		{},
+	];
+	const baseUrl = startServer(() => {
+		const counts = { prompt_tokens: 12, completion_tokens: 1, ...usage.shift() };
+		return new Response(`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":${JSON.stringify(counts)}}\n\ndata: [DONE]\n\n`,
+			{ headers: { "content-type": "text/event-stream" } });
+	});
+	const provider = new OpenAIProvider({ type: "openai", apiKey: "test", baseUrl, model: "gpt-4o" });
+	const seen = [];
+	for (let i = 0; i < 3; i++) {
+		for await (const event of provider.complete({
+			model: "gpt-4o", systemPrompt: "", messages: [{ type: "user", content: "count" }], tools: [], maxTokens: 8,
+		})) {
+			if (event.type === "done") seen.push([event.usage?.cacheHit, event.usage?.cacheMiss]);
+		}
+	}
+	expect(seen).toEqual([[8, 2], [0, 12], [undefined, undefined]]);
 });

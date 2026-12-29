@@ -203,7 +203,10 @@ export function evaluatePreToolGuards(deps: {
 		guard.lastTurnSignature = "";
 		guard.recentTurnSignatures = [];
 		if (allNonBlockingBashPolls) {
-			if (tracker.unchangedBashPollStreak >= 4) {
+			const sameProcesses = pendingCalls.map(call => String(call.input?.bash_id ?? "").trim()).sort();
+			const previousProcesses = tracker.lastBashPollSignature.split("|").map(part => part.split("@")[0]);
+			if (tracker.unchangedBashPollStreak >= 4 && sameProcesses.length === previousProcesses.length &&
+				sameProcesses.every((id, i) => id === previousProcesses[i])) {
 				skipToolReason =
 					"Skipped redundant non-blocking BashOutput poll (process is still running with unchanged output). End your turn so the TUI notifies you on completion, do independent work, or call BashOutput once with wait_seconds=30.";
 				tracker.redundantBashPollSkips += 1;
@@ -363,7 +366,9 @@ export function evaluatePostToolGuards(deps: {
 		const allUnchangedRunning = pendingCalls.every((call, idx) => {
 			if (call.name !== "BashOutput") return false;
 			const content = turnResults[idx]?.content ?? "";
-			return /^Status:\s*running\b/im.test(content) && !/^--- std(?:out|err)\b/m.test(content);
+			// Without `since`, the same stdout can be replayed on every poll.
+			return /^Status:\s*running\b/im.test(content) &&
+				(/^cursor:\s*\d+:\d+\s*$/im.test(content) || !/^--- std(?:out|err)\b/m.test(content));
 		});
 		if (allUnchangedRunning) {
 			const sig = pendingCalls

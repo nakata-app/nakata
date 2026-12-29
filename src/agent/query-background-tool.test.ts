@@ -255,3 +255,112 @@ test("blocking wait_seconds or advancing output prevents BashOutput poll skippin
 	expect(events.some((e) => e.type === "text")).toBe(true);
 	expect(events.some((e) => e.type === "error")).toBe(false);
 }, 15_000);
+
+test("a repeated poll waits for real exit without speculative model calls", async () => {
+	const { spawnBackground, kill } = await import("../tools/bg-process.ts");
+	const { bashOutputTool } = await import("../tools/bash-output.ts");
+	const { makeExecuteTool, ToolRegistry } = await import("../tools/registry.ts");
+	const registry = new ToolRegistry();
+	registry.register(bashOutputTool);
+	const ctx = { cwd: process.cwd(), env: {} } as import("../tools/types.ts").ToolContext;
+	const execute = makeExecuteTool(registry, ctx);
+	const { id } = spawnBackground("sleep 1.2; exit 7", ctx);
+	let requests = 0;
+	const results: string[] = [];
+	const provider = {
+		type: "openai", model: "fixture",
+		async *complete() {
+			requests++;
+			if (requests <= 2) {
+				yield { type: "tool_call", toolCall: { id: `p${requests}`, name: "BashOutput", input: { bash_id: id } } };
+				yield { type: "done", stopReason: "tool_calls" };
+			} else {
+				expect(results[1]).toContain("Status: exited (code 7)");
+				yield { type: "text", content: "The job failed with exit code 7." };
+				yield { type: "done", stopReason: "stop" };
+			}
+		},
+		async completeSync() { return ""; },
+		async healthCheck() { return true; },
+		async listModels() { return ["fixture"]; },
+	} as LLMProvider;
+	try {
+		for await (const ev of runQuery({
+			provider, model: "fixture", systemPrompt: "", maxTokens: 128, maxTurns: 4,
+			tools: registry.toDefinitions(), toolIsConcurrencySafe: () => true,
+			messages: [{ type: "user", content: "Report the background task's exit code." }],
+			executeTool: async call => {
+				const result = await execute(call);
+				results.push(result.content);
+				return result;
+			},
+		})) {
+			if (ev.type === "error") throw new Error(ev.error);
+		}
+		expect(results[0]).toContain("Status: running");
+		expect(results[1]).toContain("Status: exited (code 7)");
+		expect(requests).toBe(3);
+	} finally { kill(id); }
+}, 10_000);
+
+test("two queued messages interrupt separate waits without killing the job", async () => {
+	const { spawnBackground, getOutput, kill } = await import("../tools/bg-process.ts");
+	const { bashOutputTool } = await import("../tools/bash-output.ts");
+	const { makeExecuteTool, ToolRegistry } = await import("../tools/registry.ts");
+	const registry = new ToolRegistry();
+	registry.register(bashOutputTool);
+	let controller = new AbortController();
+	const pending: string[] = [];
+	const seen: string[] = [];
+	const waits: number[] = [];
+	const ctx = { cwd: process.cwd(), env: {}, steeringSignal: controller.signal } as import("../tools/types.ts").ToolContext;
+	const execute = makeExecuteTool(registry, ctx);
+	const { id } = spawnBackground("sleep 8", ctx);
+	const provider: LLMProvider = {
+		type: "openai", model: "fixture",
+		async *complete(request) {
+			seen.push(String(request.messages.filter(m => m.type === "user").at(-1)?.content));
+			if (seen.length <= 2) {
+				yield { type: "tool_call", toolCall: { id: `wait${seen.length}`, name: "BashOutput", input: { bash_id: id, wait_seconds: 5 } } };
+				yield { type: "done", stopReason: "tool_calls" };
+			} else {
+				yield { type: "text", content: "Both messages received while the job is running." };
+				yield { type: "done", stopReason: "stop" };
+			}
+		},
+		async completeSync() { return ""; },
+		async healthCheck() { return true; },
+		async listModels() { return ["fixture"]; },
+	};
+	try {
+		for await (const ev of runQuery({
+			provider, model: "fixture", systemPrompt: "", maxTokens: 128, maxTurns: 4,
+			tools: registry.toDefinitions(), toolIsConcurrencySafe: () => true,
+			messages: [{ type: "user", content: "start" }],
+			steering: {
+				signal: () => controller.signal,
+				acknowledge: () => { if (controller.signal.aborted) controller = new AbortController(); },
+			},
+			drainPendingUserMessages: () => pending.splice(0),
+			executeTool: async call => {
+				const start = performance.now();
+				const timer = setTimeout(() => {
+					pending.push(`message-${seen.length}`);
+					controller.abort();
+				}, 80);
+				try { return await execute(call); }
+				finally { clearTimeout(timer); waits.push(performance.now() - start); }
+			},
+		})) {
+			if (ev.type === "error") throw new Error(ev.error);
+		}
+		expect(seen).toHaveLength(3);
+	expect(seen.slice(1)).toEqual(["message-1", "message-2"]);
+		expect(waits).toHaveLength(2);
+		for (const ms of waits) {
+			expect(ms).toBeGreaterThan(40);
+			expect(ms).toBeLessThan(1500);
+		}
+		expect(getOutput(id)?.running).toBe(true);
+	} finally { kill(id); }
+}, 7000);
