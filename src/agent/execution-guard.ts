@@ -184,6 +184,47 @@ export function sanitizeUntrustedModelOutput(raw: string): string {
 	);
 }
 
+const TEST_SEGMENT_RE =
+	/^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:(?:npx|bunx)\s+(?:--no-install\s+)?)?(?:cargo\s+test|bun\s+test|deno\s+test|go\s+test|pytest|python3?\s+-m\s+(?:pytest|unittest)|vitest|jest|mocha|ava|rspec|dotnet\s+test|mvn\s+(?:[^\n]*\s)?test|(?:\.\/)?gradlew?\s+(?:[^\n]*\s)?test|make\s+test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[\w:-]+)?|node\s+(?:--[a-z0-9-]+(?:=\S+)?\s+)*--test)\b/i;
+
+const BUILD_SEGMENT_RE =
+	/^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:(?:npx|bunx)\s+(?:--no-install\s+)?)?(?:cargo\s+(?:build|check)|go\s+(?:build|vet)|tsc|node\s+(?:--[a-z0-9-]+(?:=\S+)?\s+)*--check|python3?\s+-m\s+(?:py_compile|compileall)|biome\s+check|eslint|ruff\s+check|mypy|vite\s+build|esbuild|next\s+build|(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|typecheck|lint|check)(?::[\w:-]+)?)\b/i;
+
+const INLINE_JS_EXEC_RE = /^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:node|bun)\s+(?:(?:-e|--eval)\b|-\s*<<)/i;
+const INLINE_PY_EXEC_RE = /^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*python3?\s+(?:-c\b|-\s*<<)/i;
+const REAL_JS_ASSERT_RE =
+	/require\s*\(\s*['"](?:node:)?assert(?:\/strict)?['"]\s*\)|from\s+['"](?:node:)?assert(?:\/strict)?['"]|\bassert\.(?:strictEqual|deepStrictEqual|deepEqual|equal|notStrictEqual|notEqual|ok|throws|rejects|doesNotThrow|match)\s*\(/;
+const REAL_PY_ASSERT_RE = /\bassert\s+(?!\s*$)(?:[^\n#]*(?:==|!=|<=|>=|\bis\b|\bin\b|\bnot\b|\())|\bunittest\.|\bassertEqual\b|\bassertRaises\b/;
+
+/** Split shell command into individual command segments (outside quotes) for safe action classification. */
+function shellCommandSegments(cmd: string): string[] {
+	const out: string[] = [];
+	for (const line of cmd.split(/\r?\n/)) {
+		for (const part of line.split(/&&|\|\||;/)) {
+			const trimmed = part.trim();
+			if (trimmed) out.push(trimmed);
+		}
+	}
+	return out;
+}
+
+function isInlineAssertionCommand(cmd: string, segments: string[]): boolean {
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i]!;
+		const isJs = INLINE_JS_EXEC_RE.test(seg);
+		const isPy = INLINE_PY_EXEC_RE.test(seg);
+		if (!isJs && !isPy) continue;
+		const idx = cmd.indexOf(seg);
+		const body =
+			seg.includes("<<") || /['"]\s*$/.test(seg) || (seg.match(/["']/g)?.length ?? 0) % 2 === 1
+				? cmd.slice(idx >= 0 ? idx : 0, (idx >= 0 ? idx : 0) + 4000)
+				: seg;
+		if (isJs && REAL_JS_ASSERT_RE.test(body)) return true;
+		if (isPy && REAL_PY_ASSERT_RE.test(body)) return true;
+	}
+	return false;
+}
+
 export function classifyGuardActionType(toolName: string, input: Record<string, unknown>): GuardActionType {
 	switch (toolName) {
 		case "Read":
@@ -209,10 +250,14 @@ export function classifyGuardActionType(toolName: string, input: Record<string, 
 		case "Shell":
 		case "repl": {
 			const cmd = typeof input.command === "string" ? input.command : "";
-			if (/\b(?:cargo\s+test|bun\s+test|pytest|python3?\s+-m\s+(?:pytest|unittest)|go\s+test|vitest|jest)\b/i.test(cmd)) {
+			const segments = shellCommandSegments(cmd);
+			if (segments.some((seg) => TEST_SEGMENT_RE.test(seg))) {
 				return "test_run";
 			}
-			if (/\b(?:cargo\s+build|tsc\b|go\s+build|bun\s+run\s+build|npm\s+run\s+build)\b/i.test(cmd)) {
+			if (segments.some((seg) => BUILD_SEGMENT_RE.test(seg))) {
+				return "build_run";
+			}
+			if (isInlineAssertionCommand(cmd, segments)) {
 				return "build_run";
 			}
 			return "command_exec";
@@ -597,7 +642,7 @@ export function createExecutionGuardCompletionGate(
 					evidence: [
 						"Execution Guard blocked completion (No Evidence = No Completion).",
 						...decision.rejection_reasons.map((r) => `- ${r}`),
-						"Run the required actions/verifications now before attempting to finish.",
+						"Run a recognized passing check now before finishing (e.g., bun test, node --test, npm test, pytest, go test, cargo test, tsc, node --check, python3 -m py_compile, or an inline node -e/python3 -c assertion script using assert).",
 					].join("\n"),
 				};
 			}

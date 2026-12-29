@@ -60,7 +60,10 @@ type Result = {
 
 const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 const PRICE_IN_PER_M = Number(process.env.CLI_HARNESS_PROMPT_USD_PER_M ?? 0.02);
+const PRICE_CACHE_PER_M = Number(process.env.CLI_HARNESS_CACHE_USD_PER_M ?? 0.005);
 const PRICE_OUT_PER_M = Number(process.env.CLI_HARNESS_COMPLETION_USD_PER_M ?? 0.1);
+// CLIs that report inputTokens as uncached-only (separate from cacheReadTokens).
+const UNCACHED_INPUT_CLIS = new Set<Cli>(["claude", "opencode"]);
 
 function which(cmd: string): string | null {
 	for (const dir of (process.env.PATH ?? "").split(":")) {
@@ -404,8 +407,34 @@ function buildCaseForCli(
 	if (cli === "nakata") {
 		const nakataHome = join(home, ".nakata");
 		mkdirSync(nakataHome, { recursive: true });
-		const custom = join(homedir(), ".nakata/custom-providers.json");
-		if (existsSync(custom)) cpSync(custom, join(nakataHome, "custom-providers.json"));
+		const nakataModel = process.env.CLI_HARNESS_NAKATA_MODEL ?? `oropenrouter/${model}`;
+		if (nakataModel.startsWith("oropenrouter/")) {
+			// Match all other CLIs apples-to-apples: direct OpenRouter routing with
+			// no slow spot/flex provider pin. Set CLI_HARNESS_NAKATA_MODEL=orcache/...
+			// to benchmark pinned flex routing explicitly.
+			writeFileSync(
+				join(nakataHome, "custom-providers.json"),
+				JSON.stringify(
+					{
+						providers: {
+							oropenrouter: {
+								baseUrl: "https://openrouter.ai/api/v1",
+								apiKeyEnv: "OPENROUTER_API_KEY",
+								stripPrefix: true,
+								contextWindow: 1048576,
+								compactThreshold: 280000,
+								models: [model],
+							},
+						},
+					},
+					null,
+					2,
+				),
+			);
+		} else {
+			const custom = join(homedir(), ".nakata/custom-providers.json");
+			if (existsSync(custom)) cpSync(custom, join(nakataHome, "custom-providers.json"));
+		}
 		const env = baseEnv(home, {
 			OPENROUTER_API_KEY: apiKey,
 			NAKATA_MEMORY_BUDGET: "1",
@@ -426,7 +455,7 @@ function buildCaseForCli(
 				"--max-time",
 				String(maxTime),
 				"--model",
-				`orcache/${model}`,
+				nakataModel,
 				"--lean",
 			],
 			env,
@@ -645,18 +674,33 @@ async function runUnit(
 	}
 }
 
-function estimatedCost(u: Usage): number | null {
+function normalizedTokens(cli: Cli, u: Usage): { uncachedIn: number; cacheRead: number; totalIn: number; out: number } {
+	const rawIn = u.inputTokens ?? 0;
+	const cacheRead = u.cacheReadTokens ?? 0;
+	const out = u.outputTokens ?? 0;
+	if (UNCACHED_INPUT_CLIS.has(cli)) {
+		return { uncachedIn: rawIn, cacheRead, totalIn: rawIn + cacheRead, out };
+	}
+	const uncachedIn = Math.max(0, rawIn - cacheRead);
+	return { uncachedIn, cacheRead, totalIn: rawIn, out };
+}
+
+function estimatedCost(cli: Cli, u: Usage): number | null {
 	if (u.inputTokens === undefined && u.outputTokens === undefined) return null;
-	return ((u.inputTokens ?? 0) * PRICE_IN_PER_M + (u.outputTokens ?? 0) * PRICE_OUT_PER_M) / 1_000_000;
+	const t = normalizedTokens(cli, u);
+	return (t.uncachedIn * PRICE_IN_PER_M + t.cacheRead * PRICE_CACHE_PER_M + t.out * PRICE_OUT_PER_M) / 1_000_000;
 }
 
 function writeSummary(runDir: string, cases: Case[], results: Result[], opts: ReturnType<typeof parseArgs>) {
 	const byCli = opts.clis.map((cli) => {
 		const rows = results.filter((r) => r.cli === cli);
 		const pass = rows.filter((r) => r.ok).length;
-		const costs = rows.map((r) => estimatedCost(r.usage)).filter((v): v is number => v !== null);
-		const inTok = rows.reduce((a, r) => a + (r.usage.inputTokens ?? 0), 0);
-		const outTok = rows.reduce((a, r) => a + (r.usage.outputTokens ?? 0), 0);
+		const costs = rows.map((r) => estimatedCost(cli, r.usage)).filter((v): v is number => v !== null);
+		const norm = rows.map((r) => normalizedTokens(cli, r.usage));
+		const inTok = norm.reduce((a, t) => a + t.totalIn, 0);
+		const uncachedInTok = norm.reduce((a, t) => a + t.uncachedIn, 0);
+		const cacheReadTok = norm.reduce((a, t) => a + t.cacheRead, 0);
+		const outTok = norm.reduce((a, t) => a + t.out, 0);
 		return {
 			cli,
 			pass,
@@ -665,6 +709,9 @@ function writeSummary(runDir: string, cases: Case[], results: Result[], opts: Re
 			avgMs: rows.length ? Math.round(rows.reduce((a, r) => a + r.durationMs, 0) / rows.length) : 0,
 			estimatedCostUsd: costs.length ? costs.reduce((a, b) => a + b, 0) : null,
 			inputTokens: inTok,
+			uncachedInputTokens: uncachedInTok,
+			cacheReadTokens: cacheReadTok,
+			cacheHitPct: inTok > 0 ? Math.round((100 * cacheReadTok) / inTok) : 0,
 			outputTokens: outTok,
 		};
 	});
@@ -672,7 +719,7 @@ function writeSummary(runDir: string, cases: Case[], results: Result[], opts: Re
 		createdAt: new Date().toISOString(),
 		model: `openrouter/${opts.model}`,
 		clean: true,
-		pricingNote: `estimated: input $${PRICE_IN_PER_M}/M, output $${PRICE_OUT_PER_M}/M (OpenRouter list price)`,
+		pricingNote: `estimated (apples-to-apples): uncached input $${PRICE_IN_PER_M}/M, cache read $${PRICE_CACHE_PER_M}/M, output $${PRICE_OUT_PER_M}/M`,
 		cases: cases.map((c) => c.id),
 		byCli,
 		results,
@@ -687,11 +734,11 @@ function writeSummary(runDir: string, cases: Case[], results: Result[], opts: Re
 		"",
 		"## Aggregate",
 		"",
-		"| CLI | pass | total | pass rate | avg ms | est. cost USD | input tok | output tok |",
-		"|---|---|---|---|---|---|---|---|",
+		"| CLI | pass | total | pass rate | avg ms | est. cost USD | total in tok | cache % | uncached in | output tok |",
+		"|---|---|---|---|---|---|---|---|---|---|",
 		...byCli.map(
 			(r) =>
-				`| ${r.cli} | ${r.pass} | ${r.total} | ${r.passRate} | ${r.avgMs} | ${fmtUsd(r.estimatedCostUsd)} | ${r.inputTokens} | ${r.outputTokens} |`,
+				`| ${r.cli} | ${r.pass} | ${r.total} | ${r.passRate} | ${r.avgMs} | ${fmtUsd(r.estimatedCostUsd)} | ${r.inputTokens} | ${r.cacheHitPct}% | ${r.uncachedInputTokens} | ${r.outputTokens} |`,
 		),
 		"",
 		"## Per case",

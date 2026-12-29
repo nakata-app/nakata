@@ -222,6 +222,9 @@ var (
 	goSkipRe    = regexp.MustCompile(`(?m)^---\s+SKIP:`)
 	tapOkRe     = regexp.MustCompile(`(?m)^ok\s+\d+\b`)
 	tapFailRe   = regexp.MustCompile(`(?m)^not ok\s+\d+\b`)
+	nodePassRe  = regexp.MustCompile(`(?im)^(?:[#ℹ]\s*)?pass\s+(\d+)\b`)
+	nodeFailRe  = regexp.MustCompile(`(?im)^(?:[#ℹ]\s*)?fail\s+(\d+)\b`)
+	nodeSkipRe  = regexp.MustCompile(`(?im)^(?:[#ℹ]\s*)?skipped\s+(\d+)\b`)
 )
 
 func ParseTestRunnerOutput(combined string) ParsedTestSummary {
@@ -246,6 +249,21 @@ func ParseTestRunnerOutput(combined string) ParsedTestSummary {
 		sum.Failed += f
 	}
 	for _, c := range skipCountRe.FindAllStringSubmatch(combined, -1) {
+		s, _ := strconv.Atoi(c[1])
+		sum.Skipped += s
+	}
+	if sum.Passed > 0 || sum.Failed > 0 || sum.Skipped > 0 {
+		return sum
+	}
+	for _, c := range nodePassRe.FindAllStringSubmatch(combined, -1) {
+		p, _ := strconv.Atoi(c[1])
+		sum.Passed += p
+	}
+	for _, c := range nodeFailRe.FindAllStringSubmatch(combined, -1) {
+		f, _ := strconv.Atoi(c[1])
+		sum.Failed += f
+	}
+	for _, c := range nodeSkipRe.FindAllStringSubmatch(combined, -1) {
 		s, _ := strconv.Atoi(c[1])
 		sum.Skipped += s
 	}

@@ -466,6 +466,24 @@ func TestEndToEnd_All9Verifiers_RealHTTPAndGitDiff(t *testing.T) {
 	}
 }
 
+func TestParseTestRunnerOutput_NodeTestSummary(t *testing.T) {
+	out := "✔ exports applyDiscount (0.5ms)\nℹ tests 6\nℹ suites 0\nℹ pass 6\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\n"
+	sum := ParseTestRunnerOutput(out)
+	if sum.Passed != 6 || sum.Failed != 0 || sum.Skipped != 1 {
+		t.Fatalf("unexpected node --test summary: %+v", sum)
+	}
+	failOut := "# tests 4\n# pass 3\n# fail 1\n# skipped 0\n"
+	failSum := ParseTestRunnerOutput(failOut)
+	if failSum.Passed != 3 || failSum.Failed != 1 {
+		t.Fatalf("unexpected TAP fail summary: %+v", failSum)
+	}
+	fakeOut := "all tests passed\necho ok\n"
+	fakeSum := ParseTestRunnerOutput(fakeOut)
+	if fakeSum.Passed != 0 || fakeSum.Failed != 0 {
+		t.Fatalf("fake prose must not parse as test summary: %+v", fakeSum)
+	}
+}
+
 func TestJSONRPC2_LongLivedServerFlowAndFailClosed(t *testing.T) {
 	ws, gd := newTempProject(t)
 	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("world\n"), 0o644); err != nil {

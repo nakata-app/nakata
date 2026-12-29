@@ -8,6 +8,7 @@ import { seatbeltProfile } from "../sandbox/seatbelt.ts";
 import type { EngineEvent } from "./engine.ts";
 import {
 	ExecutionGuardSession,
+	classifyGuardActionType,
 	resolveExecutionGuardBinary,
 	sanitizeUntrustedModelOutput,
 } from "./execution-guard.ts";
@@ -415,5 +416,38 @@ describe("Execution Guard & Evidence Engine (TS <-> Go JSON-RPC 2.0)", () => {
 		expect(shouldEmitGuardUnavailableNotice({})).toBe(true);
 		expect(shouldEmitGuardUnavailableNotice({ NAKATA_QUIET: "1" })).toBe(false);
 		expect(shouldEmitGuardUnavailableNotice({ NAKATA_TUI_ACTIVE: "1" })).toBe(false);
+	});
+
+	test("classifyGuardActionType recognizes node --test, npm test, syntax checks, and real inline assertions without allowing fake echoes", () => {
+		expect(classifyGuardActionType("Bash", { command: 'node --test "$TMP_TEST"' })).toBe("test_run");
+		expect(classifyGuardActionType("Bash", { command: "NODE_ENV=test npm test" })).toBe("test_run");
+		expect(classifyGuardActionType("Bash", { command: "npm run test:unit" })).toBe("test_run");
+		expect(classifyGuardActionType("Bash", { command: "node --check tags.cjs" })).toBe("build_run");
+		expect(classifyGuardActionType("Bash", { command: "python3 -m py_compile app.py" })).toBe("build_run");
+		expect(
+			classifyGuardActionType("Bash", {
+				command: `node -e "const assert = require('node:assert/strict'); assert.deepEqual([1], [1]);"`,
+			}),
+		).toBe("build_run");
+		expect(
+			classifyGuardActionType("Bash", {
+				command: `node -e "\nconst assert = require('node:assert/strict');\nassert.equal(1, 1);\n"`,
+			}),
+		).toBe("build_run");
+		expect(
+			classifyGuardActionType("Bash", {
+				command: "node - <<'NODE'\nconst assert = require('assert');\nassert.strictEqual(2, 2);\nNODE",
+			}),
+		).toBe("build_run");
+		expect(
+			classifyGuardActionType("Bash", {
+				command: `python3 -c "assert 2 + 2 == 4"`,
+			}),
+		).toBe("build_run");
+		// Anti-cheat negative cases: prose/fake outputs MUST stay command_exec.
+		expect(classifyGuardActionType("Bash", { command: `echo "2 passed, 0 failed"` })).toBe("command_exec");
+		expect(classifyGuardActionType("Bash", { command: `echo "require('node:assert'); assert.equal(1,1)"` })).toBe("command_exec");
+		expect(classifyGuardActionType("Bash", { command: `node -e "console.log('all tests passed')"` })).toBe("command_exec");
+		expect(classifyGuardActionType("Bash", { command: `grep "node --test" README.md` })).toBe("command_exec");
 	});
 });
