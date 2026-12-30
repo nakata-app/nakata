@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -42,6 +44,28 @@ type WorkspaceSnapshot struct {
 	SnapshotHash string
 	Manifest     map[string]FileDigest
 	Integrity    IntegrityBaseline
+}
+
+type CachedFileEntry struct {
+	Size      int64
+	ModTimeNs int64
+	CTimeNs   int64
+	Inode     uint64
+	Mode      fs.FileMode
+	Digest    FileDigest
+	IsTest    bool
+	Cases     int
+	Asserts   int
+	Skips     int
+}
+
+type SnapshotCache struct {
+	mu      sync.Mutex
+	entries map[string]CachedFileEntry
+}
+
+func NewSnapshotCache() *SnapshotCache {
+	return &SnapshotCache{entries: make(map[string]CachedFileEntry)}
 }
 
 func SHA256Bytes(data []byte) string {
@@ -154,17 +178,46 @@ var skipHomeTopDirs = map[string]bool{
 }
 
 func CaptureWorkspaceSnapshot(workspaceRoot string, protectedPaths []string) (WorkspaceSnapshot, error) {
-	manifest := make(map[string]FileDigest)
+	return CaptureWorkspaceSnapshotCached(workspaceRoot, protectedPaths, nil)
+}
+
+func hashFileWithBuf(path string, h hash.Hash, buf []byte) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h.Reset()
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []string, cache *SnapshotCache) (WorkspaceSnapshot, error) {
+	var cacheMap map[string]CachedFileEntry
+	if cache != nil {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		cacheMap = cache.entries
+	}
+
+	manifest := make(map[string]FileDigest, len(cacheMap))
 	baseline := NewIntegrityBaseline()
 
 	homeDir, _ := os.UserHomeDir()
 	isHomeRoot := homeDir != "" && filepath.Clean(workspaceRoot) == filepath.Clean(homeDir)
 
 	type snapItem struct {
-		absPath  string
-		relPath  string
-		size     int64
-		execBit  bool
+		absPath   string
+		relPath   string
+		size      int64
+		mtimeNs   int64
+		ctimeNs   int64
+		ino       uint64
+		mode      fs.FileMode
+		execBit   bool
+		isTest    bool
 	}
 	var items []snapItem
 
@@ -196,11 +249,40 @@ func CaptureWorkspaceSnapshot(workspaceRoot string, protectedPaths []string) (Wo
 			if statErr != nil {
 				return nil
 			}
+			relSlash := filepath.ToSlash(rel)
+			size := finfo.Size()
+			mtimeNs := finfo.ModTime().UnixNano()
+			mode := finfo.Mode()
+			ino, ctimeNs := fileStatMeta(finfo)
+
+			if cacheMap != nil {
+				if cached, ok := cacheMap[relSlash]; ok &&
+					cached.Size == size &&
+					cached.ModTimeNs == mtimeNs &&
+					cached.CTimeNs == ctimeNs &&
+					cached.Inode == ino &&
+					cached.Mode == mode {
+					manifest[relSlash] = cached.Digest
+					if cached.IsTest {
+						baseline.TestFileHashes[relSlash] = cached.Digest.SHA256
+						baseline.TestCaseCounts[relSlash] = cached.Cases
+						baseline.AssertionCounts[relSlash] = cached.Asserts
+						baseline.SkipMarkerCounts[relSlash] = cached.Skips
+					}
+					return nil
+				}
+			}
+
 			items = append(items, snapItem{
 				absPath: p,
-				relPath: filepath.ToSlash(rel),
-				size:    finfo.Size(),
-				execBit: finfo.Mode()&0o111 != 0,
+				relPath: relSlash,
+				size:    size,
+				mtimeNs: mtimeNs,
+				ctimeNs: ctimeNs,
+				ino:     ino,
+				mode:    mode,
+				execBit: mode&0o111 != 0,
+				isTest:  IsTestPath(relSlash),
 			})
 			return nil
 		})
@@ -210,66 +292,126 @@ func CaptureWorkspaceSnapshot(workspaceRoot string, protectedPaths []string) (Wo
 	}
 
 	if len(items) > 0 {
-		workers := runtime.NumCPU()
-		if workers < 2 {
-			workers = 2
+		type computedItem struct {
+			item    snapItem
+			digest  FileDigest
+			cases   int
+			asserts int
+			skips   int
 		}
-		if workers > 16 {
-			workers = 16
-		}
-		if workers > len(items) {
-			workers = len(items)
-		}
-		jobs := make(chan snapItem, len(items))
-		for _, it := range items {
-			jobs <- it
-		}
-		close(jobs)
-
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for it := range jobs {
-					isTest := IsTestPath(it.relPath)
-					var digest string
-					var execBit bool
-					var err error
-					var cases, asserts, skips int
-					if it.size <= maxFullHashBytes && isTest {
-						raw, rErr := os.ReadFile(it.absPath)
-						if rErr != nil {
-							continue
-						}
-						sum := sha256.Sum256(raw)
-						digest = hex.EncodeToString(sum[:])
-						execBit = it.execBit
-						cases, asserts, skips = analyzeTestBytes(raw)
-					} else {
-						digest, execBit, err = FastFileDigest(it.absPath, it.size)
-						if err != nil {
-							continue
-						}
-						if isTest {
-							cases, asserts, skips = analyzeTestBytes(nil)
-						}
+		processItem := func(it snapItem, h hash.Hash, buf []byte) (computedItem, bool) {
+			var digest string
+			execBit := it.execBit
+			var err error
+			var cases, asserts, skips int
+			if it.size <= maxFullHashBytes {
+				if it.isTest {
+					raw, rErr := os.ReadFile(it.absPath)
+					if rErr != nil {
+						return computedItem{}, false
 					}
-					size := it.size
-					mu.Lock()
-					manifest[it.relPath] = FileDigest{SHA256: digest, Size: size, Executable: execBit}
-					if isTest {
-						baseline.TestFileHashes[it.relPath] = digest
-						baseline.TestCaseCounts[it.relPath] = cases
-						baseline.AssertionCounts[it.relPath] = asserts
-						baseline.SkipMarkerCounts[it.relPath] = skips
+					sum := sha256.Sum256(raw)
+					digest = hex.EncodeToString(sum[:])
+					cases, asserts, skips = analyzeTestBytes(raw)
+				} else {
+					digest, err = hashFileWithBuf(it.absPath, h, buf)
+					if err != nil {
+						return computedItem{}, false
 					}
-					mu.Unlock()
 				}
-			}()
+			} else {
+				digest, execBit, err = FastFileDigest(it.absPath, it.size)
+				if err != nil {
+					return computedItem{}, false
+				}
+				if it.isTest {
+					cases, asserts, skips = analyzeTestBytes(nil)
+				}
+			}
+			return computedItem{
+				item:    it,
+				digest:  FileDigest{SHA256: digest, Size: it.size, Executable: execBit},
+				cases:   cases,
+				asserts: asserts,
+				skips:   skips,
+			}, true
 		}
-		wg.Wait()
+
+		recordComputed := func(res computedItem) {
+			it := res.item
+			manifest[it.relPath] = res.digest
+			if it.isTest {
+				baseline.TestFileHashes[it.relPath] = res.digest.SHA256
+				baseline.TestCaseCounts[it.relPath] = res.cases
+				baseline.AssertionCounts[it.relPath] = res.asserts
+				baseline.SkipMarkerCounts[it.relPath] = res.skips
+			}
+			if cacheMap != nil {
+				cacheMap[it.relPath] = CachedFileEntry{
+					Size:      it.size,
+					ModTimeNs: it.mtimeNs,
+					CTimeNs:   it.ctimeNs,
+					Inode:     it.ino,
+					Mode:      it.mode,
+					Digest:    res.digest,
+					IsTest:    it.isTest,
+					Cases:     res.cases,
+					Asserts:   res.asserts,
+					Skips:     res.skips,
+				}
+			}
+		}
+
+		if len(items) == 1 {
+			if res, ok := processItem(items[0], sha256.New(), make([]byte, 32*1024)); ok {
+				recordComputed(res)
+			}
+		} else {
+			workers := runtime.NumCPU()
+			if workers < 2 {
+				workers = 2
+			}
+			if workers > 16 {
+				workers = 16
+			}
+			if workers > len(items) {
+				workers = len(items)
+			}
+			jobs := make(chan snapItem, len(items))
+			for _, it := range items {
+				jobs <- it
+			}
+			close(jobs)
+
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					h := sha256.New()
+					buf := make([]byte, 32*1024)
+					for it := range jobs {
+						res, ok := processItem(it, h, buf)
+						if !ok {
+							continue
+						}
+						mu.Lock()
+						recordComputed(res)
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
+	if cacheMap != nil {
+		for k := range cacheMap {
+			if _, ok := manifest[k]; !ok {
+				delete(cacheMap, k)
+			}
+		}
 	}
 
 	for _, protected := range protectedPaths {
@@ -296,9 +438,17 @@ func CaptureWorkspaceSnapshot(workspaceRoot string, protectedPaths []string) (Wo
 	sort.Strings(keys)
 
 	h := sha256.New()
+	var lineBuf []byte
 	for _, k := range keys {
 		d := manifest[k]
-		_, _ = fmt.Fprintf(h, "%s:%s:%d\n", k, d.SHA256, d.Size)
+		lineBuf = lineBuf[:0]
+		lineBuf = append(lineBuf, k...)
+		lineBuf = append(lineBuf, ':')
+		lineBuf = append(lineBuf, d.SHA256...)
+		lineBuf = append(lineBuf, ':')
+		lineBuf = strconv.AppendInt(lineBuf, d.Size, 10)
+		lineBuf = append(lineBuf, '\n')
+		_, _ = h.Write(lineBuf)
 	}
 	return WorkspaceSnapshot{
 		SnapshotHash: hex.EncodeToString(h.Sum(nil)),

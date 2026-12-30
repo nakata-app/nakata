@@ -129,7 +129,10 @@ export interface GuardCompletionDecision {
 
 const SPOOFED_CLAIM_RE =
 	/(?:^\s*\[(?:VERIFIED|COMPLETED|PASS|PASSED|FAILED|BLOCKED|UNVERIFIED)\]|^\s*TASK STATUS\s*:\s*[A-Z_]+)/im;
-const ANSI_ESC_RE = /\x1B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
+const ANSI_AND_CONTROL_RE =
+	/\x1B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])|[\x00-\x08\x0B-\x1F\x7F]/g;
+const SPOOFED_CLAIM_REPLACE_RE =
+	/^(\s*)(?:\[(VERIFIED|COMPLETED|FAILED|BLOCKED|UNVERIFIED)\]|TASK STATUS\s*:\s*([A-Z_]+))/gim;
 
 /** Resolve the compiled Go `nakata-execution-guard` binary from trusted host paths only. */
 export function resolveExecutionGuardBinary(explicit?: string): string | null {
@@ -171,17 +174,9 @@ export function getExecutionGuardProtectedPaths(guardDir?: string): string[] {
 
 /** Neutralize ANSI/VT escape attacks and spoofed official status headers in model prose. */
 export function sanitizeUntrustedModelOutput(raw: string): string {
-	const strippedAnsi = raw.replace(ANSI_ESC_RE, "");
-	let clean = "";
-	for (const ch of strippedAnsi) {
-		const code = ch.charCodeAt(0);
-		if (code >= 32 || ch === "\n" || ch === "\t") clean += ch;
-	}
-	return clean.replace(
-		/^(\s*)(?:\[(VERIFIED|COMPLETED|FAILED|BLOCKED|UNVERIFIED)\]|TASK STATUS\s*:\s*([A-Z_]+))/gim,
-		(_m, indent: string, badge?: string, status?: string) =>
-			`${indent}[MODEL_CLAIM:${badge ?? status ?? "UNKNOWN"}]`,
-	);
+	return raw
+		.replace(ANSI_AND_CONTROL_RE, "")
+		.replace(SPOOFED_CLAIM_REPLACE_RE, "$1[MODEL_CLAIM:$2$3]");
 }
 
 const TEST_SEGMENT_RE =

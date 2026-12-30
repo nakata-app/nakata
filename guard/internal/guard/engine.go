@@ -24,12 +24,24 @@ type ToolExecutionInput struct {
 }
 
 type GuardEngine struct {
-	mu       sync.Mutex
-	guardDir string
-	taskFile string
-	hmacKey  []byte
-	audit    *AuditLog
-	Task     TaskRecord
+	mu            sync.Mutex
+	guardDir      string
+	taskFile      string
+	manifestFile  string
+	hmacKey       []byte
+	audit         *AuditLog
+	snapCache     *SnapshotCache
+	manifestDirty bool
+	Task          TaskRecord
+}
+
+type initialManifestFile struct {
+	InitialManifest   map[string]FileDigest `json:"initial_manifest"`
+	BaselineIntegrity IntegrityBaseline     `json:"baseline_integrity"`
+}
+
+func isReadOnlyAction(at ActionType) bool {
+	return at == ActionFileRead || at == ActionSearch || at == ActionHttpRequest
 }
 
 func randomHexID(prefix string) string {
@@ -70,7 +82,8 @@ func InitGuardEngine(workspaceRoot, guardDir, goal string, policy TaskPolicy, ta
 	polBytes, _ := json.Marshal(policy)
 	policy.PolicyHash = SHA256Bytes(polBytes)
 
-	snap, err := CaptureWorkspaceSnapshot(wsAbs, policy.ProtectedPaths)
+	snapCache := NewSnapshotCache()
+	snap, err := CaptureWorkspaceSnapshotCached(wsAbs, policy.ProtectedPaths, snapCache)
 	if err != nil {
 		return nil, err
 	}
@@ -110,11 +123,24 @@ func InitGuardEngine(workspaceRoot, guardDir, goal string, policy TaskPolicy, ta
 	}
 
 	e := &GuardEngine{
-		guardDir: gdAbs,
-		taskFile: filepath.Join(gdAbs, "task.json"),
-		hmacKey:  hmacKey,
-		audit:    audit,
-		Task:     task,
+		guardDir:      gdAbs,
+		taskFile:      filepath.Join(gdAbs, "task.json"),
+		manifestFile:  filepath.Join(gdAbs, "manifest.json"),
+		hmacKey:       hmacKey,
+		audit:         audit,
+		snapCache:     snapCache,
+		manifestDirty: true,
+		Task:          task,
+	}
+	initBytes, err := json.Marshal(&initialManifestFile{
+		InitialManifest:   task.InitialManifest,
+		BaselineIntegrity: task.BaselineIntegrity,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(gdAbs, "initial_manifest.json"), initBytes, 0o600); err != nil {
+		return nil, err
 	}
 	if err := e.saveLocked(); err != nil {
 		return nil, err
@@ -139,29 +165,67 @@ func LoadGuardEngine(guardDir string) (*GuardEngine, error) {
 	if err := json.Unmarshal(taskRaw, &task); err != nil {
 		return nil, err
 	}
+	if initRaw, err := os.ReadFile(filepath.Join(gdAbs, "initial_manifest.json")); err == nil {
+		var im initialManifestFile
+		if err := json.Unmarshal(initRaw, &im); err != nil {
+			return nil, err
+		}
+		task.InitialManifest = im.InitialManifest
+		task.BaselineIntegrity = im.BaselineIntegrity
+	}
+	if task.InitialManifest == nil {
+		task.InitialManifest = map[string]FileDigest{}
+	}
+	manifestPath := filepath.Join(gdAbs, "manifest.json")
+	if manRaw, err := os.ReadFile(manifestPath); err == nil {
+		var fm map[string]FileDigest
+		if err := json.Unmarshal(manRaw, &fm); err != nil {
+			return nil, err
+		}
+		task.FileManifest = fm
+	}
+	if task.FileManifest == nil {
+		task.FileManifest = map[string]FileDigest{}
+	}
 	audit, err := OpenAuditLog(filepath.Join(gdAbs, "audit.jsonl"), hmacKey)
 	if err != nil {
 		return nil, err
 	}
 	return &GuardEngine{
-		guardDir: gdAbs,
-		taskFile: filepath.Join(gdAbs, "task.json"),
-		hmacKey:  hmacKey,
-		audit:    audit,
-		Task:     task,
+		guardDir:     gdAbs,
+		taskFile:     filepath.Join(gdAbs, "task.json"),
+		manifestFile: manifestPath,
+		hmacKey:      hmacKey,
+		audit:        audit,
+		snapCache:    NewSnapshotCache(),
+		Task:         task,
 	}, nil
 }
 
-func (e *GuardEngine) saveLocked() error {
-	encoded, err := json.Marshal(&e.Task)
+func writeAtomicJSON(path string, v any) error {
+	encoded, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	tmp := e.taskFile + ".tmp"
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, e.taskFile)
+	return os.Rename(tmp, path)
+}
+
+func (e *GuardEngine) saveLocked() error {
+	if e.manifestDirty {
+		if err := writeAtomicJSON(e.manifestFile, e.Task.FileManifest); err != nil {
+			return err
+		}
+		e.manifestDirty = false
+	}
+	compact := e.Task
+	compact.InitialManifest = nil
+	compact.FileManifest = nil
+	compact.BaselineIntegrity = IntegrityBaseline{}
+	return writeAtomicJSON(e.taskFile, &compact)
 }
 
 func (e *GuardEngine) Audit() *AuditLog { return e.audit }
@@ -253,31 +317,34 @@ func (e *GuardEngine) RecordToolExecution(execInput ToolExecutionInput) (Evidenc
 	}
 
 	e.Task.ToolCallCount++
-	snap, err := CaptureWorkspaceSnapshot(e.Task.WorkspaceRoot, e.Task.Policy.ProtectedPaths)
-	if err != nil {
-		return EvidenceRecord{}, err
-	}
-	changed := DiffManifests(e.Task.FileManifest, snap.Manifest)
-	for _, p := range changed {
-		e.Task.TouchedFiles[p] = execInput.ActionType
+	changed := []string{}
+	if !isReadOnlyAction(execInput.ActionType) {
+		snap, err := CaptureWorkspaceSnapshotCached(e.Task.WorkspaceRoot, e.Task.Policy.ProtectedPaths, e.snapCache)
+		if err != nil {
+			return EvidenceRecord{}, err
+		}
+		changed = DiffManifests(e.Task.FileManifest, snap.Manifest)
+		for _, p := range changed {
+			e.Task.TouchedFiles[p] = execInput.ActionType
+		}
+		if snap.SnapshotHash != e.Task.CurrentSnapshotHash || len(changed) > 0 {
+			e.Task.CurrentSnapshotHash = snap.SnapshotHash
+			e.Task.FileManifest = snap.Manifest
+			e.manifestDirty = true
+			invalidated := InvalidateStaleVerifications(&e.Task, changed, "workspace changed on subsequent tool execution")
+			for _, id := range invalidated {
+				_, _ = e.audit.Append(e.Task.TaskID, AuditEvidenceInvalidation,
+					fmt.Sprintf("invalidated `%s` due to workspace change", id),
+					map[string]any{"changed": changed},
+				)
+			}
+		}
 	}
 	if m, ok := execInput.InputJSON.(map[string]any); ok {
 		if fp, _ := m["file_path"].(string); fp != "" && (execInput.ActionType == ActionFileWrite || execInput.ActionType == ActionFileEdit) {
 			e.Task.TouchedFiles[fp] = execInput.ActionType
 		} else if fp, _ := m["path"].(string); fp != "" && (execInput.ActionType == ActionFileWrite || execInput.ActionType == ActionFileEdit) {
 			e.Task.TouchedFiles[fp] = execInput.ActionType
-		}
-	}
-
-	if snap.SnapshotHash != e.Task.CurrentSnapshotHash || len(changed) > 0 {
-		e.Task.CurrentSnapshotHash = snap.SnapshotHash
-		e.Task.FileManifest = snap.Manifest
-		invalidated := InvalidateStaleVerifications(&e.Task, changed, "workspace changed on subsequent tool execution")
-		for _, id := range invalidated {
-			_, _ = e.audit.Append(e.Task.TaskID, AuditEvidenceInvalidation,
-				fmt.Sprintf("invalidated `%s` due to workspace change", id),
-				map[string]any{"changed": changed},
-			)
 		}
 	}
 
@@ -378,7 +445,7 @@ func (e *GuardEngine) RunVerifications(specs []VerificationSpec) ([]Verification
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	snap, err := CaptureWorkspaceSnapshot(e.Task.WorkspaceRoot, e.Task.Policy.ProtectedPaths)
+	snap, err := CaptureWorkspaceSnapshotCached(e.Task.WorkspaceRoot, e.Task.Policy.ProtectedPaths, e.snapCache)
 	if err != nil {
 		return nil, err
 	}
@@ -386,6 +453,7 @@ func (e *GuardEngine) RunVerifications(specs []VerificationSpec) ([]Verification
 		changed := DiffManifests(e.Task.FileManifest, snap.Manifest)
 		e.Task.CurrentSnapshotHash = snap.SnapshotHash
 		e.Task.FileManifest = snap.Manifest
+		e.manifestDirty = true
 		InvalidateStaleVerifications(&e.Task, changed, "workspace changed before verify")
 	}
 	ctx := &VerifyContext{
@@ -418,9 +486,13 @@ func (e *GuardEngine) EvaluateCompletion(modelClaimText string) (CompletionDecis
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	decision, err := EvaluateCompletion(&e.Task, e.audit, e.hmacKey, modelClaimText)
+	prevSnapHash := e.Task.CurrentSnapshotHash
+	decision, err := EvaluateCompletionWithCache(&e.Task, e.audit, e.hmacKey, modelClaimText, e.snapCache)
 	if err != nil {
 		return CompletionDecision{}, err
+	}
+	if e.Task.CurrentSnapshotHash != prevSnapHash {
+		e.manifestDirty = true
 	}
 	if err := e.saveLocked(); err != nil {
 		return CompletionDecision{}, err

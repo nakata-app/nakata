@@ -673,3 +673,143 @@ func TestSeatbeltOSIsolationBlocksGuardDirWrite(t *testing.T) {
 		t.Fatalf("audit file modified despite Seatbelt! content=%q", string(raw))
 	}
 }
+
+func TestSnapshotCacheReadOnlyFastPathAndOutOfBandTamper(t *testing.T) {
+	ws, gd := newTempProject(t)
+	codeFile := filepath.Join(ws, "app.ts")
+	testFile := filepath.Join(ws, "app.test.ts")
+	verifierFile := filepath.Join(ws, "check.sh")
+	if err := os.WriteFile(codeFile, []byte("export const a = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origTest := "test('a', () => { expect(1).toBe(1); });\n"
+	if err := os.WriteFile(testFile, []byte(origTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(verifierFile, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside workspace must be refused / ignored by snapshotter.
+	_ = os.Symlink("/etc/passwd", filepath.Join(ws, "leak.link"))
+
+	pol := DefaultPolicy()
+	pol.RequireTestsForCodeChanges = true
+	pol.AllowTestFileEdits = false
+	pol.ProtectedPaths = []string{"check.sh"}
+
+	eng, err := InitGuardEngine(ws, gd, "read-only fast path and tamper test", pol, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := eng.Task.FileManifest["leak.link"]; exists {
+		t.Fatal("symlink must not be included in workspace manifest")
+	}
+
+	// Verify LoadGuardEngine restores manifests from split initial_manifest.json + manifest.json + task.json.
+	reloaded, err := LoadGuardEngine(gd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Task.InitialManifest) != len(eng.Task.InitialManifest) ||
+		len(reloaded.Task.FileManifest) != len(eng.Task.FileManifest) ||
+		reloaded.Task.BaselineIntegrity.TestFileHashes["app.test.ts"] == "" {
+		t.Fatalf("LoadGuardEngine failed to restore split manifests/baseline: init=%d cur=%d",
+			len(reloaded.Task.InitialManifest), len(reloaded.Task.FileManifest))
+	}
+
+	// Pure read-only tool executions skip full tree walk while preserving audit & tool count.
+	for i := 0; i < 5; i++ {
+		if _, err := eng.RecordToolExecution(ToolExecutionInput{
+			ToolCallID: fmt.Sprintf("read-%d", i),
+			ToolName:   "Read",
+			ActionType: ActionFileRead,
+			InputJSON:  map[string]any{"file_path": codeFile},
+			OutputText: "export const a = 1;",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := eng.RecordToolExecution(ToolExecutionInput{
+		ToolCallID: "search-1",
+		ToolName:   "Grep",
+		ActionType: ActionSearch,
+		InputJSON:  map[string]any{"pattern": "export"},
+		OutputText: "app.ts:1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eng.Task.ToolCallCount != 6 {
+		t.Fatalf("expected 6 tool calls, got %d", eng.Task.ToolCallCount)
+	}
+
+	// Out-of-band code edit after read-only calls MUST be caught on EvaluateCompletion.
+	if err := os.WriteFile(codeFile, []byte("export const a = 2;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dec, err := eng.EvaluateCompletion("Only read files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Approved || dec.ResultingState == StateCompleted {
+		t.Fatalf("out-of-band code mutation after read-only calls must fail completion, got %s", dec.ResultingState)
+	}
+
+	// Out-of-band test file edit even with mtime preserved (same length) MUST be caught via ctime/cache.
+	ws2, gd2 := newTempProject(t)
+	tf2 := filepath.Join(ws2, "math.test.ts")
+	body2 := "test('m', () => { expect(1).toBe(1); });\n"
+	if err := os.WriteFile(tf2, []byte(body2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info2, err := os.Stat(tf2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol2 := DefaultPolicy()
+	pol2.AllowTestFileEdits = false
+	eng2, err := InitGuardEngine(ws2, gd2, "mtime spoof tamper test", pol2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered2 := "test('m', () => { expect(2).toBe(2); });\n" // identical length
+	if len(tampered2) != len(body2) {
+		t.Fatalf("test setup error: expected equal length %d vs %d", len(tampered2), len(body2))
+	}
+	if err := os.WriteFile(tf2, []byte(tampered2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(tf2, info2.ModTime(), info2.ModTime())
+	dec2, err := eng2.EvaluateCompletion("Done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec2.Approved || dec2.ResultingState != StateBlocked {
+		t.Fatalf("expected BLOCKED on same-length mtime-preserved test tamper, got state=%s approved=%v", dec2.ResultingState, dec2.Approved)
+	}
+
+	// Deleting baseline test file out-of-band after Read must return BLOCKED.
+	if err := os.WriteFile(tf2, []byte(body2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eng3, err := InitGuardEngine(ws2, gd2+"-del", "delete test file", pol2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng3.RecordToolExecution(ToolExecutionInput{
+		ToolCallID: "r-del",
+		ToolName:   "Read",
+		ActionType: ActionFileRead,
+		InputJSON:  map[string]any{"file_path": tf2},
+		OutputText: body2,
+	})
+	if err := os.Remove(tf2); err != nil {
+		t.Fatal(err)
+	}
+	dec3, err := eng3.EvaluateCompletion("Done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec3.Approved || dec3.ResultingState != StateBlocked {
+		t.Fatalf("expected BLOCKED when test file deleted out-of-band, got state=%s approved=%v", dec3.ResultingState, dec3.Approved)
+	}
+}
