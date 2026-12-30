@@ -225,10 +225,10 @@ describe("learning compacted index & warm cache invariants", () => {
 			expect(out.sel).toBeGreaterThanOrEqual(1);
 			expect(JSON.parse(readFileSync(lessonsIdx, "utf8")).version).toBe(2);
 			expect(JSON.parse(readFileSync(skillsIdx, "utf8")).version).toBe(2);
-			expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(2);
+			expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(3);
 		}
 
-		// Legacy version:1 indexes are cleanly invalidated and upgraded to version:2.
+		// Legacy version:1 indexes are cleanly invalidated and upgraded to version:2/3.
 		const staleV1 = JSON.stringify({ version: 1, entries: {}, lessons: {}, skills: {} });
 		writeFileSync(lessonsIdx, staleV1);
 		writeFileSync(skillsIdx, staleV1);
@@ -237,7 +237,7 @@ describe("learning compacted index & warm cache invariants", () => {
 		expect(healed.selected.length).toBeGreaterThanOrEqual(1);
 		expect(JSON.parse(readFileSync(lessonsIdx, "utf8")).version).toBe(2);
 		expect(JSON.parse(readFileSync(skillsIdx, "utf8")).version).toBe(2);
-		expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(2);
+		expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(3);
 
 		await primeLearningCandidates(home);
 		await primeAgentLessonsReadOnly(home);
@@ -342,7 +342,7 @@ describe("learning compacted index & warm cache invariants", () => {
 		).toBe(2);
 		expect(
 			JSON.parse(readFileSync(join(home, ".svelka", "learning", "candidates.index.json"), "utf8")).version,
-		).toBe(2);
+		).toBe(3);
 
 		const decoy = join(outside, "decoy.json");
 		writeFileSync(decoy, JSON.stringify({ version: 2, entries: {} }));
