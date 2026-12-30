@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { approvalsDir, botCommand, botsDir, listBots, loadBot, loadLastRun, routinesOf, spawnDetachedRun, type Bot, type Routine } from "./bot.ts";
-import { compactBoard, queuedTasks, } from "./board.ts";
+import { compactBoard, queuedTasks, shouldCompactBoard } from "./board.ts";
 import { pruneApprovals } from "./approvals.ts";
 import { nextOccurrence, occurrencesBetween, parseCron } from "./cron.ts";
 import { runningRunId } from "./execute.ts";
@@ -134,7 +134,7 @@ export function tick(opts: { home?: string; now?: Date; start?: (action: Extract
 	const { actions, state } = planTick(bots, loadState(home), now, busy, (name) => loadLastRun(name, home)?.at);
 	const result: TickResult = { started: [], missed: [], delivered: [], deferred: [] };
 	let running = bots.filter((b) => busy(b.name)).length;
-	const start = opts.start ?? startDetached;
+	const start = opts.start ?? createTickStarter();
 	const startedBots = new Set<string>();
 	// Oldest owed run first, so a busy every-minute routine cannot starve the
 	// other routines of the same bot.
@@ -192,24 +192,38 @@ export function tick(opts: { home?: string; now?: Date; start?: (action: Extract
 		result.delivered.push(task.id);
 	}
 	saveState(state, home);
-	// Once an hour: keep the queue folder and the board from growing forever.
+	// Once an hour: prune old approvals and compact the board. Also compact
+	// off-hour if the board grew past its threshold (e.g. when :00 was missed).
 	if (now.getMinutes() === 0) {
 		pruneApprovals(approvalsDir(home), 30, now.getTime());
+		compactBoard(home);
+	} else if (shouldCompactBoard(home)) {
 		compactBoard(home);
 	}
 	return result;
 }
 
-function startDetached(action: Extract<TickAction, { kind: "run" | "deliver" }>, runId: string): void {
-	if (action.kind === "deliver") {
-		spawnDetachedRun(action.bot, ["--run-id", runId, "--trigger", "bot", "--from", action.from, "--reply-to", action.messageId, "--hops", String(action.hops), "--", action.text], schedulerEnv());
-		return;
-	}
-	spawnDetachedRun(action.bot, ["--run-id", runId, "--trigger", action.trigger, "--routine", action.routine, "--planned-at", action.plannedAt, "--", action.task], schedulerEnv());
+/**
+ * Per-tick launcher that resolves `schedulerEnv()` lazily at most once per
+ * tick so concurrent due runs share a single shell environment lookup.
+ */
+export function createTickStarter(
+	spawn: typeof spawnDetachedRun = spawnDetachedRun,
+	loadEnv: () => NodeJS.ProcessEnv = schedulerEnv,
+): (action: Extract<TickAction, { kind: "run" | "deliver" }>, runId: string) => void {
+	let cachedEnv: NodeJS.ProcessEnv | undefined;
+	const env = () => (cachedEnv ??= loadEnv());
+	return (action, runId) => {
+		if (action.kind === "deliver") {
+			spawn(action.bot, ["--run-id", runId, "--trigger", "bot", "--from", action.from, "--reply-to", action.messageId, "--hops", String(action.hops), "--", action.text], env());
+			return;
+		}
+		spawn(action.bot, ["--run-id", runId, "--trigger", action.trigger, "--routine", action.routine, "--planned-at", action.plannedAt, "--", action.task], env());
+	};
 }
 
 // launchd starts jobs with a bare environment; runs need the owner's provider
-// keys, which live in ~/.zshrc. Load it once per run, not per tick.
+// keys, which live in ~/.zshrc. Load it lazily once per tick that launches runs.
 function schedulerEnv(): NodeJS.ProcessEnv {
 	if (process.env.NAKATA_BOT_SHELL_ENV === "0") return process.env;
 	const out = spawnSync("/bin/zsh", ["-c", "source ~/.zshrc >/dev/null 2>&1; env -0"], { encoding: "utf8", timeout: 10_000 });

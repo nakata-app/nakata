@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeBotSendTool } from "../tools/bot-send.ts";
 import { saveBot, type Bot } from "./bot.ts";
-import { boardContext, compactBoard, markDelivered, MAX_HOPS, postMessage, queuedTasks, readBoard, setStatus } from "./board.ts";
+import { boardContext, compactBoard, markDelivered, MAX_HOPS, postMessage, postReply, queuedTasks, readBoard, setStatus, shouldCompactBoard } from "./board.ts";
 
 const bot = (name: string, overrides: Partial<Bot> = {}): Bot => ({ name, role: "r", rules: { do: [], ask: [], never: [] }, ...overrides });
 
@@ -62,4 +62,84 @@ test("a long board is compacted to its newest messages, queued tasks kept", () =
 	expect(left.length).toBe(21);
 	expect(left[0]!.id).toBe(old.id);
 	expect(left.at(-1)!.text).toBe("n44");
+});
+
+test("incremental board cache handles external appends, torn last lines, truncation and immutability", () => {
+	const home = mkdtempSync(join(tmpdir(), "board-inc-"));
+	const path = join(home, ".nakata", "bots", "board.jsonl");
+	const m1 = postMessage({ from: "a", to: "b", kind: "task", text: "first", hops: 0 }, home);
+	const firstRead = readBoard(home);
+	expect(firstRead.length).toBe(1);
+	// Mutating returned object must never corrupt the internal cache.
+	firstRead[0]!.text = "mutated";
+	expect(readBoard(home)[0]!.text).toBe("first");
+
+	// External process appends a crash-torn partial line (no newline yet).
+	const m2Line = JSON.stringify({
+		op: "post",
+		message: { id: "m-torn", from: "b", to: "a", kind: "note", text: "recovered after tear", at: new Date().toISOString(), hops: 0 },
+	});
+	const split = Math.floor(m2Line.length / 2);
+	appendFileSync(path, m2Line.slice(0, split));
+	expect(readBoard(home).map((m) => m.id)).toEqual([m1.id]);
+
+	// External process finishes writing the torn line + newline, plus a status update.
+	appendFileSync(path, `${m2Line.slice(split)}\n${JSON.stringify({ op: "status", id: m1.id, status: "done", runId: "r1", at: new Date().toISOString() })}\n`);
+	const afterComplete = readBoard(home);
+	expect(afterComplete.map((m) => [m.id, m.status])).toEqual([
+		[m1.id, "done"],
+		["m-torn", undefined],
+	]);
+	expect(queuedTasks(home, 0)).toEqual([]);
+	expect(boardContext("a", home)).toContain("recovered after tear");
+
+	// Valid JSON line without trailing newline is still visible and survives subsequent appends.
+	const m3Line = JSON.stringify({
+		op: "post",
+		message: { id: "m-nonl", from: "c", to: "a", kind: "note", text: "no newline yet", at: new Date().toISOString(), hops: 0 },
+	});
+	appendFileSync(path, m3Line);
+	expect(readBoard(home).map((m) => m.id)).toEqual([m1.id, "m-torn", "m-nonl"]);
+	appendFileSync(path, "\n");
+	expect(readBoard(home).map((m) => m.id)).toEqual([m1.id, "m-torn", "m-nonl"]);
+
+	// Truncation / in-place rewrite invalidates cache cleanly.
+	const replacement = JSON.stringify({
+		op: "post",
+		message: { id: "m-fresh", from: "x", to: "y", kind: "task", text: "fresh board", at: new Date(Date.now() - 60_000).toISOString(), hops: 0, status: "queued" },
+	});
+	writeFileSync(path, `${replacement}\n`, { mode: 0o600 });
+	expect(readBoard(home).map((m) => m.id)).toEqual(["m-fresh"]);
+	expect(queuedTasks(home, 0).map((m) => m.id)).toEqual(["m-fresh"]);
+
+	// postReply finds task in O(1) and updates status + appends reply.
+	postReply(
+		"m-fresh",
+		"y",
+		{
+			id: "20261030-000000-aaaa",
+			bot: "y",
+			trigger: "bot",
+			message: "fresh board",
+			status: "ok",
+			startedAt: new Date().toISOString(),
+			tools: [],
+			files: [],
+			result: "all set",
+		},
+		home,
+	);
+	expect(queuedTasks(home, 0)).toEqual([]);
+	expect(boardContext("x", home)).toContain("all set");
+});
+
+test("all-queued board over cap does not trigger infinite compaction churn", () => {
+	const home = mkdtempSync(join(tmpdir(), "board-queued-cap-"));
+	for (let i = 0; i < 15; i++) {
+		postMessage({ from: "a", to: "b", kind: "task", text: `q${i}`, hops: 0 }, home);
+	}
+	// 15 queued tasks > keep * 2 (10), zero status lines, nothing droppable.
+	expect(shouldCompactBoard(home, 5)).toBe(false);
+	expect(compactBoard(home, 5)).toBe(0);
+	expect(readBoard(home).length).toBe(15);
 });

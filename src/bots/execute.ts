@@ -12,7 +12,7 @@ import { resolveSessionPath } from "../session/jsonl-store.ts";
 import { listApprovals } from "./approvals.ts";
 import { confineAgent } from "./sandbox.ts";
 import { boardContext, markDelivered, postReply, setStatus } from "./board.ts";
-import { applyEvent, finalText, listRuns, newRunId, pidAlive, pruneRuns, runsDir, saveRun, type RunRecord, type RunTrigger } from "./runs.ts";
+import { applyEvent, finalText, listRunIds, loadRun, newRunId, pidAlive, pruneRuns, runsDir, saveRun, type RunEventIndex, type RunRecord, type RunTrigger } from "./runs.ts";
 
 export interface RunOptions {
 	trigger: RunTrigger;
@@ -121,11 +121,28 @@ export function isRoutineRun(trigger: RunTrigger): boolean {
  * would pick up the owner's latest conversation. A private folder with no
  * recorded run yet still holds the bot's pre-history thread.
  */
-export function botSession(bot: Bot, cwd: string, home = homedir(), sessionExists = (id: string) => existsSync(resolveSessionPath(cwd, id))): BotSession {
-	const runs = listRuns(bot.name, home, 50);
-	const last = runs.find((r) => r.sessionId && r.cwd === cwd && !isRoutineRun(r.trigger));
-	if (last?.sessionId && sessionExists(last.sessionId)) return { resume: last.sessionId };
-	return !bot.cwd?.trim() && !runs.some((r) => r.sessionId) ? "continue" : "fresh";
+export function botSession(
+	bot: Bot,
+	cwd: string,
+	home = homedir(),
+	sessionExists = (id: string) => existsSync(resolveSessionPath(cwd, id)),
+	runs?: RunRecord[],
+): BotSession {
+	if (runs) {
+		const last = runs.find((r) => r.sessionId && r.cwd === cwd && !isRoutineRun(r.trigger));
+		if (last?.sessionId && sessionExists(last.sessionId)) return { resume: last.sessionId };
+		return !bot.cwd?.trim() && !runs.some((r) => r.sessionId) ? "continue" : "fresh";
+	}
+	let anySessionId = false;
+	for (const id of listRunIds(bot.name, home, 50)) {
+		const r = loadRun(bot.name, id, home);
+		if (!r?.sessionId) continue;
+		anySessionId = true;
+		if (r.cwd === cwd && !isRoutineRun(r.trigger)) {
+			return sessionExists(r.sessionId) ? { resume: r.sessionId } : "fresh";
+		}
+	}
+	return !bot.cwd?.trim() && !anySessionId ? "continue" : "fresh";
 }
 
 /**
@@ -139,9 +156,20 @@ export function routinePrompt(task: string, routine: string | undefined, planned
 	return `Scheduled run of your routine "${routine ?? "task"}"${due ? ` (due ${due})` : ""}. Do it now, in full, even if an earlier run did the same.\n\n${task}`;
 }
 
-export function routineContext(bot: string, routine: string | undefined, home = homedir()): string {
+export function routineContext(bot: string, routine: string | undefined, home = homedir(), runs?: RunRecord[]): string {
 	if (!routine) return "";
-	const prev = listRuns(bot, home, 50).find((r) => r.routine === routine && r.status === "ok" && r.result);
+	let prev: RunRecord | undefined;
+	if (runs) {
+		prev = runs.find((r) => r.routine === routine && r.status === "ok" && r.result);
+	} else {
+		for (const id of listRunIds(bot, home, 50)) {
+			const r = loadRun(bot, id, home);
+			if (r && r.routine === routine && r.status === "ok" && r.result) {
+				prev = r;
+				break;
+			}
+		}
+	}
 	return prev ? `The previous run of this routine (${prev.startedAt.slice(0, 16).replace("T", " ")} UTC) answered:\n${prev.result.slice(0, 600)}` : "";
 }
 
@@ -212,27 +240,63 @@ export function executeRun(bot: Bot, message: string, opts: RunOptions): Promise
 			},
 		});
 		const pending = new Map<string, { name: string; input: Record<string, unknown> }>();
+		const eventIndex: RunEventIndex = { toolsById: new Map(), filesByPath: new Map(), toolsLen: 0, filesLen: 0 };
+		const FLUSH_INTERVAL_MS = 250;
 		let buffered = "";
 		let stderrBytes = 0;
 		let dirty = false;
 		let timedOut = false;
+		let finished = false;
+		let lastPersistAt = Date.now();
+		let flushTimer: ReturnType<typeof setTimeout> | null = null;
 		const persist = () => {
+			if (flushTimer) {
+				clearTimeout(flushTimer);
+				flushTimer = null;
+			}
 			dirty = false;
+			lastPersistAt = Date.now();
 			saveRun(record, home);
 			opts.onUpdate?.(record);
 		};
-		const flushTimer = setInterval(() => dirty && persist(), 1_000);
-		const onLine = (line: string) => {
+		const scheduleFlush = (leading: boolean) => {
+			dirty = true;
+			const wait = Math.max(0, lastPersistAt + FLUSH_INTERVAL_MS - Date.now());
+			if (leading && wait === 0) {
+				persist();
+				return;
+			}
+			if (flushTimer) return;
+			flushTimer = setTimeout(() => {
+				flushTimer = null;
+				if (dirty && !finished) persist();
+			}, wait);
+		};
+		const onLine = (line: string, final = false) => {
 			if (!line.trim()) return;
-			appendFileSync(eventsPath, `${line}\n`, { mode: 0o600 });
 			let event: Record<string, unknown>;
 			try {
 				event = JSON.parse(line);
 			} catch {
 				return;
 			}
-			if (applyEvent(record, event, pending)) persist();
-			else dirty = true;
+			const boundary = applyEvent(record, event, pending, eventIndex);
+			if (final) return;
+			if (event.type === "result" || event.type === "error") {
+				persist();
+			} else {
+				// Coalesce rapid tool_call/tool_result/text bursts while staying
+				// responsive for live Desktop UI updates (leading + 250ms trailing).
+				scheduleFlush(boundary);
+			}
+		};
+		const processLines = (lines: string[], final = false) => {
+			let batch = "";
+			for (const line of lines) {
+				if (line.trim()) batch += `${line}\n`;
+			}
+			if (batch) appendFileSync(eventsPath, batch, { mode: 0o600 });
+			for (const line of lines) onLine(line, final);
 		};
 		// Decode as a stream: a multi-byte character (ş, ğ, emoji) split across
 		// two chunks must not turn into replacement marks.
@@ -241,7 +305,7 @@ export function executeRun(bot: Bot, message: string, opts: RunOptions): Promise
 			buffered += chunk;
 			const lines = buffered.split("\n");
 			buffered = lines.pop() ?? "";
-			for (const line of lines) onLine(line);
+			processLines(lines);
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
 			// Diagnostics only; capped so a chatty run cannot fill the disk.
@@ -268,7 +332,10 @@ export function executeRun(bot: Bot, message: string, opts: RunOptions): Promise
 		let timer: ReturnType<typeof setTimeout>;
 		const arm = (ms: number) => {
 			timer = setTimeout(() => {
-				if (listApprovals(approvals, { runId: record.id, status: "pending" }).length) return arm(5_000);
+				if (listApprovals(approvals, { runId: record.id, status: "pending" }).length) {
+					if (dirty) persist();
+					return arm(5_000);
+				}
 				timedOut = true;
 				stop();
 			}, ms);
@@ -282,11 +349,16 @@ export function executeRun(bot: Bot, message: string, opts: RunOptions): Promise
 		process.once("SIGTERM", onSignal);
 		process.once("SIGINT", onSignal);
 		const finish = (code: number | null, spawnError?: string) => {
+			if (finished) return;
+			finished = true;
 			clearTimeout(timer);
-			clearInterval(flushTimer);
+			if (flushTimer) {
+				clearTimeout(flushTimer);
+				flushTimer = null;
+			}
 			process.off("SIGTERM", onSignal);
 			process.off("SIGINT", onSignal);
-			if (buffered) onLine(buffered);
+			if (buffered) processLines([buffered], true);
 			buffered = "";
 			record.endedAt = new Date().toISOString();
 			record.durationMs = Date.parse(record.endedAt) - Date.parse(record.startedAt);
@@ -294,7 +366,12 @@ export function executeRun(bot: Bot, message: string, opts: RunOptions): Promise
 			const gitAfter = gitBefore ? gitState(cwd) : null;
 			if (gitBefore && gitAfter) {
 				for (const path of gitTouched(gitBefore, gitAfter)) {
-					if (!record.files.some((f) => f.path === path)) record.files.push({ path, mode: "write", via: "git" });
+					if (!eventIndex.filesByPath.has(path)) {
+						const touch = { path, mode: "write" as const, via: "git" as const };
+						record.files.push(touch);
+						eventIndex.filesByPath.set(path, touch);
+						eventIndex.filesLen = record.files.length;
+					}
 				}
 			}
 			if (spawnError) {

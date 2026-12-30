@@ -56,3 +56,46 @@ test("history lists newest first, flags crashed runs and keeps a bounded number"
 	expect(readdirSync(runsDir("ops", home)).sort()).toEqual(["20261030-030000-cccc.json", "20261030-040000-dddd.json"]);
 	expect(newRunId(new Date("2026-10-30T03:04:05"))).toMatch(/^20261030-030405-[a-z0-9]{4}$/);
 });
+
+test("applyEvent O(1) index matches linear semantics for 500 tool calls, upgrades, duplicates and external mutations", () => {
+	const r = record({
+		tools: [{ id: "pre", name: "Read", summary: "/w/pre.ts", at: "2026-10-30T00:00:00.000Z" }],
+		files: [{ path: "/w/pre.ts", mode: "read" }],
+	});
+	const pending = new Map<string, { name: string; input: Record<string, unknown> }>();
+	pending.set("pre", { name: "Write", input: { file_path: "/w/pre.ts" } });
+	// Upgrades pre-existing file entry seeded before first applyEvent call.
+	expect(applyEvent(r, { type: "tool_result", id: "pre", content: "ok", is_error: false }, pending)).toBe(true);
+	expect(r.tools[0]!.ok).toBe(true);
+	expect(r.files).toEqual([{ path: "/w/pre.ts", mode: "write" }]);
+
+	for (let i = 0; i < 500; i++) {
+		const id = `c${i}`;
+		const file = `/w/f-${i % 25}.ts`;
+		expect(applyEvent(r, { type: "tool_call", id, name: i % 2 === 0 ? "Read" : "Write", input: { file_path: file } }, pending)).toBe(true);
+		expect(applyEvent(r, { type: "tool_result", id, content: "ok", is_error: false }, pending)).toBe(true);
+	}
+	// Read after write must not downgrade write -> read.
+	applyEvent(r, { type: "tool_call", id: "c-read-after-write", name: "Read", input: { file_path: "/w/f-1.ts" } }, pending);
+	applyEvent(r, { type: "tool_result", id: "c-read-after-write", content: "ok", is_error: false }, pending);
+
+	// Duplicate tool ID keeps first-match semantics like Array.prototype.find.
+	applyEvent(r, { type: "tool_call", id: "dup", name: "Bash", input: { command: "echo 1" } }, pending);
+	applyEvent(r, { type: "tool_call", id: "dup", name: "Bash", input: { command: "echo 2" } }, pending);
+	applyEvent(r, { type: "tool_result", id: "dup", content: "boom", is_error: true }, pending);
+	const dups = r.tools.filter((t) => t.id === "dup");
+	expect(dups.length).toBe(2);
+	expect(dups[0]!.ok).toBe(false);
+	expect(dups[1]!.ok).toBeUndefined();
+
+	// External array mutation resyncs the index transparently.
+	r.tools.push({ id: "ext", name: "Read", summary: "/w/ext.ts", at: "2026-10-30T00:00:00.000Z" });
+	applyEvent(r, { type: "tool_result", id: "ext", content: "ok", is_error: false }, pending);
+	expect(r.tools.at(-1)!.ok).toBe(true);
+
+	expect(r.tools.length).toBe(505);
+	expect(r.files.length).toBe(26);
+	expect(r.files.find((f) => f.path === "/w/f-1.ts")!.mode).toBe("write");
+	expect(applyEvent(r, { type: "text", content: "hello" }, pending)).toBe(false);
+	expect(applyEvent(r, { type: "error", content: "err" }, pending)).toBe(true);
+});

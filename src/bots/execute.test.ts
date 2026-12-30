@@ -175,3 +175,78 @@ test("a scheduled run is invoked fresh with the routine prompt", async () => {
 	expect(args).not.toContain("--resume");
 	expect(args[args.indexOf("-p") + 1]).toStartWith('Scheduled run of your routine "brief"');
 });
+
+test("executeRun coalesces 500 rapid tool calls into minimal persists without losing any audit data", async () => {
+	const streamPath = join(home, "burst.jsonl");
+	const lines: string[] = [];
+	for (let i = 0; i < 500; i++) {
+		lines.push(JSON.stringify({ type: "tool_call", id: `c${i}`, name: i % 2 === 0 ? "Read" : "Write", input: { file_path: `/w/f-${i % 20}.ts` } }));
+		lines.push(JSON.stringify({ type: "tool_result", id: `c${i}`, content: "ok", is_error: false }));
+	}
+	lines.push(JSON.stringify({ type: "text", content: "burst complete" }));
+	lines.push(JSON.stringify({ type: "result", session_id: "s-burst", is_error: false, usage: { input: 500, output: 100 } }));
+	writeFileSync(streamPath, `${lines.join("\n")}\n`);
+	const command = script("burst-nakata", `#!/bin/sh\nexec /bin/cat "${streamPath}"\n`);
+
+	let updates = 0;
+	const record = await executeRun(bot(), "burst", {
+		trigger: "manual",
+		home,
+		command,
+		onUpdate: () => {
+			updates++;
+		},
+	});
+	expect(record.status).toBe("ok");
+	expect(record.tools.length).toBe(500);
+	expect(record.tools.every((t) => t.ok === true)).toBe(true);
+	expect(record.files.length).toBe(20);
+	expect(record.result).toBe("burst complete");
+	// Coalesced from 1,003 persists down to a handful (start + optional throttled + result + finish).
+	expect(updates).toBeLessThanOrEqual(10);
+	const saved = JSON.parse(readFileSync(join(runsDir("ops", home), `${record.id}.json`), "utf8"));
+	expect(saved.tools.length).toBe(500);
+	expect(readFileSync(join(runsDir("ops", home), `${record.id}.events.jsonl`), "utf8").trim().split("\n").length).toBe(1002);
+});
+
+test("executeRun still persists live intermediate updates during slower tool runs and flushes error immediately", async () => {
+	const command = script(
+		"slow-nakata",
+		`#!/bin/sh
+echo '{"type":"tool_call","id":"c1","name":"Read","input":{"file_path":"/w/a.ts"}}'
+sleep 0.35
+echo '{"type":"tool_result","id":"c1","content":"ok","is_error":false}'
+echo '{"type":"error","content":"upstream hiccup"}'
+echo '{"type":"result","session_id":"s-slow","is_error":true}'
+`,
+	);
+	const snapshots: { status: string; tools: number; error?: string }[] = [];
+	const record = await executeRun(bot(), "slow", {
+		trigger: "manual",
+		home,
+		command,
+		onUpdate: (r) => snapshots.push({ status: r.status, tools: r.tools.length, error: r.error }),
+	});
+	expect(record.status).toBe("error");
+	expect(record.error).toBe("upstream hiccup");
+	// At least one live intermediate update saw c1 while still running before finish.
+	expect(snapshots.some((s) => s.status === "running" && s.tools === 1 && !s.error)).toBe(true);
+	expect(snapshots.some((s) => s.error === "upstream hiccup")).toBe(true);
+});
+
+test("botSession and routineContext support shared runs list and match disk scan semantics", () => {
+	const priv = join(home, ".nakata", "bots", "work", "ops");
+	const base = { bot: "ops", message: "", startedAt: "2026-10-30T02:00:00.000Z", tools: [], files: [], result: "" };
+	saveRun({ ...base, id: "20261030-010000-aaaa", trigger: "manual", status: "ok", cwd: priv, sessionId: "sess-old", result: "old" }, home);
+	saveRun({ ...base, id: "20261030-020000-bbbb", trigger: "schedule", routine: "daily", status: "ok", cwd: priv, sessionId: "sess-sched", result: "Daily OK" }, home);
+	saveRun({ ...base, id: "20261030-030000-cccc", trigger: "manual", status: "error", cwd: priv, result: "" }, home);
+	expect(botSession(bot(), priv, home, () => true)).toEqual({ resume: "sess-old" });
+	expect(botSession(bot(), priv, home, () => false)).toBe("fresh");
+	expect(routineContext("ops", "daily", home)).toContain("Daily OK");
+	const preloaded = [
+		{ ...base, id: "20261030-020000-bbbb", trigger: "schedule" as const, routine: "daily", status: "ok" as const, cwd: priv, sessionId: "sess-sched", result: "From cache" },
+		{ ...base, id: "20261030-010000-aaaa", trigger: "manual" as const, status: "ok" as const, cwd: priv, sessionId: "sess-cached", result: "old" },
+	];
+	expect(botSession(bot(), priv, home, () => true, preloaded)).toEqual({ resume: "sess-cached" });
+	expect(routineContext("ops", "daily", home, preloaded)).toContain("From cache");
+});
