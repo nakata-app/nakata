@@ -54,3 +54,10 @@ test("wrapLine preserves bold, fg, and bg across wraps and clears on targeted re
 	expect(codeBg[codeBg.length - 1]).not.toMatch(/^\x1b\[(?:38|48);/);
 });
 
+test("wrapLine handles exact word boundary space, trailing spaces, and empty strings cleanly", () => {
+	expect(wrapLine("", 10)).toEqual([]);
+	expect(wrapLine("   ", 10)).toEqual(["   "]);
+	expect(wrapLine("alpha beta gamma", 10)).toEqual(["alpha beta", "gamma"]);
+	expect(wrapLine("alpha   beta gamma", 10)).toEqual(["alpha  ", "beta gamma"]);
+});
+

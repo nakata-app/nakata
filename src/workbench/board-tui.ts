@@ -3,9 +3,10 @@
 // lines → frame-write. Reuses the core TUI's primitives (frame-writer trust
 // boundary, keypress parser) and the same delegate pipeline as before.
 
+import { statSync } from "node:fs";
 import { createFrameWriter } from "../interactive-core/frame-writer.ts";
 import { INITIAL_STATE, parseMultipleKeypresses, type ParsedInput, type ParsedKey } from "../termio/parse-keypress.ts";
-import { createCard, deleteCard, findCard, loadBoard, saveBoard, clearColumn, BOARD_COLUMNS } from "./board.ts";
+import { type BoardCard, boardPath, createCard, deleteCard, findCard, loadBoard, saveBoard, clearColumn, BOARD_COLUMNS } from "./board.ts";
 import { delegateCard, reconcileOrphans } from "./delegate.ts";
 import { boardLines } from "./board-view.ts";
 import { gitLines } from "./git-view.ts";
@@ -131,6 +132,58 @@ export function applyKey(
 	if (key.name === "[") return { action: "move-left", cardId: selectedCardId(state) };
 	if (key.name === "x") return { action: "none" }; // deletion handled by caller (I/O)
 	return { action: "none" };
+}
+
+function readBoardStamp(cwd: string): string | null {
+	try {
+		const st = statSync(boardPath(cwd));
+		return `${st.mtimeMs}:${st.size}`;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+		return null;
+	}
+}
+
+function boardSignatureChanged(prev: readonly BoardCard[], next: readonly BoardCard[]): boolean {
+	if (prev.length !== next.length) return true;
+	for (let i = 0; i < prev.length; i += 1) {
+		const a = prev[i]!;
+		const b = next[i]!;
+		if (a.id !== b.id || a.column !== b.column || a.outcome !== b.outcome || a.pid !== b.pid) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Poll `board.json` with an `mtimeMs:size` stat guard so idle ticks avoid
+ * re-reading and re-parsing the board unless the file changed or an active
+ * `agent` card PID needs orphan reconciliation.
+ */
+export function pollBoardUpdate(
+	cwd: string,
+	state: BoardTuiState,
+	prevStamp: string | null,
+): { changed: boolean; stamp: string | null } {
+	const hasActiveAgentPid = state.board.cards.some(
+		(card) => card.column === "agent" && typeof card.pid === "number",
+	);
+	const currentStamp = readBoardStamp(cwd);
+	if (!hasActiveAgentPid && currentStamp !== null && currentStamp === prevStamp) {
+		return { changed: false, stamp: currentStamp };
+	}
+
+	if (hasActiveAgentPid) {
+		reconcileOrphans(cwd);
+	}
+	const fresh = loadBoard(cwd);
+	const nextStamp = readBoardStamp(cwd);
+	if (boardSignatureChanged(state.board.cards, fresh.cards)) {
+		state.board = fresh;
+		return { changed: true, stamp: nextStamp };
+	}
+	return { changed: false, stamp: nextStamp };
 }
 
 export function startBoardTui(options: BoardTuiOptions): void {
@@ -919,16 +972,13 @@ export function startBoardTui(options: BoardTuiOptions): void {
 	reloadCombined();
 
 	// Background refresh: delegate exits happen in child 'exit' events inside
-	// this same process, but board.json may also change on disk; re-read gently.
+	// this same process, but board.json may also change on disk; skip disk parse
+	// when mtimeMs+size are unchanged and no delegated agent PID is running.
+	let lastBoardStamp = readBoardStamp(cwd);
 	poll = setInterval(() => {
-		const signatureBefore = JSON.stringify(state.board.cards.map((card) => [card.id, card.column, card.outcome, card.pid]));
-		reconcileOrphans(cwd);
-		const fresh = loadBoard(cwd);
-		const signatureAfter = JSON.stringify(fresh.cards.map((card) => [card.id, card.column, card.outcome, card.pid]));
-		if (signatureAfter !== signatureBefore) {
-			state.board = fresh;
-			frame();
-		}
+		const res = pollBoardUpdate(cwd, state, lastBoardStamp);
+		lastBoardStamp = res.stamp;
+		if (res.changed) frame();
 	}, 1000);
 
 	process.once("SIGINT", () => {

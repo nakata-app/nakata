@@ -90,13 +90,18 @@ export function filesLines(state: FilesViewState): string[] {
 		}
 	}
 
-	// Diff preview.
+	// Diff preview: extract only the visible lines without splitting a huge diff.
 	lines.push(paint("─".repeat(inner), C.rule));
 	if (state.diff.path) lines.push(paint(` ${state.diff.path}`, C.hunk));
-	const diffHeight = height - lines.length - 1;
-	const diffLines = state.diff.content.split("\n");
-	for (const dl of diffLines.slice(0, Math.max(0, diffHeight))) {
+	const diffHeight = Math.max(0, height - lines.length - 1);
+	const content = state.diff.content;
+	let pos = 0;
+	for (let count = 0; count < diffHeight && pos <= content.length; count += 1) {
+		const nl = content.indexOf("\n", pos);
+		const dl = nl === -1 ? content.slice(pos) : content.slice(pos, nl);
 		lines.push(paintDiffLine(dl, inner));
+		if (nl === -1) break;
+		pos = nl + 1;
 	}
 	if (state.diff.truncated) lines.push(paint(" … (diff truncated)", C.dim));
 	if (state.message) lines.push(`${paint(" ● ", C.brand)}${state.message.slice(0, inner - 4)}`);

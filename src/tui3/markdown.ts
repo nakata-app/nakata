@@ -33,6 +33,7 @@ function renderLink(text: string, href: string, theme: Tui3Theme): string {
 }
 
 function normalizeStrayHtml(text: string): string {
+	if (text.indexOf("<") === -1) return text;
 	return text
 		.replace(/<br\s*\/?>/gi, "\n")
 		.replace(/<hr\s*\/?>/gi, "\n")
@@ -152,23 +153,44 @@ function renderTableBlock(rows: string[][], width: number, theme: Tui3Theme): st
 	return out.map((l) => paintSurfaceBand(l, width, theme.canvasBg));
 }
 
-function renderCodeFenceCard(
-	codeLines: string[],
+const FENCE_CHUNK_LINES = 8;
+const FENCE_OVERLAP_LINES = 4;
+const FENCE_BODY_CACHE_MAX = 256;
+const FENCE_CHUNK_CACHE_MAX = 2048;
+const LIVE_TAIL_HLJS_THROTTLE_MS = 80;
+const fenceBodyCache = new Map<string, string[]>();
+const fenceChunkCache = new Map<string, string[]>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V, max: number): void {
+	if (cache.size >= max) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	cache.set(key, value);
+}
+
+function highlightAndWrapFenceLines(
+	allLines: readonly string[],
+	startIdx: number,
+	endIdx: number,
 	lang: string | undefined,
 	width: number,
 	theme: Tui3Theme,
+	headerRail: { char: string; fg: string; padRight?: string },
+	indentSpan: StyledSpan[],
+	skipHljs = false,
 ): string[] {
 	const innerWidth = Math.max(1, width - 3);
+	const overlapStart = Math.max(0, startIdx - FENCE_OVERLAP_LINES);
+	const slice = allLines.slice(overlapStart, endIdx).map(sanitizeSurfaceText);
+	const hasHugeLine = skipHljs || slice.some((l) => l.length > 8_000);
+	const spanLines = hasHugeLine
+		? slice.map((text): StyledSpan[] => [{ text, fg: theme.textPrimary }])
+		: highlightBlockToSpanLines(slice, lang, theme, theme.textPrimary);
+	const overlapCount = startIdx - overlapStart;
 	const out: string[] = [];
-	const headerRail = { char: "▎", fg: theme.hairline, padRight: " " };
-	const langLabel = lang?.trim();
-	if (langLabel) {
-		out.push(paintSurfaceBand(` ${paintFg(langLabel, theme.textDim)}`, width, theme.codeBg, headerRail));
-	}
-	const sanitizedLines = codeLines.map(sanitizeSurfaceText);
-	const spanLines = highlightBlockToSpanLines(sanitizedLines, lang, theme, theme.textPrimary);
-	const indentSpan: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }];
-	for (const spans of spanLines) {
+	for (let idx = overlapCount; idx < spanLines.length; idx += 1) {
+		const spans = spanLines[idx]!;
 		for (const codePainted of wrapStyledSpans(spans, theme.codeBg, innerWidth, {
 			prefixFirst: indentSpan,
 			prefixRest: indentSpan,
@@ -179,20 +201,148 @@ function renderCodeFenceCard(
 	return out;
 }
 
-/** Render a markdown body into TUI3 canvas-aligned ANSI lines. */
-export function renderTui3Markdown(
-	raw: string,
+function renderCodeFenceCard(
+	codeLines: string[],
+	lang: string | undefined,
 	width: number,
 	theme: Tui3Theme,
-	streamingCursor?: string,
 ): string[] {
-	const cleaned = normalizeStrayHtml(streamingCursor ? stableStreamingMarkdown(raw) : raw);
-	if (!cleaned.trim()) return [];
-	const lines = cleaned.replace(/\r\n/g, "\n").split("\n");
 	const out: string[] = [];
+	const headerRail = { char: "▎", fg: theme.hairline, padRight: " " };
+	const langLabel = lang?.trim();
+	if (langLabel) {
+		out.push(paintSurfaceBand(` ${paintFg(langLabel, theme.textDim)}`, width, theme.codeBg, headerRail));
+	}
+	if (codeLines.length === 0) return out;
+
+	const themeSig = `${theme.name}\0${theme.codeBg}\0${theme.textPrimary}\0${theme.hairline}`;
+	const indentSpan: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }];
+	if (codeLines.length <= FENCE_CHUNK_LINES) {
+		const cacheKey = `${themeSig}\0${width}\0${lang ?? ""}\0${codeLines.join("\n")}`;
+		let cached = fenceBodyCache.get(cacheKey);
+		if (!cached) {
+			cached = highlightAndWrapFenceLines(
+				codeLines,
+				0,
+				codeLines.length,
+				lang,
+				width,
+				theme,
+				headerRail,
+				indentSpan,
+			);
+			setBoundedCache(fenceBodyCache, cacheKey, cached, FENCE_BODY_CACHE_MAX);
+		}
+		out.push(...cached);
+		return out;
+	}
+
+	const fullChunks = Math.floor(codeLines.length / FENCE_CHUNK_LINES);
+	for (let c = 0; c < fullChunks; c += 1) {
+		const cStart = c * FENCE_CHUNK_LINES;
+		const cEnd = cStart + FENCE_CHUNK_LINES;
+		const overlapStart = Math.max(0, cStart - FENCE_OVERLAP_LINES);
+		const overlapKey = overlapStart < cStart ? codeLines.slice(overlapStart, cStart).join("\n") : "";
+		const chunkKey = codeLines.slice(cStart, cEnd).join("\n");
+		const key = `${themeSig}\0${width}\0${lang ?? ""}\0${overlapKey}\0${chunkKey}`;
+		let cached = fenceChunkCache.get(key);
+		if (!cached) {
+			cached = highlightAndWrapFenceLines(
+				codeLines,
+				cStart,
+				cEnd,
+				lang,
+				width,
+				theme,
+				headerRail,
+				indentSpan,
+			);
+			setBoundedCache(fenceChunkCache, key, cached, FENCE_CHUNK_CACHE_MAX);
+		}
+		for (let i = 0; i < cached.length; i += 1) out.push(cached[i]!);
+	}
+
+	const tailStart = fullChunks * FENCE_CHUNK_LINES;
+	if (tailStart < codeLines.length) {
+		const tail = highlightAndWrapFenceLines(
+			codeLines,
+			tailStart,
+			codeLines.length,
+			lang,
+			width,
+			theme,
+			headerRail,
+			indentSpan,
+		);
+		for (let i = 0; i < tail.length; i += 1) out.push(tail[i]!);
+	}
+	return out;
+}
+
+type MdBlockKind = "prose" | "block" | "heading" | "list" | "blank";
+
+interface MdStreamCheckpoint {
+	width: number;
+	themeSig: string;
+	/** Prefix of the normalized markdown string that is guaranteed settled. */
+	settledPrefix: string;
+	settledOut: string[];
+	settledLastKind: MdBlockKind;
+	settledLastListWrapped: boolean;
+	/** When inside an open code fence, the fence metadata & 16-line context overlap. */
+	openFence?: {
+		marker: string;
+		lang: string | undefined;
+		overlapLines: string[];
+	};
+	lastTailHljsMs: number;
+	prefixId: number;
+}
+
+const mdStreamCheckpoints: MdStreamCheckpoint[] = [];
+let nextMdPrefixId = 1;
+
+export interface IncrementalMarkdownResult {
+	lines: string[];
+	settledCount: number;
+	prefixId: number;
+}
+
+function renderMarkdownTail(
+	tail: string,
+	width: number,
+	theme: Tui3Theme,
+	streamingCursor: string | undefined,
+	initialOut: string[],
+	initialKind: MdBlockKind,
+	initialListWrapped: boolean,
+	openFence?: MdStreamCheckpoint["openFence"],
+	throttleOpenTailHljs = false,
+): {
+	out: string[];
+	ranTailHljs: boolean;
+	checkpoint?: Omit<MdStreamCheckpoint, "width" | "themeSig" | "prefixId" | "lastTailHljsMs">;
+} {
+	const cleaned = normalizeStrayHtml(tail);
+	const normalized = cleaned.indexOf("\r") === -1 ? cleaned : cleaned.replace(/\r\n/g, "\n");
+	const lines = normalized.split("\n");
+	const out = initialOut;
 	let i = 0;
-	let lastKind: "prose" | "block" | "heading" | "list" | "blank" = "blank";
-	let lastListWrapped = false;
+	let lastKind: MdBlockKind = initialKind;
+	let lastListWrapped = initialListWrapped;
+	let ranTailHljs = false;
+
+	// Track line start offsets in `normalized` for recording a settled checkpoint.
+	const lineStarts: number[] = new Array(lines.length);
+	{
+		let pos = 0;
+		for (let li = 0; li < lines.length; li += 1) {
+			lineStarts[li] = pos;
+			pos += lines[li]!.length + 1;
+		}
+	}
+
+	let bestCheckpoint: Omit<MdStreamCheckpoint, "width" | "themeSig" | "prefixId" | "lastTailHljsMs"> | undefined;
 
 	const pushBlank = () => {
 		if (lastKind === "blank" || out.length === 0) return;
@@ -201,10 +351,7 @@ export function renderTui3Markdown(
 		lastListWrapped = false;
 	};
 
-	const ensureBlockGap = (
-		nextKind: "prose" | "block" | "heading" | "list",
-		nextListWrapped = false,
-	) => {
+	const ensureBlockGap = (nextKind: Exclude<MdBlockKind, "blank">, nextListWrapped = false) => {
 		if (lastKind === "blank" || out.length === 0) return;
 		if (nextKind === "heading" || nextKind === "block") {
 			pushBlank();
@@ -215,14 +362,95 @@ export function renderTui3Markdown(
 			(lastKind === "prose" && nextKind === "list")
 		) {
 			pushBlank();
-		} else if (
-			lastKind === "list" &&
-			nextKind === "list" &&
-			(lastListWrapped || nextListWrapped)
-		) {
+		} else if (lastKind === "list" && nextKind === "list" && (lastListWrapped || nextListWrapped)) {
 			pushBlank();
 		}
 	};
+
+	if (openFence) {
+		const buf: string[] = [];
+		while (i < lines.length && !lines[i]!.trim().startsWith(openFence.marker)) {
+			buf.push(lines[i]!);
+			i += 1;
+		}
+		const closed = i < lines.length;
+		if (closed) i += 1;
+
+		const headerRail = { char: "▎", fg: theme.hairline, padRight: " " };
+		const indentSpan: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }];
+		const combined = [...openFence.overlapLines, ...buf];
+		const overlapLen = openFence.overlapLines.length;
+		const themeSig = `${theme.name}\0${theme.codeBg}\0${theme.textPrimary}\0${theme.hairline}`;
+
+		const fullChunks = Math.floor(buf.length / FENCE_CHUNK_LINES);
+		for (let c = 0; c < fullChunks; c += 1) {
+			const cStart = overlapLen + c * FENCE_CHUNK_LINES;
+			const cEnd = cStart + FENCE_CHUNK_LINES;
+			const overlapStart = Math.max(0, cStart - FENCE_OVERLAP_LINES);
+			const overlapKey = overlapStart < cStart ? combined.slice(overlapStart, cStart).join("\n") : "";
+			const chunkKey = combined.slice(cStart, cEnd).join("\n");
+			const key = `${themeSig}\0${width}\0${openFence.lang ?? ""}\0${overlapKey}\0${chunkKey}`;
+			let cached = fenceChunkCache.get(key);
+			if (!cached) {
+				cached = highlightAndWrapFenceLines(
+					combined,
+					cStart,
+					cEnd,
+					openFence.lang,
+					width,
+					theme,
+					headerRail,
+					indentSpan,
+				);
+				setBoundedCache(fenceChunkCache, key, cached, FENCE_CHUNK_CACHE_MAX);
+			}
+			for (let k = 0; k < cached.length; k += 1) out.push(cached[k]!);
+		}
+		if (!closed && fullChunks > 0 && fullChunks * FENCE_CHUNK_LINES < buf.length) {
+			const settledLineCount = fullChunks * FENCE_CHUNK_LINES;
+			const splitOffset = lineStarts[settledLineCount]!;
+			bestCheckpoint = {
+				settledPrefix: normalized.slice(0, splitOffset),
+				settledOut: out.slice(),
+				settledLastKind: "block",
+				settledLastListWrapped: false,
+				openFence: {
+					marker: openFence.marker,
+					lang: openFence.lang,
+					overlapLines: combined.slice(
+						Math.max(0, overlapLen + settledLineCount - FENCE_OVERLAP_LINES),
+						overlapLen + settledLineCount,
+					),
+				},
+			};
+		}
+		const tailStart = overlapLen + fullChunks * FENCE_CHUNK_LINES;
+		if (tailStart < combined.length) {
+			const skipHljs = !closed && Boolean(streamingCursor) && throttleOpenTailHljs;
+			if (!skipHljs) ranTailHljs = true;
+			const tailOut = highlightAndWrapFenceLines(
+				combined,
+				tailStart,
+				combined.length,
+				openFence.lang,
+				width,
+				theme,
+				headerRail,
+				indentSpan,
+				skipHljs,
+			);
+			for (let k = 0; k < tailOut.length; k += 1) out.push(tailOut[k]!);
+		}
+		lastKind = "block";
+		if (closed && i < lines.length) {
+			bestCheckpoint = {
+				settledPrefix: normalized.slice(0, lineStarts[i]!),
+				settledOut: out.slice(),
+				settledLastKind: "block",
+				settledLastListWrapped: false,
+			};
+		}
+	}
 
 	while (i < lines.length) {
 		const line = lines[i]!;
@@ -235,13 +463,79 @@ export function renderTui3Markdown(
 			const lang = fenceMatch[2]!.trim() || undefined;
 			const buf: string[] = [];
 			i += 1;
+			const codeStartLine = i;
 			while (i < lines.length && !lines[i]!.trim().startsWith(marker)) {
 				buf.push(lines[i]!);
 				i += 1;
 			}
-			if (i < lines.length) i += 1;
+			const closed = i < lines.length;
+			if (closed) i += 1;
 			ensureBlockGap("block");
-			out.push(...renderCodeFenceCard(buf, lang, width, theme));
+			if (!closed && buf.length > FENCE_CHUNK_LINES) {
+				const headerRail = { char: "▎", fg: theme.hairline, padRight: " " };
+				const langLabel = lang?.trim();
+				if (langLabel) {
+					out.push(paintSurfaceBand(` ${paintFg(langLabel, theme.textDim)}`, width, theme.codeBg, headerRail));
+				}
+				const indentSpan: StyledSpan[] = [{ text: "  ", bg: theme.codeBg }];
+				const themeSig = `${theme.name}\0${theme.codeBg}\0${theme.textPrimary}\0${theme.hairline}`;
+				const fullChunks = Math.floor(buf.length / FENCE_CHUNK_LINES);
+				for (let c = 0; c < fullChunks; c += 1) {
+					const cStart = c * FENCE_CHUNK_LINES;
+					const cEnd = cStart + FENCE_CHUNK_LINES;
+					const overlapStart = Math.max(0, cStart - FENCE_OVERLAP_LINES);
+					const overlapKey = overlapStart < cStart ? buf.slice(overlapStart, cStart).join("\n") : "";
+					const chunkKey = buf.slice(cStart, cEnd).join("\n");
+					const key = `${themeSig}\0${width}\0${lang ?? ""}\0${overlapKey}\0${chunkKey}`;
+					let cached = fenceChunkCache.get(key);
+					if (!cached) {
+						cached = highlightAndWrapFenceLines(buf, cStart, cEnd, lang, width, theme, headerRail, indentSpan);
+						setBoundedCache(fenceChunkCache, key, cached, FENCE_CHUNK_CACHE_MAX);
+					}
+					for (let k = 0; k < cached.length; k += 1) out.push(cached[k]!);
+				}
+				const settledCodeCount = fullChunks * FENCE_CHUNK_LINES;
+				const splitLineIdx = codeStartLine + settledCodeCount;
+				if (splitLineIdx < lines.length) {
+					bestCheckpoint = {
+						settledPrefix: normalized.slice(0, lineStarts[splitLineIdx]!),
+						settledOut: out.slice(),
+						settledLastKind: "block",
+						settledLastListWrapped: false,
+						openFence: {
+							marker,
+							lang,
+							overlapLines: buf.slice(Math.max(0, settledCodeCount - FENCE_OVERLAP_LINES), settledCodeCount),
+						},
+					};
+				}
+				if (settledCodeCount < buf.length) {
+					const skipHljs = Boolean(streamingCursor) && throttleOpenTailHljs;
+					if (!skipHljs) ranTailHljs = true;
+					const tailOut = highlightAndWrapFenceLines(
+						buf,
+						settledCodeCount,
+						buf.length,
+						lang,
+						width,
+						theme,
+						headerRail,
+						indentSpan,
+						skipHljs,
+					);
+					for (let k = 0; k < tailOut.length; k += 1) out.push(tailOut[k]!);
+				}
+			} else {
+				out.push(...renderCodeFenceCard(buf, lang, width, theme));
+				if (closed && i < lines.length && lines.length > 80) {
+					bestCheckpoint = {
+						settledPrefix: normalized.slice(0, lineStarts[i]!),
+						settledOut: out.slice(),
+						settledLastKind: "block",
+						settledLastListWrapped: false,
+					};
+				}
+			}
 			lastKind = "block";
 			continue;
 		}
@@ -354,5 +648,93 @@ export function renderTui3Markdown(
 	}
 	// Avoid leaving extra trailing blanks at the end of an assistant block.
 	while (out.length > 0 && out[out.length - 1] === RESET) out.pop();
-	return out;
+
+	return { out, ranTailHljs, checkpoint: bestCheckpoint };
+}
+
+/**
+ * Incremental markdown render used by streaming live assistant rows: reuses
+ * already-settled prefix blocks/fence chunks and returns the settled line count
+ * so the caller can reuse already-padded canvas rows for the prefix.
+ */
+export function renderTui3MarkdownIncremental(
+	raw: string,
+	width: number,
+	theme: Tui3Theme,
+	streamingCursor?: string,
+): IncrementalMarkdownResult {
+	const stabilized = streamingCursor ? stableStreamingMarkdown(raw) : raw;
+	const cleaned = normalizeStrayHtml(stabilized);
+	if (!cleaned.trim()) return { lines: [], settledCount: 0, prefixId: 0 };
+	const normalized = cleaned.indexOf("\r") === -1 ? cleaned : cleaned.replace(/\r\n/g, "\n");
+	const themeSig = `${theme.name}\0${theme.canvasBg}\0${theme.codeBg}\0${theme.textPrimary}\0${theme.hairline}\0${theme.accentPrimary}\0${theme.accentSecondary}\0${theme.accentThinking}\0${theme.inlineCodeBg}\0${theme.inlineCodeFg}`;
+
+	if (normalized.length > 2048) {
+		const now = Date.now();
+		for (let c = mdStreamCheckpoints.length - 1; c >= 0; c -= 1) {
+			const cp = mdStreamCheckpoints[c]!;
+			if (cp.width !== width || cp.themeSig !== themeSig) continue;
+			if (!normalized.startsWith(cp.settledPrefix)) continue;
+
+			const tail = normalized.slice(cp.settledPrefix.length);
+			const initialOut = cp.settledOut.slice();
+			const settledCount = cp.settledOut.length;
+			const throttleTail =
+				Boolean(streamingCursor) &&
+				normalized.length > 8_192 &&
+				now - cp.lastTailHljsMs < LIVE_TAIL_HLJS_THROTTLE_MS;
+			const res = renderMarkdownTail(
+				tail,
+				width,
+				theme,
+				streamingCursor,
+				initialOut,
+				cp.settledLastKind,
+				cp.settledLastListWrapped,
+				cp.openFence,
+				throttleTail,
+			);
+			if (res.ranTailHljs) cp.lastTailHljsMs = now;
+			let nextSettledCount = settledCount;
+			if (res.checkpoint) {
+				const newPrefix = cp.settledPrefix + res.checkpoint.settledPrefix;
+				cp.settledPrefix = newPrefix;
+				cp.settledOut = res.checkpoint.settledOut;
+				cp.settledLastKind = res.checkpoint.settledLastKind;
+				cp.settledLastListWrapped = res.checkpoint.settledLastListWrapped;
+				cp.openFence = res.checkpoint.openFence;
+				nextSettledCount = cp.settledOut.length;
+			}
+			return { lines: res.out, settledCount: nextSettledCount, prefixId: cp.prefixId };
+		}
+	}
+
+	const res = renderMarkdownTail(normalized, width, theme, streamingCursor, [], "blank", false);
+	if (res.checkpoint && normalized.length > 2048) {
+		const prefixId = nextMdPrefixId++;
+		if (mdStreamCheckpoints.length >= 6) mdStreamCheckpoints.shift();
+		mdStreamCheckpoints.push({
+			width,
+			themeSig,
+			settledPrefix: res.checkpoint.settledPrefix,
+			settledOut: res.checkpoint.settledOut,
+			settledLastKind: res.checkpoint.settledLastKind,
+			settledLastListWrapped: res.checkpoint.settledLastListWrapped,
+			openFence: res.checkpoint.openFence,
+			lastTailHljsMs: Date.now(),
+			prefixId,
+		});
+		return { lines: res.out, settledCount: res.checkpoint.settledOut.length, prefixId };
+	}
+	return { lines: res.out, settledCount: 0, prefixId: 0 };
+}
+
+/** Render a markdown body into TUI3 canvas-aligned ANSI lines. */
+export function renderTui3Markdown(
+	raw: string,
+	width: number,
+	theme: Tui3Theme,
+	streamingCursor?: string,
+): string[] {
+	return renderTui3MarkdownIncremental(raw, width, theme, streamingCursor).lines;
 }
