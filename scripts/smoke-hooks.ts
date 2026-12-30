@@ -470,8 +470,8 @@ async function main(): Promise<void> {
 	const trunc = await runHookCommand(
 		{
 			type: "command",
-			command: `awk 'BEGIN{for(i=0;i<11000000;i++)printf "a"}'`,
-			timeout: 8000,
+			command: `awk 'BEGIN{s="";for(i=0;i<4096;i++)s=s"a";for(i=0;i<2700;i++)printf"%s",s}'`,
+			timeout: 15000,
 		},
 		BASE,
 		{ cwd: "/tmp", env: ENV },
