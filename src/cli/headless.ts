@@ -232,6 +232,17 @@ async function main(): Promise<void> {
 		isEnvTruthy(process.env.SVELKA_LEAN);
 	// getSystemPrompt / memdir read SVELKA_LEAN from env; mirror --lean into env.
 	if (lean) process.env.SVELKA_LEAN = "1";
+	// Lean mode optimizes headless micro-tasks for latency and skips reading/writing
+	// the full evolution log unless explicitly opted back in via SVELKA_EVOLUTION.
+	const explicitEvolution = process.env.SVELKA_EVOLUTION?.trim().toLowerCase();
+	const leanEvolutionOff =
+		lean &&
+		explicitEvolution !== "on" &&
+		explicitEvolution !== "1" &&
+		explicitEvolution !== "true";
+	if (leanEvolutionOff && process.env.SVELKA_EVOLUTION === undefined) {
+		process.env.SVELKA_EVOLUTION = "off";
+	}
 	// Lean single-shot runs skip workspace .svelka/{undo,audit} directory creation so
 	// clean git working trees never gain untracked `.svelka/` entries or extra fsyncs.
 	if (!lean) {
@@ -724,6 +735,7 @@ async function main(): Promise<void> {
 		provider,
 		model: providerConfig.model,
 		signal: ac.signal,
+		...(leanEvolutionOff ? { warmEpisodes: () => {} } : {}),
 	});
 	effectivePrompt = compiledPreflight.effectivePrompt;
 	const authorizesWork = compiledPreflight.authorizesWork;
@@ -899,6 +911,7 @@ async function main(): Promise<void> {
 		drainPendingSystemMessages: () => pendingBgSystem.splice(0),
 		...(streamInput ? { drainPendingUserMessages: streamInput.drainPendingUserMessages, steering: streamInput.steering } : {}),
 		...(advisorRuntime ? { advisor: advisorRuntime.queryOption } : {}),
+		...(leanEvolutionOff ? { evolution: { enabled: false } } : {}),
 	});
 
 	const tracedRun = await runHeadlessTracedStream({
