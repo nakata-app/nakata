@@ -19,6 +19,8 @@
 //     ├── regressionGate (for accepted improvements)
 //     └── format report for telemetry
 
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import { observeEvolution } from "../evolution/controller.ts";
 import { readRecentEpisodeOutcomes } from "../evolution/store.ts";
@@ -39,6 +41,7 @@ import {
   calibrateNoiseFloor,
   recordEpisode,
   generateProposals,
+  rejectProposalsOnHoldout,
   reviewProposals,
   listAppliedProposals,
   acceptedImprovementsForInjection,
@@ -46,6 +49,14 @@ import {
   type ImprovementProposal,
   type PromotionEvidence,
 } from "./meta-improvement.ts";
+import {
+  computeBaselineHash,
+  enqueueSleepEvaluation,
+  recordBaselineMeasurement,
+  runSleepPromotionCycle,
+  type PairedEvaluationCase,
+  type SleepPromotionOutcome,
+} from "./promotion-runner.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -62,6 +73,8 @@ export interface SelfImprovingResult {
   newProposals: ImprovementProposal[];
   /** Outcome of closing the proposal loop (validate + accept + dedupe). */
   proposalReview: { validated: string[]; accepted: string[]; expired: number } | null;
+  /** Optional Sleep evaluation cycle outcomes from this pipeline run. */
+  sleepPromotions?: SleepPromotionOutcome[];
   /** Regression gate result (null if no improvement to validate). */
   regressionGate: RegressionGateResult | null;
   /** Repeated, evidence-backed failure/opportunity clusters. */
@@ -98,6 +111,12 @@ export function runSelfImprovingPipeline(options: {
   home?: string;
   /** Repository eligible for bounded autonomous experiments. */
   cwd?: string;
+  /** Optional Sleep evaluation runner to execute paired held-out candidate trials. */
+  sleepEvaluation?: {
+    baselineHash?: string;
+    baselineCases: readonly PairedEvaluationCase[];
+    evaluateCandidate: Parameters<typeof runSleepPromotionCycle>[0]["evaluateCandidate"];
+  };
 }): SelfImprovingResult {
   const { episode, lessons = [], otherEpisodes = [], holdoutEpisodes = [] } = options;
   const home = options.home;
@@ -132,7 +151,13 @@ export function runSelfImprovingPipeline(options: {
     result.newGuardrails = generateGuardrails(home);
 
     // Generate meta-improvement proposals in the same isolated runtime home.
-    result.newProposals = generateProposals(home);
+    const scopeCwdDigest =
+      episode.repository?.cwdDigest ??
+      (options.cwd ? createHash("sha256").update(resolve(options.cwd)).digest("hex") : undefined);
+    result.newProposals = generateProposals(
+      home,
+      scopeCwdDigest ? { cwdDigest: scopeCwdDigest } : undefined,
+    );
   }
 
   // 4. Evaluate regression guard BEFORE closing proposal acceptance so a failing
@@ -157,7 +182,22 @@ export function runSelfImprovingPipeline(options: {
 
   // Close the proposal loop on every episode when holdout checks did not fail:
   // without explicit Sleep held-out evidence, accepted proposals remain strictly "scoped".
+  // Failing holdouts persistently reject pending/scoped candidates and can NEVER be bypassed
+  // by passing promotionEvidence in the same run or on a subsequent turn.
   const holdoutFailed = result.regressionGate?.holdout?.verdict === "FAIL";
+  const baselineHash = computeBaselineHash({
+    episodes: otherEpisodes.length > 0 ? otherEpisodes : [episode],
+  });
+  const checkedHoldouts = holdoutEpisodes.filter((ep) => ep.checks.length > 0 && ep.outcome !== "INCONCLUSIVE");
+  if (checkedHoldouts.length > 0) {
+    const passRate =
+      checkedHoldouts.filter((ep) => ep.outcome === "VERIFIED").length / checkedHoldouts.length;
+    const holdoutTokens = checkedHoldouts.reduce(
+      (sum, ep) => sum + (ep.tokens?.input ?? 0) + (ep.tokens?.output ?? 0),
+      0,
+    );
+    recordBaselineMeasurement(home, baselineHash, [passRate], holdoutTokens);
+  }
   const empiricalNoiseFloor = calibrateNoiseFloor([episode, ...holdoutEpisodes, ...otherEpisodes]);
   const withNoiseFloor = (ev: PromotionEvidence): PromotionEvidence =>
     ev.noiseFloor === undefined && empiricalNoiseFloor !== undefined
@@ -174,10 +214,31 @@ export function runSelfImprovingPipeline(options: {
           ),
         }
     : undefined;
-  result.proposalReview =
-    holdoutFailed && !promotionOptions
-      ? { validated: [], accepted: [], expired: 0 }
-      : reviewProposals(home, promotionOptions);
+  if (holdoutFailed) {
+    rejectProposalsOnHoldout(home, { reason: "holdout_regression" });
+    result.proposalReview = { validated: [], accepted: [], expired: 0 };
+  } else {
+    result.proposalReview = reviewProposals(home, promotionOptions);
+    for (const entry of listAppliedProposals(home)) {
+      if (entry.promotionTier === "scoped") {
+        enqueueSleepEvaluation(home, entry.id, baselineHash);
+      }
+    }
+    if (options.sleepEvaluation) {
+      const sleepOutcomes = runSleepPromotionCycle({
+        home,
+        baselineHash: options.sleepEvaluation.baselineHash ?? baselineHash,
+        baselineCases: options.sleepEvaluation.baselineCases,
+        evaluateCandidate: options.sleepEvaluation.evaluateCandidate,
+      });
+      result.sleepPromotions = sleepOutcomes;
+      for (const item of sleepOutcomes) {
+        if (item.accepted && !result.proposalReview.accepted.includes(item.proposalId)) {
+          result.proposalReview.accepted.push(item.proposalId);
+        }
+      }
+    }
+  }
 
   // 5. Mine repeated failure/opportunity mechanisms while keeping reserved
   // holdouts out of every mining input. This is observational only; the bounded
@@ -261,7 +322,10 @@ export function runSelfImprovingPipeline(options: {
  * into prompt assembly was the reason a ".svelka" full of accepted improvements
  * changed nothing about behavior.
  */
-export function learnedGuidanceSection(home?: string): string {
+export function learnedGuidanceSection(
+  home?: string,
+  context?: { cwdDigest?: string; task?: string },
+): string {
   const lines: string[] = [];
   try {
     for (const text of activeGuardrailsForInjection(home)) lines.push(text);
@@ -269,9 +333,9 @@ export function learnedGuidanceSection(home?: string): string {
     /* advisory learning data must never block a run */
   }
   try {
-    for (const content of acceptedImprovementsForInjection(home)) lines.push(content);
+    for (const content of acceptedImprovementsForInjection(home, 6, context)) lines.push(content);
   } catch {
-    /* advisory learning data must never block a run */
+    /* advisory learning data must never block a request */
   }
   try {
     for (const text of darwinRulesForInjection(home)) lines.push(text);

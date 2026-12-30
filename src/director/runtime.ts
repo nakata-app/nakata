@@ -16,6 +16,8 @@ import { createVerificationScope, closeVerificationScope } from "../agent/verifi
 import { ToolRegistry, makeExecuteTool } from "../tools/registry.ts";
 import type { ToolContext } from "../tools/types.ts";
 import type { HookManager } from "../hooks/manager.ts";
+import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
+import type { LessonContext } from "../harness/lesson-retrieval.ts";
 import { runtimeEffort } from "../provider/index.ts";
 import { planSwarmIntelligence } from "../swarm/intelligence.ts";
 import { evidencePrompt } from "../swarm/evidence.ts";
@@ -31,7 +33,7 @@ import {
 	trackSessionFromProgress,
 } from "./swarm-session.ts";
 import { consumeWorkerStream, formatToolActivity } from "./worker-stream.ts";
-import { defaultLessonRetriever, type ZeusProgressEvent } from "./zeus.ts";
+import { defaultLessonRetriever, workerLessonContext, type ZeusProgressEvent } from "./zeus.ts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { join, basename } from "node:path";
@@ -103,6 +105,7 @@ export interface RuntimeDeps {
 	permission?: { config: PermissionConfig; ctx: PermissionContext };
 	hooks?: HookManager;
 	signal?: AbortSignal;
+	delegationIsolation?: McpIsolationHooks;
 	/** Live per-agent progress, surfaced to the TUI FleetView (source "workflow").
 	 *  Without it the whole run is silent until it finishes — the user sees nothing
 	 *  for minutes. Tagged and wired in director/wire.ts. */
@@ -190,10 +193,16 @@ function removeWorktree(baseCwd: string, wtPath: string, branch: string): void {
 
 // ── Worker prompt ─────────────────────────────────────────────────────────────
 
-function agentPrompt(task: string, profile: ZeusProfileName, schema?: Record<string, unknown>, instructions?: string): string {
+function agentPrompt(
+	task: string,
+	profile: ZeusProfileName,
+	schema?: Record<string, unknown>,
+	instructions?: string,
+	lessonContext?: LessonContext,
+): string {
 	const p = ZEUS_PROFILES[profile];
 	let memory = "";
-	try { memory = defaultLessonRetriever(task); } catch { memory = ""; }
+	try { memory = defaultLessonRetriever(task, 3, lessonContext); } catch { memory = ""; }
 	let prompt = "";
 	if (instructions) prompt += `${instructions.trim()}\n\n`;
 	prompt += `Execute this task using ONLY [${p.tools.join(", ")}]. Max ${p.maxTurns} turns.`;
@@ -370,16 +379,18 @@ export function createRuntime(
 					}
 				: undefined;
 
+			const subTools = subRegistry.toDefinitions();
+			const workerContext = workerLessonContext(agentCwd, subTools);
 			const runAttempt = async (taskPrompt: string): Promise<string> => {
 				assertAllowed();
 				const events = runQuery({
 					provider: deps.provider,
 					model,
-					systemPrompt: agentPrompt(taskPrompt, profileName, schema, opts?.instructions),
+					systemPrompt: agentPrompt(taskPrompt, profileName, schema, opts?.instructions, workerContext),
 					maxTokens: deps.maxTokens,
 					reasoningEffort: runtimeEffort(),
-					tools: subRegistry.toDefinitions(),
-					executeTool: makeExecuteTool(subRegistry, subCtx),
+					tools: subTools,
+					executeTool: makeExecuteTool(subRegistry, subCtx, undefined, deps.delegationIsolation),
 					verificationScope,
 					messages: [{ type: "user", content: taskPrompt }],
 					permission: deps.permission

@@ -72,7 +72,12 @@ import {
 	type ExecutionGuardOptions,
 } from "./execution-guard.ts";
 import { buildGatedToolRunner, type ToolRunnerPermission } from "./tool-runner.ts";
-import { extractTaskRules } from "./task-intent.ts";
+import {
+	createTaskRuleArchive,
+	loadTaskRuleArchive,
+	saveTaskRuleArchive,
+	syncTaskRuleArchive,
+} from "./task-intent.ts";
 import { normalizeToolInputByDefinitions } from "../tools/coerce-input.ts";
 import { createProviderAutoModeClassifier } from "../permission/auto-mode-llm.ts";
 import { userRequestText } from "./user-request.ts";
@@ -122,6 +127,9 @@ export async function compactAndPersist(
 		// Try anchored summary first (preserves previous context)
 		const workState = opts?.cwd ? loadTaskState(opts.cwd, handle.id) : undefined;
 		const prevSummary = loadPreviousSummary(handle.path);
+		const persistedRules = opts?.cwd && handle.id
+			? syncTaskRuleArchive(prior, { cwd: opts.cwd, sessionId: handle.id }).snapshot()
+			: undefined;
 		const {
 			messages: compacted,
 			summary,
@@ -138,6 +146,7 @@ export async function compactAndPersist(
 				customInstructions: hook?.additionalContext,
 				previousSummary: prevSummary,
 				workState,
+				taskRules: persistedRules,
 			},
 		);
 		opts?.signal?.throwIfAborted();
@@ -435,6 +444,19 @@ export async function* runQuery(
 	}
 	let recordRoute = autoRouteModel(opts, opts.autoRoute && process.env.NAKATA_ADAPTIVE_ROUTER === "1" ? new RouteHistory() : undefined);
 
+	// ── Step 0b: Cyrene task-rule archive (captures pre-compaction & prior resumed rules) ──
+	const persistedRuleBaseline = opts.session
+		? loadTaskRuleArchive(opts.session.cwd, opts.session.handle.id, opts.evolution?.home)
+		: undefined;
+	const ruleArchive = createTaskRuleArchive(persistedRuleBaseline);
+	ruleArchive.applyMessages(opts.messages);
+	if (opts.session) {
+		const snap = ruleArchive.snapshot();
+		if (snap.blockedPaths.length > 0 || snap.blockedActions.length > 0 || persistedRuleBaseline !== undefined) {
+			saveTaskRuleArchive(opts.session.cwd, opts.session.handle.id, snap, opts.evolution?.home);
+		}
+	}
+
 	// ── Step 1: pre-process (compaction) ───────────────────────────────────────
 	let messages: ConversationMessage[] = opts.messages;
 
@@ -616,7 +638,7 @@ export async function* runQuery(
 			guardSession ?? undefined,
 			{
 				normalizeInput: (name, input) => normalizeToolInputByDefinitions(opts.tools, name, input),
-				taskRules: extractTaskRules(messages),
+				getTaskRules: () => ruleArchive.snapshot(),
 			},
 		),
 		isConcurrencySafe: opts.toolIsConcurrencySafe ?? (() => false),
@@ -807,10 +829,24 @@ export async function* runQuery(
 				: undefined,
 			maxMs: opts.maxMs,
 			signal: opts.signal,
-			drainPendingUserMessages: () => [
-				...(opts.drainPendingUserMessages?.() ?? []),
-				...(opts.session ? drainSwarmNotifications(opts.session.cwd, opts.session.handle.id) : []),
-			],
+			drainPendingUserMessages: () => {
+				const pulled = [
+					...(opts.drainPendingUserMessages?.() ?? []),
+					...(opts.session ? drainSwarmNotifications(opts.session.cwd, opts.session.handle.id) : []),
+				];
+				if (pulled.length > 0) {
+					for (const text of pulled) ruleArchive.applyUserText(text);
+					if (opts.session) {
+						saveTaskRuleArchive(
+							opts.session.cwd,
+							opts.session.handle.id,
+							ruleArchive.snapshot(),
+							opts.evolution?.home,
+						);
+					}
+				}
+				return pulled;
+			},
 			drainPendingSystemMessages: opts.drainPendingSystemMessages,
 			waitForPendingUserMessages: opts.session
 				? (waitSignal) => waitForSwarmNotifications(opts.session!.cwd, opts.session!.handle.id, waitSignal)

@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, rea
 import { isIP } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
+import { runtimeHome } from "../profile/runtime.ts";
 import { assertNoSymlinkAncestors } from "../utils/private-path.ts";
 import { evaluateApigwWafCdnAndRatelimitSafety } from "./apigw-waf-cdn-ratelimit-guard.ts";
 import { evaluateArchiveIpcAndDeviceSafety } from "./archive-ipc-device-guard.ts";
@@ -284,6 +285,44 @@ export function createConfiguredIsolationHooks(path?: string | false, builtins: 
 			recordToolOutputObservation: (source: string, text: string) => taint.recordToolOutputObservation(source, text),
 		} : {}),
 	};
+}
+
+/**
+ * Resolve the single host-owned McpIsolationHooks instance for a CLI/TUI/peer
+ * runtime from explicit policy path, env override, project state dir, or home
+ * state dir. Fail-closed on corrupt/symlinked policies; returns undefined when
+ * no policy file is configured.
+ */
+export function resolveSessionIsolationHooks(options: {
+	cwd: string;
+	home?: string;
+	builtins?: readonly string[];
+	policyPath?: string | false;
+}): McpIsolationHooks | undefined {
+	if (options.policyPath === false) return undefined;
+	const candidates: string[] = [];
+	const pushCandidate = (candidate: string | undefined): void => {
+		const trimmed = candidate?.trim();
+		if (!trimmed) return;
+		const resolved = isAbsolute(trimmed) ? trimmed : resolve(options.cwd, trimmed);
+		if (!candidates.includes(resolved)) candidates.push(resolved);
+	};
+	if (typeof options.policyPath === "string") {
+		pushCandidate(options.policyPath);
+	} else {
+		pushCandidate(process.env.NAKATA_ISOLATION_POLICY ?? process.env.SVELKA_ISOLATION_POLICY);
+		const cwdAbs = resolve(options.cwd);
+		pushCandidate(join(cwdAbs, ".nakata", "isolation-policy.json"));
+		pushCandidate(join(cwdAbs, ".svelka", "isolation-policy.json"));
+		const homeDir = resolve(options.home ?? runtimeHome());
+		pushCandidate(join(homeDir, ".nakata", "isolation-policy.json"));
+		pushCandidate(join(homeDir, ".svelka", "isolation-policy.json"));
+	}
+	for (const candidate of candidates) {
+		const hooks = createConfiguredIsolationHooks(candidate, options.builtins);
+		if (hooks) return hooks;
+	}
+	return undefined;
 }
 
 /** Explicit host preflight, independent of the legacy opt-in loader. A healthy

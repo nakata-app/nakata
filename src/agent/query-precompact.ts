@@ -10,6 +10,7 @@ import { compact, fitContextBudget, shouldCompact } from "./compaction.ts";
 import { compactAnchored } from "./compaction-enhanced.ts";
 import { learnedContextWindow } from "./context-window.ts";
 import type { QueryOptions } from "./query.ts";
+import { syncTaskRuleArchive } from "./task-intent.ts";
 import { loadTaskState, saveWorkState } from "./workstate.ts";
 
 export type PrecompactResult =
@@ -58,6 +59,12 @@ export async function precompactMessages(
 				customInstructions = hook.additionalContext;
 			}
 			try {
+				const syncedRules = opts.session
+					? syncTaskRuleArchive(messages, {
+							cwd: opts.session.cwd,
+							sessionId: opts.session.handle.id,
+						}).snapshot()
+					: undefined;
 				// Use anchored summary if session handle available
 				if (opts.session) {
 					const prevSummary = loadPreviousSummary(opts.session.handle.path);
@@ -76,6 +83,7 @@ export async function precompactMessages(
 							customInstructions,
 							previousSummary: prevSummary,
 							workState,
+							taskRules: syncedRules,
 						},
 					);
 					opts.signal?.throwIfAborted();
@@ -94,6 +102,7 @@ export async function precompactMessages(
 						thresholdTokens,
 						keepRecent: opts.compact.keepRecent,
 						customInstructions,
+						taskRules: syncedRules,
 					});
 				}
 				notifyCompaction(opts.model);

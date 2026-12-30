@@ -8,6 +8,7 @@
 //   - Cache-preserving `[dynamic task context]` deduplication & `[turn boundary]`
 
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import { policyPrompt, synthesizeAdaptivePolicy } from "./adaptive-policy.ts";
 import { loadTaskState, renderWorkStateCompact } from "./workstate.ts";
 import { currentDateSection } from "./current-date.ts";
@@ -358,7 +359,11 @@ export async function enrichQueryContext(
 	}
 	if (!isNonTaskTurn && evolutionEnabled) {
 		try {
-			const guidance = learnedGuidanceSection(learningHome);
+			const guidanceCwd = opts.evolution?.cwd ?? opts.session?.cwd ?? process.cwd();
+			const guidance = learnedGuidanceSection(learningHome, {
+				cwdDigest: createHash("sha256").update(resolve(guidanceCwd)).digest("hex"),
+				task: taskContext,
+			});
 			if (guidance) dynamicTailSections.push(guidance);
 		} catch {
 			/* Missing or damaged learning data cannot block a request. */

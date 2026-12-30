@@ -62,6 +62,7 @@ interface Candidate {
 	quality: number;
 	successCount: number;
 	evidenceCount?: number;
+	requiredChecks?: readonly string[];
 }
 
 interface SerializedCandidate {
@@ -73,6 +74,7 @@ interface SerializedCandidate {
 	quality: number;
 	successCount: number;
 	evidenceCount?: number;
+	requiredChecks?: readonly string[];
 }
 
 interface CandidatesDiskIndex {
@@ -81,7 +83,7 @@ interface CandidatesDiskIndex {
 	skills: Record<string, { recStamp: string; mdStamp: string; candidate: SerializedCandidate | null }>;
 }
 
-const CANDIDATES_INDEX_VERSION = 2;
+const CANDIDATES_INDEX_VERSION = 3;
 
 const GENERIC = new Set([
 	"the", "this", "that", "with", "from", "into", "then", "before", "after",
@@ -300,6 +302,11 @@ function buildLessonCandidate(record: AgentLessonRecord): Candidate {
 		...checks,
 		...(record.applicability?.triggerTokens ?? []),
 	].join(" ");
+	const enforcedChecks = record.applicability?.requiredChecks.length
+		? [...record.applicability.requiredChecks]
+		: !record.verified && record.provenance.checks.length > 0
+			? [...record.provenance.checks]
+			: undefined;
 	return {
 		source: "lesson",
 		name: record.name,
@@ -309,6 +316,7 @@ function buildLessonCandidate(record: AgentLessonRecord): Candidate {
 		quality: empiricalQuality(record.successCount, record.failureCount, record.recentUses),
 		successCount: record.successCount,
 		evidenceCount: record.applicability?.supportingEpisodeIds.length,
+		...(enforcedChecks ? { requiredChecks: enforcedChecks } : {}),
 	};
 }
 
@@ -350,6 +358,7 @@ function serializeCandidate(candidate: Candidate): SerializedCandidate {
 		quality: candidate.quality,
 		successCount: candidate.successCount,
 		...(candidate.evidenceCount !== undefined ? { evidenceCount: candidate.evidenceCount } : {}),
+		...(candidate.requiredChecks?.length ? { requiredChecks: [...candidate.requiredChecks] } : {}),
 	};
 }
 
@@ -367,6 +376,9 @@ function deserializeCandidate(raw: unknown): Candidate | null {
 	) {
 		return null;
 	}
+	const requiredChecks = Array.isArray(item.requiredChecks)
+		? item.requiredChecks.filter((c): c is string => typeof c === "string")
+		: undefined;
 	return {
 		source: item.source,
 		name: item.name,
@@ -376,6 +388,7 @@ function deserializeCandidate(raw: unknown): Candidate | null {
 		quality: item.quality,
 		successCount: item.successCount,
 		...(typeof item.evidenceCount === "number" ? { evidenceCount: item.evidenceCount } : {}),
+		...(requiredChecks?.length ? { requiredChecks } : {}),
 	};
 }
 
@@ -782,6 +795,7 @@ export function prepareLearningExecution(options: {
 	limit?: number;
 	maxChars?: number;
 	toolSchemaDigest?: string;
+	requiredChecks?: readonly string[];
 }): LearningExecutionReceipt {
 	// Repository membership is not relevance. A greeting in a familiar cwd must
 	// not pull project lessons into the prompt; admission is driven by the task.
@@ -789,6 +803,7 @@ export function prepareLearningExecution(options: {
 	const context: LessonContext = {
 		cwdDigest: hash(resolve(options.cwd)),
 		...(options.toolSchemaDigest ? { toolSchemaDigest: options.toolSchemaDigest } : {}),
+		...(options.requiredChecks?.length ? { requiredChecks: options.requiredChecks } : {}),
 	};
 	const table = getOrBuildCompiledTable(options.home);
 	const devCandidates = developmentCandidates(options.cwd, new Set<string>());
@@ -932,6 +947,7 @@ export function applyLearningOutcome(options: {
 		options.episode.stopReason,
 	].join(" "));
 	const scored: string[] = [];
+	const passedCheckNames = new Set(passedChecks.map((check) => check.name.trim().toLowerCase()));
 	const outcomeContext: LessonContext = {
 		...(options.episode.repository?.cwdDigest
 			? { cwdDigest: options.episode.repository.cwdDigest }
@@ -951,6 +967,15 @@ export function applyLearningOutcome(options: {
 		if (!current || current.contentHash !== item.contentHash) continue;
 		if (!item.matchedTokens.some((token) => evidenceTokens.has(token))) continue;
 		if (item.source === "lesson") {
+			if (
+				success &&
+				current.requiredChecks?.length &&
+				!current.requiredChecks.every((req) => passedCheckNames.has(req.trim().toLowerCase()))
+			) {
+				// Passing unrelated checks (e.g. "lint docs" when lesson requires "bun test widget")
+				// must never grant success or promote verified=true.
+				continue;
+			}
 			recordLessonUse({
 				home: options.home,
 				name: item.name,

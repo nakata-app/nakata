@@ -1,6 +1,13 @@
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ConversationMessage } from "../types/core.ts";
 import { userRequestText } from "./user-request.ts";
 import { CHARS_PER_TOKEN } from "./compaction-trim.ts";
+import { runtimeHome } from "../profile/runtime.ts";
+import { canonicalSessionCwd, encodeCwd, isValidSessionId } from "../session/jsonl-store.ts";
+import { atomicWriteFile } from "../utils/atomic-write.ts";
+import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
+import { assertNoSymlinkAncestors } from "../utils/private-path.ts";
 
 const acknowledgement = /^(?:devam(?: et)?|go|continue|keep going|evet|tamam|olur|ok(?:ay)?|yes|başla|ilerle(?:yelim)?)[.!…]*$/u;
 const redirect = /^(?:düzeltme|correction|yeni hedef|asıl hedef|new goal|instead|vazgeçtim|plan değişti|change of plan|hayır)(?:[,:.\s]|$)|(?:^|\s)(?:iptal et|yerine|cancel the|switch to|instead of)(?:[,.!\s]|$)/u;
@@ -39,9 +46,18 @@ export function recentUserTurns(messages: ConversationMessage[], budget = 3200):
 	return keep;
 }
 
+export type TaskBlockedAction = "deploy" | "push" | "publish" | "rm_rf";
+
 export interface TaskConstraintRule {
 	blockedPaths: string[];
-	blockedActions: Array<"deploy" | "push" | "publish" | "rm_rf">;
+	blockedActions: TaskBlockedAction[];
+}
+
+export interface TaskRuleArchive {
+	applyUserText(text: string): void;
+	applyMessages(messages: readonly ConversationMessage[]): void;
+	snapshot(): TaskConstraintRule;
+	renderSummaryBlock(): string;
 }
 
 function stripQuotes(value: string): string {
@@ -54,6 +70,10 @@ function normalizeRulePath(value: string): string {
 
 const RULE_KEYWORD_RE =
 	/\b(?:do not|don't|never|must not|dokunma|değiştirme|düzenleme|silme|yazma|deploy|push|yay[ıi]nlama|publish|rm\s+-rf)\b/iu;
+const GLOBAL_CONSTRAINT_LIFT_RE =
+	/\b(?:clear|lift|remove|ignore|reset|forget|drop)\s+(?:all\s+|prior\s+|previous\s+|the\s+)?(?:constraints?|rules?|prohibitions?|restrictions?)\b|\b(?:t[üu]m\s+)?(?:kurallar[ıi]|k[ıi]s[ıi]tlar[ıi]|yasaklar[ıi])\s*(?:kald[ıi]r|s[ıi]f[ıi]rla|unut|b[ıi]rak)\b/iu;
+const NEGATION_WORD_RE =
+	/\b(?:do not|don't|never|must not|asla|dokunma|değiştirme|etme|lama)\b/iu;
 const PATH_PROHIBITION_EN =
 	/\b(?:do not|don't|never|must not)\s+(?:touch|edit|modify|write(?:\s+to)?|change|delete|remove|overwrite)\s+(?:the\s+file\s+)?([^\s`"']*[`"']?[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12}[`"']?)/giu;
 const PATH_TOKEN_RE = /^[`"']?[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12}[`"']?$/u;
@@ -80,58 +100,177 @@ function extractTurkishProhibitedPaths(line: string, into: Set<string>): void {
 }
 
 /**
- * Extract durable, deterministic task-scoped prohibitions from non-quoted,
- * non-question user messages (Cyrene rule archive). Later explicit user
- * lift/change turns clear prior prohibitions when superseded.
+ * Stateful Cyrene rule archive: accumulates task-scoped prohibitions across
+ * unlimited turns, compaction boundaries, session resumes, and mid-run steering.
+ * Explicit redirects only lift matching/explicitly-lifted rules rather than
+ * wiping unrelated constraints.
  */
-export function extractTaskRules(messages: readonly ConversationMessage[]): TaskConstraintRule {
-	const blockedPaths = new Set<string>();
-	const blockedActions = new Set<"deploy" | "push" | "publish" | "rm_rf">();
+export function createTaskRuleArchive(initial?: Partial<TaskConstraintRule>): TaskRuleArchive {
+	const blockedPaths = new Set<string>(initial?.blockedPaths ?? []);
+	const blockedActions = new Set<TaskBlockedAction>(initial?.blockedActions ?? []);
 
-	for (const m of messages) {
-		if (m.type !== "user" || typeof m.content !== "string") continue;
+	const applyUserText = (text: string): void => {
 		// Bound scan length so oversized pasted logs/code blobs remain O(1).
-		const clean = userRequestText(m.content.slice(0, 4096)).trim();
-		const line = clean.split("\n", 1)[0]?.trim() ?? "";
-		if (!line || /^[>`]/.test(line) || line.endsWith("?")) continue;
+		const clean = userRequestText(text.slice(0, 4096)).trim();
+		const firstLine = clean.split("\n", 1)[0]?.trim() ?? "";
+		if (!firstLine || /^[>`]/.test(firstLine) || firstLine.endsWith("?")) return;
 
-		const folded = clean.replaceAll("İ", "i").toLowerCase();
-		if (redirect.test(folded.split("\n", 1)[0] ?? "")) {
-			blockedPaths.clear();
-			blockedActions.clear();
-		}
-		if (!RULE_KEYWORD_RE.test(folded)) continue;
+		// Process sentence/line clauses independently so "Never edit x.ts. Yeni hedef: a.ts düzenle"
+		// both adds x.ts and selectively lifts a.ts without negation spillover across clauses.
+		const clauses = clean
+			.split(/\n+|(?<=[.!?;])\s+/u)
+			.map((part) => part.trim())
+			.filter(Boolean);
+		for (const clause of clauses) {
+			if (/^[>`]/.test(clause) || clause.endsWith("?")) continue;
+			const folded = clause.replaceAll("İ", "i").toLowerCase();
+			if (GLOBAL_CONSTRAINT_LIFT_RE.test(folded)) {
+				blockedPaths.clear();
+				blockedActions.clear();
+			} else if (redirect.test(folded)) {
+				for (const p of [...blockedPaths]) {
+					if (folded.includes(p)) blockedPaths.delete(p);
+				}
+				if (!NEGATION_WORD_RE.test(folded)) {
+					if (/\bdeploy\b/u.test(folded)) blockedActions.delete("deploy");
+					if (/\bpush\b/u.test(folded)) blockedActions.delete("push");
+					if (/\bpublish\b|\byay[ıi]nla\b/u.test(folded)) blockedActions.delete("publish");
+				}
+			}
+			if (!RULE_KEYWORD_RE.test(folded)) continue;
 
-		PATH_PROHIBITION_EN.lastIndex = 0;
-		for (let match = PATH_PROHIBITION_EN.exec(clean); match; match = PATH_PROHIBITION_EN.exec(clean)) {
-			const raw = stripQuotes(match[1] ?? "");
-			const normalized = normalizeRulePath(raw);
-			if (normalized && !normalized.startsWith("http") && PATH_TOKEN_RE.test(raw)) {
-				blockedPaths.add(normalized);
+			PATH_PROHIBITION_EN.lastIndex = 0;
+			for (let match = PATH_PROHIBITION_EN.exec(clause); match; match = PATH_PROHIBITION_EN.exec(clause)) {
+				const raw = stripQuotes(match[1] ?? "");
+				const normalized = normalizeRulePath(raw);
+				if (normalized && !normalized.startsWith("http") && PATH_TOKEN_RE.test(raw)) {
+					blockedPaths.add(normalized);
+				}
+			}
+			extractTurkishProhibitedPaths(clause, blockedPaths);
+
+			if (/\b(?:do not|don't|never|must not)\s+deploy\b|\bdeploy\s+etme\b/u.test(folded)) {
+				blockedActions.add("deploy");
+			}
+			if (/\b(?:do not|don't|never|must not)\s+(?:git\s+)?push\b|\bpush\s*(?:lama|etme)\b/u.test(folded)) {
+				blockedActions.add("push");
+			}
+			if (/\b(?:do not|don't|never|must not)\s+publish\b|\byay[ıi]nlama\b/u.test(folded)) {
+				blockedActions.add("publish");
+			}
+			if (/\b(?:do not|don't|never|must not)\s+rm\s+-rf\b/u.test(folded)) {
+				blockedActions.add("rm_rf");
 			}
 		}
-		for (const rawLine of clean.split("\n")) {
-			extractTurkishProhibitedPaths(rawLine.trim(), blockedPaths);
-		}
+	};
 
-		if (/\b(?:do not|don't|never|must not)\s+deploy\b|\bdeploy\s+etme\b/u.test(folded)) {
-			blockedActions.add("deploy");
+	const applyMessages = (messages: readonly ConversationMessage[]): void => {
+		for (const m of messages) {
+			if (m.type !== "user" || typeof m.content !== "string") continue;
+			applyUserText(m.content);
 		}
-		if (/\b(?:do not|don't|never|must not)\s+(?:git\s+)?push\b|\bpush\s*(?:lama|etme)\b/u.test(folded)) {
-			blockedActions.add("push");
-		}
-		if (/\b(?:do not|don't|never|must not)\s+publish\b|\byay[ıi]nlama\b/u.test(folded)) {
-			blockedActions.add("publish");
-		}
-		if (/\b(?:do not|don't|never|must not)\s+rm\s+-rf\b/u.test(folded)) {
-			blockedActions.add("rm_rf");
-		}
-	}
+	};
 
-	return {
+	const snapshot = (): TaskConstraintRule => ({
 		blockedPaths: [...blockedPaths],
 		blockedActions: [...blockedActions],
+	});
+
+	const renderSummaryBlock = (): string => {
+		if (blockedPaths.size === 0 && blockedActions.size === 0) return "";
+		const parts: string[] = [];
+		if (blockedPaths.size > 0) parts.push(`blocked paths: ${[...blockedPaths].join(", ")}`);
+		if (blockedActions.size > 0) parts.push(`blocked actions: ${[...blockedActions].join(", ")}`);
+		return `[Preserved task constraints (immutable)]\n${parts.join("; ")}`;
 	};
+
+	return { applyUserText, applyMessages, snapshot, renderSummaryBlock };
+}
+
+function taskRuleArchivePath(cwd: string, sessionId: string, home = runtimeHome()): string | null {
+	if (!sessionId || !isValidSessionId(sessionId)) return null;
+	const stateDir = resolveNakataStateDir(home);
+	const dir = join(stateDir, "projects", encodeCwd(canonicalSessionCwd(cwd)), "task-rules");
+	return join(dir, `${sessionId}.json`);
+}
+
+/** Load persisted session-scoped Cyrene task rules (fail-soft on missing/sandboxed FS). */
+export function loadTaskRuleArchive(
+	cwd: string,
+	sessionId: string,
+	home = runtimeHome(),
+): TaskConstraintRule | undefined {
+	try {
+		const path = taskRuleArchivePath(cwd, sessionId, home);
+		if (!path || !existsSync(path)) return undefined;
+		assertNoSymlinkAncestors(path, "task rule archive");
+		if (lstatSync(path).isSymbolicLink()) return undefined;
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<TaskConstraintRule>;
+		return {
+			blockedPaths: Array.isArray(parsed.blockedPaths)
+				? parsed.blockedPaths.filter((p): p is string => typeof p === "string")
+				: [],
+			blockedActions: Array.isArray(parsed.blockedActions)
+				? parsed.blockedActions.filter((a): a is TaskBlockedAction =>
+						a === "deploy" || a === "push" || a === "publish" || a === "rm_rf")
+				: [],
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** Persist session-scoped Cyrene task rules atomically for compaction/resume continuity. */
+export function saveTaskRuleArchive(
+	cwd: string,
+	sessionId: string,
+	rules: TaskConstraintRule,
+	home = runtimeHome(),
+): void {
+	try {
+		const path = taskRuleArchivePath(cwd, sessionId, home);
+		if (!path) return;
+		const dir = join(path, "..");
+		assertNoSymlinkAncestors(dir, "task rule archive");
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		assertNoSymlinkAncestors(path, "task rule archive");
+		atomicWriteFile(path, JSON.stringify({ version: 1, ...rules }, null, 2) + "\n");
+	} catch {
+		/* Best-effort persistence: read-only / ephemeral sandboxes retain archive in memory. */
+	}
+}
+
+/** Fold prior persisted session rules with messages and persist when session-backed. */
+export function syncTaskRuleArchive(
+	messages: readonly ConversationMessage[],
+	options?: { cwd?: string; sessionId?: string; home?: string },
+): TaskRuleArchive {
+	const prior =
+		options?.cwd && options?.sessionId
+			? loadTaskRuleArchive(options.cwd, options.sessionId, options.home)
+			: undefined;
+	const archive = createTaskRuleArchive(prior);
+	archive.applyMessages(messages);
+	if (options?.cwd && options?.sessionId) {
+		const snap = archive.snapshot();
+		if (snap.blockedPaths.length > 0 || snap.blockedActions.length > 0 || prior !== undefined) {
+			saveTaskRuleArchive(options.cwd, options.sessionId, snap, options.home);
+		}
+	}
+	return archive;
+}
+
+/**
+ * Extract durable, deterministic task-scoped prohibitions from non-quoted,
+ * non-question user messages (Cyrene rule archive).
+ */
+export function extractTaskRules(
+	messages: readonly ConversationMessage[],
+	initial?: Partial<TaskConstraintRule>,
+): TaskConstraintRule {
+	const archive = createTaskRuleArchive(initial);
+	archive.applyMessages(messages);
+	return archive.snapshot();
 }
 
 const MUTATING_PATH_TOOLS = new Set([
@@ -198,7 +337,10 @@ export function checkTaskRuleViolation(
 			if (rules.blockedActions.includes("publish") && /\b(?:npm|bun|pnpm|yarn|cargo|twine|gem)\s+publish\b/i.test(cmd)) {
 				return "Blocked by Cyrene task rule: user prohibited package publishing.";
 			}
-			if (rules.blockedActions.includes("deploy") && /\b(?:wrangler|vercel|netlify|flyctl|railway|heroku|terraform)\s+(?:deploy|apply)\b|\bkubectl\s+apply\b/i.test(cmd)) {
+			if (
+				rules.blockedActions.includes("deploy") &&
+				/(?:^|[;&|]\s*|&&\s*|\|\|\s*)(?:sudo\s+)?deploy(?:\s|$)|\b(?:wrangler|vercel|netlify|flyctl|fly|railway|heroku|terraform|firebase|sst|serverless)\s+(?:deploy|apply)\b|\b(?:npm|bun|pnpm|yarn|make)\s+(?:run\s+)?deploy\b|\bkubectl\s+apply\b/i.test(cmd)
+			) {
 				return "Blocked by Cyrene task rule: user prohibited deployment commands.";
 			}
 			if (rules.blockedActions.includes("rm_rf") && /\brm\s+-[^\n]*r[^\n]*f|\brm\s+-[^\n]*f[^\n]*r/i.test(cmd)) {

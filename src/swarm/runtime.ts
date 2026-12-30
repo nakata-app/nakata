@@ -10,7 +10,7 @@ import { evidencePrompt, parseWorkerEvidence } from "./evidence.ts";
 import { createVerificationScope, closeVerificationScope, attestVerificationEvidence } from "../agent/verification-receipts.ts";
 import { highRiskSignals, isHighRiskWrite } from "./risk.ts";
 import { listAgentLessons, type AgentLessonRecord } from "../harness/auto-lesson.ts";
-import { injectableLessons, retrieveLessonsBySimilarity } from "../harness/lesson-retrieval.ts";
+import { injectableLessons, type LessonContext, retrieveLessonsBySimilarity } from "../harness/lesson-retrieval.ts";
 import { resolveSwarmConcurrency } from "./concurrency.ts";
 import { prepareSwarmTaskDag } from "./task-dag.ts";
 import { appendOrganizationOutcome, readOrganizationHistory } from "./organization-history.ts";
@@ -197,9 +197,14 @@ export async function waitForSwarmNotifications(cwd: string, sessionId: string, 
  * yields no block rather than a broken prompt. The optional lessons override
  * is a test seam; production reads the lesson store.
  */
-export function swarmLessonContext(taskText: string, topK = 3, lessons?: AgentLessonRecord[]): string {
+export function swarmLessonContext(
+	taskText: string,
+	topK = 3,
+	lessons?: AgentLessonRecord[],
+	context?: LessonContext,
+): string {
 	try {
-		const available = injectableLessons(lessons ?? listAgentLessons());
+		const available = injectableLessons(lessons ?? listAgentLessons(), context);
 		if (available.length === 0) return "";
 		const hits = retrieveLessonsBySimilarity(taskText, available, topK);
 		if (hits.length === 0) return "";
@@ -433,6 +438,10 @@ function launchSwarmRun(
 				const worktreeNotice = worktreeHandle
 					? `\n\nIsolated git worktree: ${worktreeHandle.path} (branch ${worktreeHandle.branch}). Perform all file edits and checks inside this directory; verified changes are merged back automatically.`
 					: "";
+				const workerContextCwd = worktreeCtx ? worktreeCtx.repoRoot : (taskCwd ?? baseCwd);
+				const workerContext: LessonContext | undefined = workerContextCwd
+					? { cwdDigest: createHash("sha256").update(resolve(workerContextCwd)).digest("hex") }
+					: undefined;
 				const result = await ctx.spawnAgent!({
 					verificationScope,
 					description: task.title,
@@ -441,7 +450,7 @@ function launchSwarmRun(
 							task.prompt,
 							task.success,
 							verifier,
-							swarmLessonContext(`${task.title}\n${task.prompt}`, 3, lessons),
+							swarmLessonContext(`${task.title}\n${task.prompt}`, 3, lessons, workerContext),
 							organizationContext(plan, task, claimed.id),
 							sharedDiscoveries,
 							upstreamResults,

@@ -20,7 +20,7 @@
 // reports real input tokens, callers pass that count into shouldCompact() so the
 // gate follows the actual context size instead of the char estimate.
 
-import { recentUserTurns } from "./task-intent.ts";
+import { createTaskRuleArchive, recentUserTurns, type TaskConstraintRule } from "./task-intent.ts";
 export { recentUserTurns } from "./task-intent.ts";
 import { resolveNakataGoModelWindow } from "../auth/oauth.ts";
 import { readStoredGatewayBaseUrl } from "../auth/store.ts";
@@ -106,7 +106,9 @@ export interface CompactOptions {
 	onWorkStateUpdate?: (update: WorkState) => void;
 	/** Max input tokens allowed for the Tier-1 summarizer call (default: adaptive <= 72k). */
 	summaryBudgetTokens?: number;
-	/** Per-attempt timeout for the Tier-1 summarizer call in milliseconds (default: 60s). */
+	/** Persistent session/archived Cyrene task constraints to preserve verbatim across compaction. */
+	taskRules?: TaskConstraintRule;
+	/** Optional request timeout override (ms) for summarizer calls. */
 	timeoutMs?: number;
 }
 
@@ -641,12 +643,16 @@ export async function compact(
 		? stripWorkStateBlock(formattedSummary)
 		: formattedSummary;
 
-	// Build a single system message that replaces the old slice.
+	/** Pre-archived + full-history Cyrene rules stay intact in the compacted summary. */
+	const ruleArchive = createTaskRuleArchive(opts?.taskRules);
+	ruleArchive.applyMessages(messages);
+	const preservedConstraintBlock = ruleArchive.renderSummaryBlock();
 	const summaryMessage: ConversationMessage = {
 		type: "system",
 		content:
 			`[Earlier conversation summary]\n${cleanSummary}` +
-			(stateBlock ? `\n\n[Work state, refreshed]\n${stateBlock}` : ""),
+			(stateBlock ? `\n\n[Work state, refreshed]\n${stateBlock}` : "") +
+			(preservedConstraintBlock ? `\n\n${preservedConstraintBlock}` : ""),
 	};
 
 	const keep = recentUserTurns(messages);

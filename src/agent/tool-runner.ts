@@ -20,6 +20,7 @@ import type { ExecutionGuardSession } from "./execution-guard.ts";
 export interface ToolRunnerRuntimeGuards {
 	normalizeInput?: (toolName: string, input: Record<string, unknown>) => Record<string, unknown>;
 	taskRules?: TaskConstraintRule;
+	getTaskRules?: () => TaskConstraintRule;
 }
 
 export interface ToolRunnerPermission {
@@ -136,7 +137,7 @@ export function buildGatedToolRunner(
 			}
 		}
 		const ruleViolation = checkTaskRuleViolation(
-			runtimeGuards?.taskRules,
+			runtimeGuards?.getTaskRules?.() ?? runtimeGuards?.taskRules,
 			call.name,
 			call.input as Record<string, unknown> | undefined,
 		);

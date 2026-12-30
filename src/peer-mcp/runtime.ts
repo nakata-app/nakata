@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { redactSecrets } from "../agent/secret-guard.ts";
 import { makeAgentRunner } from "../agent/subagent.ts";
+import { createTaskRuleArchive, type TaskRuleArchive } from "../agent/task-intent.ts";
 import { buildGatedToolRunner } from "../agent/tool-runner.ts";
 import { agentRegistry } from "../agents/registry.ts";
 import { buildRegistry } from "../cli/registry-setup.ts";
@@ -12,13 +13,16 @@ import { normalizeHookSettings } from "../hooks/config.ts";
 import { HookManager } from "../hooks/manager.ts";
 import { LspManager } from "../lsp/index.ts";
 import { McpManager } from "../mcp/index.ts";
+import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
 import { wireMcpContext } from "../mcp/wire.ts";
 import { ensureMnemonicsDaemon } from "../memory/mnemonics-daemon.ts";
 import { retrieveTurnMemory } from "../memory/mnemonics-turn.ts";
 import { flushPendingMemory } from "../memory/pending.ts";
 import { PeerActivityWriter } from "../peer-activity/bus.ts";
 import type { PermissionConfig } from "../permission/types.ts";
+import { runtimeHome } from "../profile/runtime.ts";
 import { createProviderChain, resolveProviderConfig } from "../provider/index.ts";
+import { resolveSessionIsolationHooks } from "../safety/isolation-policy-loader.ts";
 import { resolveSandbox, type SandboxSettings } from "../sandbox/index.ts";
 import { saveSessionMeta } from "../session/meta.ts";
 import { createSession } from "../session/store.ts";
@@ -143,6 +147,7 @@ export class PeerRuntime {
 	private readonly runner: ReturnType<typeof buildGatedToolRunner>;
 	private readonly onDiagnostic: (line: string) => void;
 	private readonly startupContext: string;
+	private ruleArchive?: TaskRuleArchive;
 	private readonly abort: AbortController;
 	private closed = false;
 	private callSeq = 0;
@@ -167,6 +172,7 @@ export class PeerRuntime {
 		workspaceBaseSha: string | null;
 		onDiagnostic: (line: string) => void;
 		startupContext: string;
+		isolationHooks?: McpIsolationHooks;
 		abort: AbortController;
 	}) {
 		this.cwd = args.cwd;
@@ -189,10 +195,17 @@ export class PeerRuntime {
 		this.turnMemory = new PeerTurnMemory({ cwd: this.cwd, sessionId: this.sessionId, signal: this.ctx.signal });
 		this.onDiagnostic = args.onDiagnostic;
 		this.startupContext = args.startupContext;
+		this.ruleArchive = createTaskRuleArchive();
+		if (args.startupContext) this.ruleArchive.applyUserText(args.startupContext);
 		this.abort = args.abort;
-		this.executeRaw = makeExecuteTool(this.registry, this.ctx, (call, chunk) => {
-			this.activity.toolOutput(call.id, chunk);
-		});
+		this.executeRaw = makeExecuteTool(
+			this.registry,
+			this.ctx,
+			(call, chunk) => {
+				this.activity.toolOutput(call.id, chunk);
+			},
+			args.isolationHooks,
+		);
 		const gated = buildGatedToolRunner(
 			this.executeRaw,
 			{
@@ -208,6 +221,7 @@ export class PeerRuntime {
 			undefined,
 			{
 				normalizeInput: (name, input) => this.registry.normalizeInput(name, input),
+				getTaskRules: () => this.ensureRuleArchive().snapshot(),
 			},
 		);
 		this.runner = gated;
@@ -272,7 +286,12 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 		}
 
 		const registry = buildRegistry();
-		const mcp = new McpManager(cwd);
+		const isolationHooks = resolveSessionIsolationHooks({
+			cwd,
+			home: runtimeHome(),
+			builtins: registry.all().map((t) => t.name),
+		});
+		const mcp = new McpManager(cwd, isolationHooks ? { isolation: isolationHooks } : undefined);
 		await mcp.start((line) => onDiagnostic(`[mcp] ${line}`), {
 			forceLazy: true,
 		});
@@ -328,6 +347,7 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 			},
 			baseRegistry: registry,
 			baseCtx: ctx,
+			delegationIsolation: isolationHooks,
 			permission: { config: permission, ctx: { cwd } },
 			hooks,
 			signal: ac.signal,
@@ -339,6 +359,7 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 		wireDirectors({
 			ctx, provider, model: providerConfig.model, maxTokens: providerConfig.maxTokens ?? 8192,
 			registry, permission: { config: permission, ctx: { cwd } }, hooks, signal: ac.signal,
+			delegationIsolation: isolationHooks,
 		});
 
 		// Register presence only after every fallible runtime dependency has
@@ -372,10 +393,19 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 			workspaceBaseSha: options.workspaceBaseSha ?? null,
 			onDiagnostic,
 			startupContext,
+			isolationHooks,
 			abort: ac,
 		});
 		activity.sessionStart();
 		return runtime;
+	}
+
+	private ensureRuleArchive(): TaskRuleArchive {
+		if (!this.ruleArchive) {
+			this.ruleArchive = createTaskRuleArchive();
+			if (this.startupContext) this.ruleArchive.applyUserText(this.startupContext);
+		}
+		return this.ruleArchive;
 	}
 
 	exposedTools(): Tool[] {
@@ -388,6 +418,7 @@ static async create(options: PeerRuntimeOptions): Promise<PeerRuntime> {
 		if (this.closed) throw new Error("peer runtime is closed");
 		this.activity.turn();
 		const text = query.trim().slice(0, 6_000);
+		if (text) this.ensureRuleArchive().applyUserText(text);
 		// Reserve ownership before retrieval yields; late RPC results cannot
 		// supersede the more recent user turn.
 		const turnId = this.turnMemory.begin(text, []);

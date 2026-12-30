@@ -120,6 +120,8 @@ export interface SpawnAgentDeps {
 	) => void;
 	/** Optional directory for persisting sub-agent sessions across restarts. */
 	persistDir?: string;
+	/** Host-owned MCP/cross-carrier isolation hooks enforced on sub-agent delegation and execution. */
+	delegationIsolation?: McpIsolationHooks;
 	/** Called when a background (`isolation: "background"`) sub-agent finishes so the parent turn can react without polling. */
 	onBackgroundComplete?: (info: {
 		agentId: string;
@@ -271,6 +273,12 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 				readFileState: new Map(),
 			};
 			const rehydrated: AgentSession = {
+				delegationIsolation: deps.delegationIsolation
+					? {
+							...deps.delegationIsolation,
+							delegationAgentChain: [...(deps.delegationIsolation.delegationAgentChain ?? ["main"]), raw.id],
+						}
+					: undefined,
 				id: raw.id,
 				model: raw.model,
 				readOnly: raw.readOnly,
@@ -441,10 +449,11 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 			return { content: "sub-agent prompt is empty", isError: true };
 		}
 
-		if (delegationIsolation) {
-			try { guardMcpSink(delegationIsolation, "Agent", { prompt, ...(agentInstructions ? { agentInstructions } : {}) }); }
+		const hostIsolation = delegationIsolation ?? deps.delegationIsolation;
+		if (hostIsolation) {
+			try { guardMcpSink(hostIsolation, "Agent", { prompt, ...(agentInstructions ? { agentInstructions } : {}) }); }
 			catch { return { content: "MCP isolation: unsafe sub-agent delegation", isError: true }; }
-			if (admittedChildren >= (delegationIsolation.maxDelegationFanout ?? DEFAULT_MAX_DELEGATION_FANOUT)) return { content: "MCP isolation: delegation fanout limit", isError: true };
+			if (admittedChildren >= (hostIsolation.maxDelegationFanout ?? DEFAULT_MAX_DELEGATION_FANOUT)) return { content: "MCP isolation: delegation fanout limit", isError: true };
 			admittedChildren++;
 		}
 		// Sub-registry excludes the orchestration tools (no recursive spawn, no
@@ -472,7 +481,7 @@ export function makeAgentRunner(deps: SpawnAgentDeps): {
 
 		const agentId = `agent_${++counter}`;
 		const session: AgentSession = {
-			delegationIsolation: delegationIsolation ? { ...delegationIsolation, delegationAgentChain: [...(delegationIsolation.delegationAgentChain ?? ["main"]), agentId] } : undefined,
+			delegationIsolation: hostIsolation ? { ...hostIsolation, delegationAgentChain: [...(hostIsolation.delegationAgentChain ?? ["main"]), agentId] } : undefined,
 			id: agentId,
 			model,
 			readOnly,

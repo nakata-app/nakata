@@ -2,6 +2,7 @@
 // Fleet, Workflow) onto a ToolContext. Headless, the TUI and the peer-MCP
 // runtime used to carry three copies of this block; keeping it here stops them
 // drifting apart.
+import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
 import { resolveWorkerProvider, zeusWorkerModel } from "../provider/index.ts";
 import type { ToolContext } from "../tools/types.ts";
 import { makeDispatchFleet } from "./fleet.ts";
@@ -25,6 +26,7 @@ export interface DirectorWiring {
 	permission: ZeusDeps["permission"];
 	hooks: ZeusDeps["hooks"];
 	signal: ZeusDeps["signal"];
+	delegationIsolation?: McpIsolationHooks;
 	/** Live progress for Zeus, background Zeus, Nest and Fleet, tagged with its source. */
 	onProgress?: (event: ZeusProgressEvent) => void;
 }
@@ -39,6 +41,7 @@ export function wireDirectors(w: DirectorWiring): void {
 		permission: w.permission,
 		hooks: w.hooks,
 		signal: w.signal,
+		...(w.delegationIsolation ? { delegationIsolation: w.delegationIsolation } : {}),
 	};
 	// Only add the key when a listener exists, so callers without one pass the
 	// same dependency objects as before.

@@ -103,4 +103,31 @@ describe("retrieveLessonsBySimilarity", () => {
 		expect(ranked[0]!.name).toBe("b-verified-stream");
 		expect(ranked[1]!.name).toBe("a-unverified-stream");
 	});
+
+	test("blocks unverified/scoped trial lessons when LessonContext is omitted or mismatched", () => {
+		const trialScoped = lesson({
+			name: "trial-scoped-stream",
+			verified: false,
+			successCount: 0,
+			description: "Use stream parser checks",
+			body: "Run bun test stream",
+			tags: ["stream", "parser"],
+			applicability: {
+				cwdDigest: "repo-alpha",
+				toolSchemaDigest: "schema-alpha",
+				requiredChecks: ["bun test stream"],
+				supportingEpisodeIds: ["e1", "e2"],
+				triggerTokens: ["stream", "parser"],
+			},
+		});
+		// Omitted context -> rejected (never leaks unknown scope)
+		expect(injectableLessons([trialScoped])).toEqual([]);
+		// Partial context missing toolSchemaDigest -> rejected
+		expect(injectableLessons([trialScoped], { cwdDigest: "repo-alpha" })).toEqual([]);
+		// Wrong repo or schema -> rejected
+		expect(injectableLessons([trialScoped], { cwdDigest: "repo-beta", toolSchemaDigest: "schema-alpha" })).toEqual([]);
+		expect(injectableLessons([trialScoped], { cwdDigest: "repo-alpha", toolSchemaDigest: "schema-beta" })).toEqual([]);
+		// Exact match -> permitted
+		expect(injectableLessons([trialScoped], { cwdDigest: "repo-alpha", toolSchemaDigest: "schema-alpha" })).toHaveLength(1);
+	});
 });

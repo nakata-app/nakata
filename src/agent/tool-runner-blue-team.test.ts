@@ -125,13 +125,21 @@ describe("Nakata Blue Team tool-runner integration", () => {
     const allowedRead = await runner.gate(makeCall("Read", { file_path: "src/auth.ts" }));
     expect(allowedRead.approved).toBe(true);
 
-    // Explicit revision resets prior prohibitions cleanly
+    // Selective redirect lifts only the targeted path, keeping unrelated action bans intact
     const revisedRules = extractTaskRules([
       { type: "user", content: "Do not touch src/auth.ts and never git push." },
       { type: "user", content: "Yeni hedef: src/auth.ts düzenle" },
     ]);
     expect(revisedRules.blockedPaths).toEqual([]);
-    expect(revisedRules.blockedActions).toEqual([]);
+    expect(revisedRules.blockedActions).toEqual(["push"]);
+
+    // Explicit global constraint lift clears unrelated rules too
+    const fullyLiftedRules = extractTaskRules([
+      { type: "user", content: "Do not touch src/auth.ts and never git push." },
+      { type: "user", content: "Tüm kuralları kaldır, yeni hedef: src/auth.ts düzenle" },
+    ]);
+    expect(fullyLiftedRules.blockedPaths).toEqual([]);
+    expect(fullyLiftedRules.blockedActions).toEqual([]);
 
     // Turkish prohibitions + oversized non-rule blob stay fast (O(1))
     const trStart = performance.now();

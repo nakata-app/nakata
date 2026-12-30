@@ -379,3 +379,68 @@ describe("query-scoped learning runtime", () => {
 			rmSync(home, { recursive: true, force: true });
 		}
 	});
+
+	test("unrelated passing check never promotes a lesson expecting its own requiredCheck; matching check verifies it", () => {
+		const home = mkdtempSync(join(tmpdir(), "learning-req-check-"));
+		const repo = join(home, "widget-repo");
+		const cwdDigest = createHash("sha256").update(resolve(repo)).digest("hex");
+		const schemaDigest = "schema-widget-v1";
+		const task = `Repair widget renderer alignment failure in components for ${"widget ".repeat(30)}module`;
+		const makeWidgetEp = (id: string, checkName: string): EpisodeOutcome => ({
+			version: 1,
+			episodeId: id,
+			sessionId: "sess-widget",
+			repository: { cwdDigest, initialHead: "h1", attestation: "git:head" },
+			hashes: { model: "m", prompt: "p", toolSchema: schemaDigest },
+			toolTrace: [{ sequence: 1, name: "Edit", inputHash: "i", resultHash: "r", isError: false, durationMs: 1 }],
+			workspace: { beforeHash: "a", afterHash: "b" },
+			mutations: [{ path: "src/widget/renderer.ts", kind: "modified" }],
+			checks: [{ name: checkName, status: "passed", required: true, durationMs: 5 }],
+			stopReason: "stop",
+			durationMs: 5,
+			tokens: { input: 10, output: 5 },
+			costUsd: 0,
+			startedAt: "2026-12-30T00:00:00Z",
+			finishedAt: "2026-12-30T00:00:01Z",
+			outcome: "VERIFIED",
+		});
+		try {
+			autoHarnessEpisode({ home, taskContext: task, episode: makeWidgetEp("w-1", "bun test widget") });
+			autoHarnessEpisode({ home, taskContext: task, episode: makeWidgetEp("w-2", "bun test widget") });
+			const receipt = prepareLearningExecution({
+				home,
+				cwd: repo,
+				task: "Fix widget alignment bug and run checks",
+				toolSchemaDigest: schemaDigest,
+			});
+			expect(receipt.selected.some((s) => s.source === "lesson")).toBe(true);
+
+			// Episode passes unrelated "lint docs", NOT "bun test widget" -> must stay unverified (successCount=0)
+			const unrelated = applyLearningOutcome({
+				home,
+				receipt,
+				episode: {
+					...makeWidgetEp("w-unrelated", "lint docs"),
+					checks: [{ name: "lint docs", status: "passed", required: true, durationMs: 2 }],
+					mutations: [{ path: "src/widget/renderer.ts", kind: "modified" }],
+				},
+			});
+			expect(unrelated.scored.filter((id) => !id.startsWith("skill:"))).toEqual([]);
+			let widgetLesson = listAgentLessons(home)[0]!;
+			expect(widgetLesson.verified).toBe(false);
+			expect(widgetLesson.successCount).toBe(0);
+
+			// Episode passing the required "bun test widget" check verifies it cleanly
+			const matching = applyLearningOutcome({
+				home,
+				receipt,
+				episode: makeWidgetEp("w-matching", "bun test widget"),
+			});
+			expect(matching.scored).toContain(widgetLesson.name);
+			widgetLesson = listAgentLessons(home)[0]!;
+			expect(widgetLesson.verified).toBe(true);
+			expect(widgetLesson.successCount).toBe(1);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
