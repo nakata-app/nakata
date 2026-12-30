@@ -185,4 +185,39 @@ describe("undo log v2 chain", () => {
 			rmSync(cwd, { recursive: true, force: true });
 		}
 	});
+
+	test("stat-validated state cache invalidates immediately on external in-place tampering", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "undo-chain-cache-tamper-"));
+		try {
+			const sessionId = "session-cache-tamper";
+			const log = createUndoLog(cwd, sessionId);
+			for (let i = 0; i < 5; i++) {
+				log.record({
+					path: join(cwd, `${i}.txt`),
+					before: `before-${i}`,
+					after: `after-${i}`,
+					tool: "Write",
+				});
+			}
+			expect(log.size()).toBe(5);
+
+			// Tamper with a single character keeping exact same byte length
+			const path = logPath(cwd, sessionId);
+			const lines = readFileSync(path, "utf8").split("\n");
+			lines[2] = lines[2]!.replace("before-2", "forged-2");
+			writeFileSync(path, lines.join("\n"), "utf8");
+
+			expect(() => log.size()).toThrow(/hash chain is broken/);
+			expect(() =>
+				log.record({
+					path: join(cwd, "next.txt"),
+					before: null,
+					after: "next",
+					tool: "Write",
+				}),
+			).toThrow(/hash chain is broken/);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 });

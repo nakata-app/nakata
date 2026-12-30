@@ -15,11 +15,17 @@
 // rest of svelka's state, so concurrent agents cannot clobber each other.
 
 import {
+	closeSync,
+	constants,
 	existsSync,
+	fstatSync,
+	lstatSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -122,13 +128,141 @@ export function graphDefaultNamespace(): string {
 	return name || "default";
 }
 
+interface FileStatStamp {
+	exists: boolean;
+	dev: bigint;
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+interface SemanticEdgeEntry {
+	edge: StoredGraphEdge;
+	fromTokens: Set<string>;
+	relationTokens: Set<string>;
+	toTokens: Set<string>;
+	contextTokens?: Set<string>;
+}
+
+interface SemanticIndex {
+	nodeTokens: Map<string, Set<string>>;
+	relationTokens: Map<string, Set<string>>;
+	entries: SemanticEdgeEntry[];
+	inverted: Map<string, number[]>;
+}
+
+interface CachedGraph {
+	nodesStat: FileStatStamp;
+	edgesStat: FileStatStamp;
+	nodes: Map<string, GraphNode>;
+	nodesList: GraphNode[];
+	edges: StoredGraphEdge[];
+	edgesMap: Map<string, StoredGraphEdge>;
+	rawEdgeLines: number;
+	edgesByAtDesc: StoredGraphEdge[] | null;
+	byEntity: Map<string, StoredGraphEdge[]> | null;
+	causalOut: Map<string, StoredGraphEdge[]> | null;
+	causalIn: Map<string, StoredGraphEdge[]> | null;
+	semantic: SemanticIndex | null;
+}
+
+const MAX_GRAPH_CACHE_NAMESPACES = 64;
+const graphCache = new Map<string, CachedGraph>();
+
+function graphCacheKey(dir: string, namespace: string): string {
+	return `${dir}\0${namespace}`;
+}
+
+function getFileStamp(path: string): FileStatStamp {
+	const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	if (!st || st.isSymbolicLink() || !st.isFile()) {
+		return { exists: false, dev: 0n, ino: 0n, size: 0n, mtimeNs: 0n, ctimeNs: 0n };
+	}
+	return {
+		exists: true,
+		dev: st.dev,
+		ino: st.ino,
+		size: st.size,
+		mtimeNs: st.mtimeNs,
+		ctimeNs: st.ctimeNs,
+	};
+}
+
+function stampEquals(a: FileStatStamp, b: FileStatStamp): boolean {
+	return (
+		a.exists === b.exists &&
+		a.dev === b.dev &&
+		a.ino === b.ino &&
+		a.size === b.size &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs
+	);
+}
+
+function setCachedGraph(key: string, entry: CachedGraph): void {
+	if (graphCache.has(key)) {
+		graphCache.delete(key);
+	} else if (graphCache.size >= MAX_GRAPH_CACHE_NAMESPACES) {
+		const oldest = graphCache.keys().next().value;
+		if (oldest !== undefined) graphCache.delete(oldest);
+	}
+	graphCache.set(key, entry);
+}
+
+function invalidateDerivedIndexes(entry: CachedGraph): void {
+	entry.edgesByAtDesc = null;
+	entry.byEntity = null;
+	entry.causalOut = null;
+	entry.causalIn = null;
+	entry.semantic = null;
+}
+
+function loadGraphCached(dir: string, namespace: string, files: { nodes: string; edges: string }): CachedGraph {
+	const key = graphCacheKey(dir, namespace);
+	const nodesStat = getFileStamp(files.nodes);
+	const edgesStat = getFileStamp(files.edges);
+	const cached = graphCache.get(key);
+	if (cached && stampEquals(cached.nodesStat, nodesStat) && stampEquals(cached.edgesStat, edgesStat)) {
+		return cached;
+	}
+
+	const rawNodeLines = readLines(files.nodes);
+	const rawEdgeLinesArr = readLines(files.edges);
+	const nodesList = parseLines<GraphNode>(rawNodeLines);
+	const nodes = new Map<string, GraphNode>();
+	for (const n of nodesList) nodes.set(n.id, n);
+	const edges = parseLines<StoredGraphEdge>(rawEdgeLinesArr);
+	const edgesMap = new Map<string, StoredGraphEdge>();
+	for (const e of edges) edgesMap.set(e.id, e);
+
+	const entry: CachedGraph = {
+		nodesStat,
+		edgesStat,
+		nodes,
+		nodesList,
+		edges,
+		edgesMap,
+		rawEdgeLines: rawEdgeLinesArr.length,
+		edgesByAtDesc: null,
+		byEntity: null,
+		causalOut: null,
+		causalIn: null,
+		semantic: null,
+	};
+	setCachedGraph(key, entry);
+	return entry;
+}
+
 /** Public node accessor so callers (tools, formatting) can resolve labels. */
 export function graphNodes(
 	namespace: string,
 	homeDir: string = runtimeHome(),
 ): GraphNode[] {
-	const files = namespaceFile(graphDir(homeDir), sanitizeNamespace(namespace));
-	return parseLines<GraphNode>(readLines(files.nodes));
+	const ns = sanitizeNamespace(namespace);
+	const dir = graphDir(homeDir);
+	const files = namespaceFile(dir, ns);
+	return loadGraphCached(dir, ns, files).nodesList;
 }
 function sanitizeNamespace(namespace: string): string {
 	const slug = namespace.trim();
@@ -172,6 +306,34 @@ function writeJsonlSync(path: string, lines: string[]): void {
 	atomicWriteFile(path, `${lines.join("\n")}${lines.length ? "\n" : ""}`);
 }
 
+function appendJsonlLines(path: string, lines: string[]): FileStatStamp | null {
+	if (lines.length === 0) return getFileStamp(path);
+	const st = lstatSync(path, { throwIfNoEntry: false });
+	if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+	const flags = constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+	const fd = openSync(path, flags, 0o600);
+	try {
+		const buf = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+		let offset = 0;
+		while (offset < buf.length) {
+			const written = writeSync(fd, buf, offset, buf.length - offset);
+			if (written <= 0) throw new Error(`short append on ${path}`);
+			offset += written;
+		}
+		const post = fstatSync(fd, { bigint: true });
+		return {
+			exists: true,
+			dev: post.dev,
+			ino: post.ino,
+			size: post.size,
+			mtimeNs: post.mtimeNs,
+			ctimeNs: post.ctimeNs,
+		};
+	} finally {
+		closeSync(fd);
+	}
+}
+
 function now(): number {
 	return Date.now();
 }
@@ -198,30 +360,28 @@ export function rememberGraph(
 	};
 
 	withDirLock(lock, () => {
-		// Fast path: when the edges file is under the cap, append-only is safe
-		// because every edge is self-contained and recall reads everything.
-		const existingNodes = new Map<string, GraphNode>(
-			parseLines<GraphNode>(readLines(files.nodes)).map((n) => [n.id, n]),
-		);
-		const existingEdges = new Map<string, StoredGraphEdge>(
-			parseLines<StoredGraphEdge>(readLines(files.edges)).map((e) => [e.id, e]),
-		);
+		const cached = loadGraphCached(dir, namespace, files);
+		const existingNodes = new Map(cached.nodes);
+		const existingEdges = new Map(cached.edgesMap);
 
 		let nodesAdded = 0;
 		const createdIds = new Set<string>();
+		const addedNodes: GraphNode[] = [];
 		const timestamp = now();
 		for (const node of nodes) {
 			const id = node.id.trim();
 			if (!id) continue;
 			const prior = existingNodes.get(id);
 			if (!prior) {
-				existingNodes.set(id, {
+				const created: GraphNode & { first_seen?: number } = {
 					id,
 					label: node.label.trim() || id,
 					kind: node.kind?.trim() || undefined,
 					first_seen: timestamp,
-				} as GraphNode & { first_seen?: number });
+				};
+				existingNodes.set(id, created);
 				createdIds.add(id);
+				addedNodes.push(created);
 				nodesAdded += 1;
 			} else if (node.label.trim() && node.label.trim() !== prior.label) {
 				// Keep the first label; relations are the durable part of the graph.
@@ -230,6 +390,8 @@ export function rememberGraph(
 
 		let edgesWritten = 0;
 		let edgesDropped = 0;
+		let overwritesExistingEdge = false;
+		const addedEdges: StoredGraphEdge[] = [];
 		for (const edge of edges) {
 			const from = edge.from.trim();
 			const to = edge.to.trim();
@@ -240,6 +402,9 @@ export function rememberGraph(
 			}
 			const context = edge.context?.trim() ?? "";
 			const id = edgeId(from, relation, to, context);
+			if (existingEdges.has(id)) {
+				overwritesExistingEdge = true;
+			}
 			const stored: StoredGraphEdge = {
 				id,
 				from,
@@ -252,7 +417,38 @@ export function rememberGraph(
 				source: undefined,
 			};
 			existingEdges.set(id, stored);
+			addedEdges.push(stored);
 			edgesWritten += 1;
+		}
+
+		const key = graphCacheKey(dir, namespace);
+		const canAppendFast =
+			cached.nodesStat.exists &&
+			cached.edgesStat.exists &&
+			!overwritesExistingEdge &&
+			cached.rawEdgeLines + addedEdges.length <= MAX_EDGES_PER_NAMESPACE;
+
+		if (canAppendFast) {
+			const newNodeLines = addedNodes.map((n) => JSON.stringify(n));
+			const newEdgeLines = addedEdges.map((e) => JSON.stringify(e));
+			const postNodesStat = appendJsonlLines(files.nodes, newNodeLines);
+			const postEdgesStat = appendJsonlLines(files.edges, newEdgeLines);
+			if (postNodesStat && postEdgesStat) {
+				for (const n of addedNodes) {
+					cached.nodes.set(n.id, n);
+					cached.nodesList.push(n);
+				}
+				for (const e of addedEdges) {
+					cached.edges.push(e);
+					cached.edgesMap.set(e.id, e);
+				}
+				cached.rawEdgeLines += addedEdges.length;
+				cached.nodesStat = postNodesStat;
+				cached.edgesStat = postEdgesStat;
+				invalidateDerivedIndexes(cached);
+				result = { nodesAdded, edgesWritten, edgesDropped };
+				return;
+			}
 		}
 
 		// Deliberate forgetting: keep the youngest edges and their nodes.
@@ -272,6 +468,26 @@ export function rememberGraph(
 		writeJsonlSync(files.edges, ordered.map((e) => JSON.stringify(e)));
 		writeJsonlSync(files.nodes, keptNodes.map((n) => JSON.stringify(n)));
 
+		const nextNodesMap = new Map<string, GraphNode>();
+		for (const n of keptNodes) nextNodesMap.set(n.id, n);
+		const nextEdgesMap = new Map<string, StoredGraphEdge>();
+		for (const e of ordered) nextEdgesMap.set(e.id, e);
+
+		setCachedGraph(key, {
+			nodesStat: getFileStamp(files.nodes),
+			edgesStat: getFileStamp(files.edges),
+			nodes: nextNodesMap,
+			nodesList: keptNodes,
+			edges: ordered,
+			edgesMap: nextEdgesMap,
+			rawEdgeLines: ordered.length,
+			edgesByAtDesc: null,
+			byEntity: null,
+			causalOut: null,
+			causalIn: null,
+			semantic: null,
+		});
+
 		result = {
 			nodesAdded,
 			edgesWritten,
@@ -288,25 +504,30 @@ function clampWeight(weight: number | undefined): number {
 	return Math.min(10, Math.max(0, weight));
 }
 
-function nodeIndex(dir: string, namespace: string, files: { nodes: string }): Map<string, GraphNode> {
-	return new Map(
-		parseLines<GraphNode>(readLines(files.nodes)).map((n) => [n.id, n]),
-	);
-}
-
 function aliveAt(edge: StoredGraphEdge, at: number): boolean {
 	return edge.valid_until === undefined || at <= edge.valid_until;
 }
 
-function onTime(edge: StoredGraphEdge, q: GraphRecallQuery): boolean {
-	if (q.after !== undefined && edge.at < q.after) return false;
-	if (q.before !== undefined && edge.at > q.before) return false;
-	return true;
-}
+const SIMPLE_LOWER_TEXT_RE = /^[a-z0-9 ]+$/;
+const NON_ASCII_OR_I_RE = /[Iİ\u0307çğıöşüÇĞÖŞÜ]/;
+const ASCII_ONLY_RE = /^[\x00-\x7F]+$/;
+const UPPERCASE_ASCII_RE = /[A-Z]/;
+const WORD_MATCH_RE = /[A-Za-z0-9_çğıöşüÇĞİÖŞÜ\u0307]+/g;
 
 function tokenize(text: string): Set<string> {
 	const tokens = new Set<string>();
+	if (SIMPLE_LOWER_TEXT_RE.test(text)) {
+		for (const part of text.split(" ")) {
+			if (part.length >= 2) tokens.add(part);
+		}
+		return tokens;
+	}
 	const add = (raw: string): void => {
+		if (!NON_ASCII_OR_I_RE.test(raw)) {
+			if (raw.length < 2) return;
+			tokens.add(raw.toLowerCase());
+			return;
+		}
 		// Preserve Turkish dotless-I casing, including decomposed dotted-I.
 		const normalized = raw
 			.replace(/I\u0307/g, "İ")
@@ -316,7 +537,7 @@ function tokenize(text: string): Set<string> {
 			.replace(/\u0307/g, "");
 		if (normalized.length < 2) return;
 		tokens.add(normalized);
-		if (/^[\x00-\x7F]+$/.test(raw)) {
+		if (ASCII_ONLY_RE.test(raw)) {
 			// English acronyms/identifiers: API -> api, URI -> uri.
 			tokens.add(raw.toLowerCase());
 		} else if (!(/I/.test(raw) && /[ĞÜŞİÖÇğüşıöç]/.test(raw))) {
@@ -330,11 +551,13 @@ function tokenize(text: string): Set<string> {
 				.replace(/ç/g, "c"));
 		}
 	};
-	const words = text.match(/[A-Za-z0-9_çğıöşüÇĞİÖŞÜ\u0307]+/g) ?? [];
+	const words = text.match(WORD_MATCH_RE) ?? [];
 	for (const word of words) {
-		for (const segment of word.split(/_+/)) {
+		const segments = word.includes("_") ? word.split(/_+/) : [word];
+		for (const segment of segments) {
 			if (!segment) continue;
 			add(segment);
+			if (!UPPERCASE_ASCII_RE.test(segment)) continue;
 			// Keep compound + camelCase/PascalCase/ACRONYMWord sub-tokens.
 			const parts = segment
 				.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
@@ -352,20 +575,138 @@ function tokenize(text: string): Set<string> {
 
 /** Preserve the former two-field scoring (label+relation and context) while
  * reusing token sets for nodes, relations and the original query. */
-function ngramScore(
+function ngramScoreWithTokens(
 	queryTokens: ReadonlySet<string>,
 	fromTokens: ReadonlySet<string>,
 	relationTokens: ReadonlySet<string>,
 	toTokens: ReadonlySet<string>,
-	context?: string,
+	contextTokens?: ReadonlySet<string>,
 ): number {
 	let hits = 0;
-	const contextTokens = context ? tokenize(context) : undefined;
 	for (const token of queryTokens) {
 		if (fromTokens.has(token) || relationTokens.has(token) || toTokens.has(token)) hits++;
 		if (contextTokens?.has(token)) hits++;
 	}
 	return hits / queryTokens.size;
+}
+
+function getByEntityIndex(graph: CachedGraph): Map<string, StoredGraphEdge[]> {
+	if (graph.byEntity) return graph.byEntity;
+	const byEntity = new Map<string, StoredGraphEdge[]>();
+	const addEdge = (entity: string, edge: StoredGraphEdge): void => {
+		let list = byEntity.get(entity);
+		if (!list) {
+			list = [edge];
+			byEntity.set(entity, list);
+		} else {
+			list.push(edge);
+		}
+	};
+	for (const e of graph.edges) {
+		addEdge(e.from, e);
+		if (e.to !== e.from) addEdge(e.to, e);
+	}
+	graph.byEntity = byEntity;
+	return byEntity;
+}
+
+function getEdgesByAtDesc(graph: CachedGraph): StoredGraphEdge[] {
+	if (graph.edgesByAtDesc) return graph.edgesByAtDesc;
+	graph.edgesByAtDesc = [...graph.edges].sort((a, b) => b.at - a.at);
+	return graph.edgesByAtDesc;
+}
+
+function getCausalIndexes(graph: CachedGraph): {
+	out: Map<string, StoredGraphEdge[]>;
+	in: Map<string, StoredGraphEdge[]>;
+} {
+	if (graph.causalOut && graph.causalIn) {
+		return { out: graph.causalOut, in: graph.causalIn };
+	}
+	const out = new Map<string, StoredGraphEdge[]>();
+	const inc = new Map<string, StoredGraphEdge[]>();
+	for (const e of graph.edges) {
+		if (!CAUSAL_RELATIONS.has(e.relation)) continue;
+		let outList = out.get(e.from);
+		if (!outList) {
+			outList = [e];
+			out.set(e.from, outList);
+		} else {
+			outList.push(e);
+		}
+		let inList = inc.get(e.to);
+		if (!inList) {
+			inList = [e];
+			inc.set(e.to, inList);
+		} else {
+			inList.push(e);
+		}
+	}
+	graph.causalOut = out;
+	graph.causalIn = inc;
+	return { out, in: inc };
+}
+
+function getSemanticIndex(graph: CachedGraph): SemanticIndex {
+	if (graph.semantic) return graph.semantic;
+	const nodeTokens = new Map<string, Set<string>>();
+	const relationTokens = new Map<string, Set<string>>();
+	const inverted = new Map<string, number[]>();
+	const entries: SemanticEdgeEntry[] = new Array(graph.edges.length);
+
+	const tokensForNode = (id: string): Set<string> => {
+		let tokens = nodeTokens.get(id);
+		if (tokens) return tokens;
+		const label = graph.nodes.get(id)?.label;
+		tokens = tokenize(id + (typeof label === "string" ? " " + label : ""));
+		nodeTokens.set(id, tokens);
+		return tokens;
+	};
+	const tokensForRelation = (relation: string): Set<string> => {
+		let tokens = relationTokens.get(relation);
+		if (!tokens) {
+			tokens = tokenize(relation);
+			relationTokens.set(relation, tokens);
+		}
+		return tokens;
+	};
+
+	const seenTokenForEdge = new Set<string>();
+	const indexToken = (token: string, edgeIndex: number): void => {
+		if (seenTokenForEdge.has(token)) return;
+		seenTokenForEdge.add(token);
+		let list = inverted.get(token);
+		if (!list) {
+			list = [edgeIndex];
+			inverted.set(token, list);
+		} else {
+			list.push(edgeIndex);
+		}
+	};
+
+	for (let i = 0; i < graph.edges.length; i++) {
+		const edge = graph.edges[i]!;
+		const fromT = tokensForNode(edge.from);
+		const relT = tokensForRelation(edge.relation);
+		const toT = tokensForNode(edge.to);
+		const ctxT = edge.context ? tokenize(edge.context) : undefined;
+		entries[i] = {
+			edge,
+			fromTokens: fromT,
+			relationTokens: relT,
+			toTokens: toT,
+			contextTokens: ctxT,
+		};
+		seenTokenForEdge.clear();
+		for (const t of fromT) indexToken(t, i);
+		for (const t of relT) indexToken(t, i);
+		for (const t of toT) indexToken(t, i);
+		if (ctxT) for (const t of ctxT) indexToken(t, i);
+	}
+
+	const sem: SemanticIndex = { nodeTokens, relationTokens, entries, inverted };
+	graph.semantic = sem;
+	return sem;
 }
 
 /** Recall across the four graph views. Edges outside their validity window are
@@ -381,20 +722,17 @@ export function recallGraph(
 	const files = namespaceFile(dir, namespace);
 	if (!existsSync(files.edges)) return [];
 
-	const nodes = nodeIndex(dir, namespace, files);
+	const graph = loadGraphCached(dir, namespace, files);
+	if (graph.edges.length === 0) return [];
 	const timestamp = now();
-	// Filter before scoring; expired edges must not seed 2-hop neighbors.
-	const edges = parseLines<StoredGraphEdge>(readLines(files.edges)).filter(
-		(edge) => aliveAt(edge, timestamp) && (query.relation === undefined || edge.relation === query.relation),
-	);
-	if (edges.length === 0) return [];
+	const relationFilter = query.relation;
 
 	const views = query.views?.length ? new Set(query.views) : null;
 	const results = new Map<string, GraphRecallHit>();
 
 	const push = (edge: StoredGraphEdge, view: GraphRecallHit["view"], score: number): void => {
 		if (!aliveAt(edge, timestamp)) return;
-		if (query.relation !== undefined && edge.relation !== query.relation) return;
+		if (relationFilter !== undefined && edge.relation !== relationFilter) return;
 		if (score <= 0) return;
 		const prior = results.get(edge.id);
 		if (!prior || prior.score < score) {
@@ -405,26 +743,30 @@ export function recallGraph(
 	// entity view: 1-hop, upgraded to 2-hop for a small cause/effect sensemaking.
 	if (!views || views.has("entity")) {
 		const targets = new Set((query.entities ?? []).map((e) => e.trim()).filter(Boolean));
-		if (query.causeDirection && query.entities?.length === 1) {
-			const center = query.entities[0].trim();
-			const direct = edges.filter((e) => e.from === center || e.to === center);
-			const neighbors = new Set<string>();
-			for (const e of direct) {
-				neighbors.add(e.from);
-				neighbors.add(e.to);
-			}
-			for (const e of edges) {
-				if (targets.has(e.from) || targets.has(e.to)) {
+		if (targets.size > 0) {
+			const byEntity = getByEntityIndex(graph);
+			if (query.causeDirection && query.entities?.length === 1) {
+				const center = query.entities[0]!.trim();
+				const centerEdges = byEntity.get(center) ?? [];
+				const neighbors = new Set<string>();
+				for (const e of centerEdges) {
+					if (!aliveAt(e, timestamp)) continue;
+					if (relationFilter !== undefined && e.relation !== relationFilter) continue;
+					neighbors.add(e.from);
+					neighbors.add(e.to);
 					push(e, "entity", query.causeDirection === "causes_of" ? (e.from === center ? 1 : 0.5) : (e.to === center ? 1 : 0.5));
-				} else if (neighbors.has(e.from) || neighbors.has(e.to)) {
-					// 2-hop: weaker, only when on the causal direction axes.
-					if (CAUSAL_RELATIONS.has(e.relation)) push(e, "entity", 0.3);
 				}
-			}
-		} else {
-			for (const e of edges) {
-				if (targets.has(e.from) || targets.has(e.to)) {
-					push(e, "entity", 1);
+				for (const neighbor of neighbors) {
+					for (const e of byEntity.get(neighbor) ?? []) {
+						if (targets.has(e.from) || targets.has(e.to)) continue;
+						if (CAUSAL_RELATIONS.has(e.relation)) push(e, "entity", 0.3);
+					}
+				}
+			} else {
+				for (const target of targets) {
+					for (const e of byEntity.get(target) ?? []) {
+						push(e, "entity", 1);
+					}
 				}
 			}
 		}
@@ -432,8 +774,12 @@ export function recallGraph(
 
 	// temporal view: newest-first for the window.
 	if (!views || views.has("temporal")) {
-		const windowed = edges.filter((e) => onTime(e, query)).sort((a, b) => b.at - a.at);
-		for (const e of windowed) {
+		const ordered = getEdgesByAtDesc(graph);
+		for (const e of ordered) {
+			if (query.after !== undefined && e.at < query.after) break;
+			if (!aliveAt(e, timestamp)) continue;
+			if (relationFilter !== undefined && e.relation !== relationFilter) continue;
+			if (query.before !== undefined && e.at > query.before) continue;
 			push(e, "temporal", 1 - Math.min(0.5, (timestamp - e.at) / (30 * 24 * 3600 * 1_000)));
 		}
 	}
@@ -442,36 +788,30 @@ export function recallGraph(
 	if (!views || views.has("semantic")) {
 		const qTokens = query.query?.trim() ? tokenize(query.query) : undefined;
 		if (qTokens?.size) {
-			const labelTokens = new Map<string, Set<string>>();
-			const relationTokens = new Map<string, Set<string>>();
-			const tokensForNode = (id: string): Set<string> => {
-				let tokens = labelTokens.get(id);
-				if (tokens) return tokens;
-				const label = nodes.get(id)?.label;
-				// IDs/slugs are searchable even when their display labels differ.
-				tokens = tokenize(id + (typeof label === "string" ? " " + label : ""));
-				labelTokens.set(id, tokens);
-				return tokens;
-			};
-			const tokensForRelation = (relation: string): Set<string> => {
-				let tokens = relationTokens.get(relation);
-				if (!tokens) {
-					tokens = tokenize(relation);
-					relationTokens.set(relation, tokens);
-				}
-				return tokens;
-			};
-			for (const e of edges) {
-				const score = ngramScore(
-					qTokens,
-					tokensForNode(e.from),
-					tokensForRelation(e.relation),
-					tokensForNode(e.to),
-					e.context,
-				);
-				if (score >= 0.15) {
-					// Bounded bonus resolves near-equal lexical overlap; coverage dominates.
-					push(e, "semantic", score + Math.min(0.025, Math.max(0, e.weight - 1) * 0.01));
+			const sem = getSemanticIndex(graph);
+			const seen = new Uint8Array(sem.entries.length);
+			for (const token of qTokens) {
+				const list = sem.inverted.get(token);
+				if (!list) continue;
+				for (let i = 0; i < list.length; i++) {
+					const idx = list[i]!;
+					if (seen[idx]) continue;
+					seen[idx] = 1;
+					const item = sem.entries[idx]!;
+					const e = item.edge;
+					if (!aliveAt(e, timestamp)) continue;
+					if (relationFilter !== undefined && e.relation !== relationFilter) continue;
+					const score = ngramScoreWithTokens(
+						qTokens,
+						item.fromTokens,
+						item.relationTokens,
+						item.toTokens,
+						item.contextTokens,
+					);
+					if (score >= 0.15) {
+						// Bounded bonus resolves near-equal lexical overlap; coverage dominates.
+						push(e, "semantic", score + Math.min(0.025, Math.max(0, e.weight - 1) * 0.01));
+					}
 				}
 			}
 		}
@@ -481,13 +821,12 @@ export function recallGraph(
 	if ((!views || views.has("causal")) && query.causeDirection) {
 		const [center] = query.entities ?? [];
 		if (center) {
-			for (const e of edges) {
-				if (!CAUSAL_RELATIONS.has(e.relation)) continue;
-				if (query.causeDirection === "effects_of" && e.to === center) {
-					push(e, "causal", e.weight * 1);
-				} else if (query.causeDirection === "causes_of" && e.from === center) {
-					push(e, "causal", e.weight * 1);
-				}
+			const causal = getCausalIndexes(graph);
+			const list = query.causeDirection === "effects_of"
+				? (causal.in.get(center) ?? [])
+				: (causal.out.get(center) ?? []);
+			for (const e of list) {
+				push(e, "causal", e.weight * 1);
 			}
 		}
 	}
@@ -497,7 +836,7 @@ export function recallGraph(
 		.sort((a, b) => b.score - a.score
 			|| b.edge.weight - a.edge.weight
 			|| b.edge.at - a.edge.at
-			|| a.edge.id.localeCompare(b.edge.id))
+			|| (a.edge.id < b.edge.id ? -1 : a.edge.id > b.edge.id ? 1 : 0))
 		.slice(0, limit);
 }
 
@@ -510,13 +849,14 @@ export function causalTrace(
 	const empty = { causes: [], effects: [], mitigations: [] };
 	const homeDir = options.homeDir ?? runtimeHome();
 	const namespace = sanitizeNamespace(options.namespace ?? "default");
-	const files = namespaceFile(graphDir(homeDir), namespace);
+	const dir = graphDir(homeDir);
+	const files = namespaceFile(dir, namespace);
 	if (!existsSync(files.edges)) return empty;
 
+	const graph = loadGraphCached(dir, namespace, files);
 	const timestamp = now();
-	const edges = parseLines<StoredGraphEdge>(readLines(files.edges))
-		.filter((edge) => aliveAt(edge, timestamp));
-	const ids = new Set<string>(parseLines<GraphNode>(readLines(files.nodes)).map((n) => n.id));
+	const edges = graph.edges.filter((edge) => aliveAt(edge, timestamp));
+	const ids = new Set<string>(graph.nodes.keys());
 	for (const edge of edges) {
 		ids.add(edge.from);
 		ids.add(edge.to);
@@ -587,6 +927,7 @@ export function clearGraph(
 	const dir = graphDir(homeDir);
 	const files = namespaceFile(dir, namespace);
 	return withDirLock(join(dir, "." + namespace + ".lock"), () => {
+		graphCache.delete(graphCacheKey(dir, namespace));
 		const existed = existsSync(files.edges) || existsSync(files.nodes);
 		for (const path of [files.nodes, files.edges]) {
 			try {

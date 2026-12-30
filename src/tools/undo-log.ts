@@ -11,10 +11,12 @@
 // by a mutating record/undo operation.
 
 import {
-	appendFileSync,
 	chmodSync,
 	closeSync,
+	constants,
 	existsSync,
+	fchmodSync,
+	fstatSync,
 	fsyncSync,
 	lstatSync,
 	mkdirSync,
@@ -23,6 +25,7 @@ import {
 	renameSync,
 	rmSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
@@ -65,6 +68,60 @@ interface ParsedUndoLog {
 	entries: UndoEntry[];
 	format: "empty" | "legacy" | "v2";
 	lastHash: string;
+}
+
+interface FileStatStamp {
+	dev: bigint;
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+interface CachedUndoState {
+	format: "v2";
+	count: number;
+	lastHash: string;
+	stat: FileStatStamp;
+}
+
+const MAX_UNDO_CACHE_ENTRIES = 256;
+const undoStateCache = new Map<string, CachedUndoState>();
+
+function statStamp(path: string): FileStatStamp | null {
+	const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+	return {
+		dev: st.dev,
+		ino: st.ino,
+		size: st.size,
+		mtimeNs: st.mtimeNs,
+		ctimeNs: st.ctimeNs,
+	};
+}
+
+function statMatches(a: FileStatStamp, b: FileStatStamp): boolean {
+	return (
+		a.dev === b.dev &&
+		a.ino === b.ino &&
+		a.size === b.size &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs
+	);
+}
+
+function cacheKeyFor(cwd: string, sessionId: string, logPath: string): string {
+	return `${resolve(cwd)}\0${sessionId}\0${logPath}`;
+}
+
+function setCachedState(key: string, state: CachedUndoState): void {
+	if (undoStateCache.has(key)) {
+		undoStateCache.delete(key);
+	} else if (undoStateCache.size >= MAX_UNDO_CACHE_ENTRIES) {
+		const oldest = undoStateCache.keys().next().value;
+		if (oldest !== undefined) undoStateCache.delete(oldest);
+	}
+	undoStateCache.set(key, state);
 }
 
 const SAFE_UNDO_SESSION_ID = /^[A-Za-z0-9._-]{1,180}$/;
@@ -286,13 +343,87 @@ function ensureV2(
 	};
 }
 
-function appendFrame(paths: UndoPaths, frame: UndoFrameV2): void {
+function appendFrame(paths: UndoPaths, frame: UndoFrameV2): FileStatStamp {
 	assertUndoLogSafe(paths);
-	appendFileSync(paths.path, `${JSON.stringify(frame)}\n`, {
-		encoding: "utf8",
-		mode: 0o600,
-	});
-	chmodSync(paths.path, 0o600);
+	const payload = Buffer.from(`${JSON.stringify(frame)}\n`, "utf8");
+	const flags =
+		constants.O_WRONLY |
+		constants.O_APPEND |
+		constants.O_CREAT |
+		(constants.O_NOFOLLOW ?? 0);
+	const fd = openSync(paths.path, flags, 0o600);
+	try {
+		let offset = 0;
+		while (offset < payload.length) {
+			const written = writeSync(fd, payload, offset, payload.length - offset);
+			if (written <= 0) throw new Error("undo log short write");
+			offset += written;
+		}
+		let st = fstatSync(fd, { bigint: true });
+		if ((Number(st.mode) & 0o777) !== 0o600) {
+			fchmodSync(fd, 0o600);
+			st = fstatSync(fd, { bigint: true });
+		}
+		return {
+			dev: st.dev,
+			ino: st.ino,
+			size: st.size,
+			mtimeNs: st.mtimeNs,
+			ctimeNs: st.ctimeNs,
+		};
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function readUndoStateFast(
+	cwd: string,
+	sessionId: string,
+	paths: UndoPaths,
+	key: string,
+): { format: "empty" | "legacy" | "v2"; count: number; lastHash: string; parsed?: ParsedUndoLog } {
+	assertUndoLogSafe(paths);
+	const currentStat = statStamp(paths.path);
+	if (!currentStat) {
+		undoStateCache.delete(key);
+		if (!existsSync(paths.path)) {
+			return {
+				format: "empty",
+				count: 0,
+				lastHash: undoGenesis(cwd, sessionId),
+			};
+		}
+	} else {
+		const cached = undoStateCache.get(key);
+		if (cached && statMatches(cached.stat, currentStat)) {
+			return {
+				format: cached.format,
+				count: cached.count,
+				lastHash: cached.lastHash,
+			};
+		}
+	}
+
+	const parsed = readParsedLog(cwd, sessionId);
+	if (parsed.format === "v2") {
+		const st = statStamp(paths.path);
+		if (st) {
+			setCachedState(key, {
+				format: "v2",
+				count: parsed.entries.length,
+				lastHash: parsed.lastHash,
+				stat: st,
+			});
+		}
+	} else {
+		undoStateCache.delete(key);
+	}
+	return {
+		format: parsed.format,
+		count: parsed.entries.length,
+		lastHash: parsed.lastHash,
+		parsed,
+	};
 }
 
 export function createUndoLog(cwd: string, sessionId: string): UndoLog {
@@ -301,27 +432,63 @@ export function createUndoLog(cwd: string, sessionId: string): UndoLog {
 	mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
 	assertUndoLogSafe(paths);
 	chmodSync(paths.dir, 0o700);
+	const key = cacheKeyFor(cwd, sessionId, paths.path);
 
 	return {
 		record(entry) {
 			assertUndoLogSafe(paths);
-			const parsed = ensureV2(
-				cwd,
-				sessionId,
-				paths,
-				readParsedLog(cwd, sessionId),
-			);
+			let state = readUndoStateFast(cwd, sessionId, paths, key);
+			if (state.format === "legacy") {
+				const parsed = state.parsed ?? readParsedLog(cwd, sessionId);
+				const migrated = ensureV2(cwd, sessionId, paths, parsed);
+				state = {
+					format: migrated.format,
+					count: migrated.entries.length,
+					lastHash: migrated.lastHash,
+				};
+				if (migrated.format === "v2") {
+					const st = statStamp(paths.path);
+					if (st) {
+						setCachedState(key, {
+							format: "v2",
+							count: migrated.entries.length,
+							lastHash: migrated.lastHash,
+							stat: st,
+						});
+					}
+				}
+			}
 			const full: UndoEntry = {
 				...entry,
-				seq: parsed.entries.length,
+				seq: state.count,
 				at: new Date().toISOString(),
 			};
-			const frame = frameFor(parsed.lastHash, full);
-			appendFrame(paths, frame);
+			const frame = frameFor(state.lastHash, full);
+			const postStat = appendFrame(paths, frame);
+			setCachedState(key, {
+				format: "v2",
+				count: state.count + 1,
+				lastHash: frame.hash,
+				stat: postStat,
+			});
 			return full;
 		},
 		list() {
-			return readParsedLog(cwd, sessionId).entries;
+			const parsed = readParsedLog(cwd, sessionId);
+			if (parsed.format === "v2") {
+				const st = statStamp(paths.path);
+				if (st) {
+					setCachedState(key, {
+						format: "v2",
+						count: parsed.entries.length,
+						lastHash: parsed.lastHash,
+						stat: st,
+					});
+				}
+			} else {
+				undoStateCache.delete(key);
+			}
+			return parsed.entries;
 		},
 		undo(nthMostRecent = 1) {
 			if (!Number.isInteger(nthMostRecent) || nthMostRecent < 1) {
@@ -354,10 +521,25 @@ export function createUndoLog(cwd: string, sessionId: string): UndoLog {
 			const remaining = parsed.entries.filter((_, itemIndex) => itemIndex !== index);
 			const rewritten = serializeV2(cwd, sessionId, remaining);
 			atomicRewrite(paths, rewritten.content);
+			if (remaining.length > 0) {
+				const st = statStamp(paths.path);
+				if (st) {
+					setCachedState(key, {
+						format: "v2",
+						count: remaining.length,
+						lastHash: rewritten.lastHash,
+						stat: st,
+					});
+				} else {
+					undoStateCache.delete(key);
+				}
+			} else {
+				undoStateCache.delete(key);
+			}
 			return target;
 		},
 		size() {
-			return readParsedLog(cwd, sessionId).entries.length;
+			return readUndoStateFast(cwd, sessionId, paths, key).count;
 		},
 	};
 }

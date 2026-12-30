@@ -18,14 +18,19 @@
 //     a valid Act from a corrupt tail (documented rule below).
 
 import {
-	appendFileSync,
 	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
+	fstatSync,
+	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -85,6 +90,75 @@ function snapshotPath(dir: string): string {
 	return join(dir, "act.json");
 }
 
+interface LogStatStamp {
+	dev: bigint;
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+interface CachedActState {
+	act: Act;
+	logStat: LogStatStamp;
+}
+
+const MAX_ACT_CACHE_ENTRIES = 256;
+const actStateCache = new Map<string, CachedActState>();
+
+function logStatStamp(path: string): LogStatStamp | null {
+	const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+	return {
+		dev: st.dev,
+		ino: st.ino,
+		size: st.size,
+		mtimeNs: st.mtimeNs,
+		ctimeNs: st.ctimeNs,
+	};
+}
+
+function logStatMatches(a: LogStatStamp, b: LogStatStamp): boolean {
+	return (
+		a.dev === b.dev &&
+		a.ino === b.ino &&
+		a.size === b.size &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs
+	);
+}
+
+function cloneAct(act: Act): Act {
+	return {
+		...act,
+		inputs: { ...act.inputs },
+		evidence: [...act.evidence],
+	};
+}
+
+function setActCache(dir: string, state: CachedActState): void {
+	if (actStateCache.has(dir)) {
+		actStateCache.delete(dir);
+	} else if (actStateCache.size >= MAX_ACT_CACHE_ENTRIES) {
+		const oldest = actStateCache.keys().next().value;
+		if (oldest !== undefined) actStateCache.delete(oldest);
+	}
+	actStateCache.set(dir, state);
+}
+
+function readSnapshotFast(dir: string, id: string): Act | null {
+	try {
+		const raw = readFileSync(snapshotPath(dir), "utf8");
+		const parsed = JSON.parse(raw) as Act;
+		if (!parsed || typeof parsed !== "object" || parsed.version !== ACT_VERSION || parsed.id !== id) {
+			return null;
+		}
+		return parsed;
+	} catch {
+		return null;
+	}
+}
+
 /** Atomic file replace: tmp write + rename (same convention as jsonl-store). */
 function atomicWrite(path: string, content: string): void {
 	const tmp = `${path}.tmp.${process.pid}`;
@@ -94,16 +168,34 @@ function atomicWrite(path: string, content: string): void {
 }
 
 /** Append ONE event line (O_APPEND is atomic on POSIX). Source of truth. */
-function appendEvent(dir: string, event: ActEvent): void {
-	appendFileSync(logPath(dir), `${JSON.stringify(event)}\n`, {
-		encoding: "utf8",
-		mode: 0o600,
-	});
+function appendEvent(dir: string, event: ActEvent): LogStatStamp {
+	const path = logPath(dir);
+	const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT;
+	const fd = openSync(path, flags, 0o600);
+	try {
+		const payload = Buffer.from(`${JSON.stringify(event)}\n`, "utf8");
+		let offset = 0;
+		while (offset < payload.length) {
+			const written = writeSync(fd, payload, offset, payload.length - offset);
+			if (written <= 0) throw new Error(`short write on ${path}`);
+			offset += written;
+		}
+		const st = fstatSync(fd, { bigint: true });
+		return {
+			dev: st.dev,
+			ino: st.ino,
+			size: st.size,
+			mtimeNs: st.mtimeNs,
+			ctimeNs: st.ctimeNs,
+		};
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /** Write the materialized snapshot atomically. Derivable from the log. */
 function writeSnapshot(dir: string, act: Act): void {
-	atomicWrite(snapshotPath(dir), `${JSON.stringify(act, null, 2)}\n`);
+	atomicWrite(snapshotPath(dir), `${JSON.stringify(act)}\n`);
 }
 
 /**
@@ -274,14 +366,38 @@ export class ActStore {
 		} catch {
 			return null; // no acts dir yet
 		}
-		let best: Act | null = null;
+		let bestId: string | null = null;
+		let bestCreatedAt = -Infinity;
+		const fallbackIds: string[] = [];
 		for (const id of ids) {
+			const dir = this.dirFor(id);
+			const snap = readSnapshotFast(dir, id);
+			if (snap) {
+				if (snap.sessionId !== sessionId) continue;
+				if (
+					bestId === null ||
+					snap.createdAt > bestCreatedAt ||
+					(snap.createdAt === bestCreatedAt && id > bestId)
+				) {
+					bestId = id;
+					bestCreatedAt = snap.createdAt;
+				}
+			} else {
+				fallbackIds.push(id);
+			}
+		}
+		let best: Act | null = null;
+		if (bestId !== null) {
+			try {
+				best = this.reopen(bestId);
+			} catch {
+				best = null;
+			}
+		}
+		for (const id of fallbackIds) {
 			try {
 				const act = this.reopen(id);
 				if (act.sessionId !== sessionId) continue;
-				// DETERMINISTIC ordering (M5): newest by createdAt, with a stable id
-				// tiebreak so two Acts created in the same millisecond resolve the same
-				// way on every machine regardless of readdir order.
 				if (
 					best === null ||
 					act.createdAt > best.createdAt ||
@@ -320,6 +436,8 @@ export class ActStore {
 		const children: Act[] = [];
 		for (const id of ids) {
 			try {
+				const snap = readSnapshotFast(this.dirFor(id), id);
+				if (snap && snap.parent !== parentId) continue;
 				const act = this.reopen(id);
 				if (act.parent === parentId) children.push(act);
 			} catch {
@@ -358,9 +476,10 @@ export class ActStore {
 				goal: input.goal,
 			},
 		};
-		appendEvent(dir, event);
+		const logStat = appendEvent(dir, event);
 		const act = rebuild([event]);
 		writeSnapshot(dir, act);
+		setActCache(dir, { act: cloneAct(act), logStat });
 		return act;
 	}
 
@@ -372,6 +491,13 @@ export class ActStore {
 	/** Reopen an Act from disk by replaying its log (crash-safe recovery). */
 	reopen(id: string): Act {
 		const dir = this.dirFor(id);
+		const logStat = logStatStamp(logPath(dir));
+		if (logStat) {
+			const cached = actStateCache.get(dir);
+			if (cached && cached.act.id === id && logStatMatches(cached.logStat, logStat) && existsSync(snapshotPath(dir))) {
+				return cloneAct(cached.act);
+			}
+		}
 		const events = readLog(dir);
 		if (events[0]!.actId !== id) {
 			throw new ActStoreError(`act log id mismatch: ${events[0]!.actId} != ${id}`);
@@ -379,6 +505,10 @@ export class ActStore {
 		const act = rebuild(events);
 		// Re-materialize the snapshot so a crash between append and snapshot is healed.
 		writeSnapshot(dir, act);
+		const postStat = logStatStamp(logPath(dir));
+		if (postStat) {
+			setActCache(dir, { act: cloneAct(act), logStat: postStat });
+		}
 		return act;
 	}
 
@@ -415,8 +545,18 @@ export class ActStore {
 	): Act {
 		const dir = this.dirFor(id);
 		return withDirLock(join(dir, ".commit.lock"), () => {
-			const events = readLog(dir);
-			const current = rebuild(events);
+			const logStat = logStatStamp(logPath(dir));
+			const cached = logStat ? actStateCache.get(dir) : undefined;
+			let current: Act;
+			if (cached && logStat && cached.act.id === id && logStatMatches(cached.logStat, logStat)) {
+				current = cloneAct(cached.act);
+			} else {
+				const events = readLog(dir);
+				if (events[0]!.actId !== id) {
+					throw new ActStoreError(`act log id mismatch: ${events[0]!.actId} != ${id}`);
+				}
+				current = rebuild(events);
+			}
 			if (expectedCursor !== undefined && current.cursor !== expectedCursor) {
 				throw new ActStaleError(expectedCursor, current.cursor);
 			}
@@ -431,9 +571,11 @@ export class ActStore {
 				at: Date.now(),
 				payload,
 			};
-			appendEvent(dir, event);
-			const next = rebuild([...events, event]);
+			const postStat = appendEvent(dir, event);
+			const next = cloneAct(current);
+			applyEvent(next, event);
 			writeSnapshot(dir, next);
+			setActCache(dir, { act: cloneAct(next), logStat: postStat });
 			return next;
 		});
 	}

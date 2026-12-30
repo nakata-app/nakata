@@ -337,3 +337,45 @@ test("GEN-008 clearGraph respects the same cross-process writer lock", async () 
 		clearGraph(options);
 	}
 });
+
+test("append fast-path, edge update deduplication, and dynamic valid_until expiry across cached recall", async () => {
+	const namespace = "cache-expiry-append";
+	const options = { homeDir: home, namespace };
+	try {
+		rememberGraph(
+			[
+				{ id: "a", label: "Alpha" },
+				{ id: "b", label: "Beta" },
+				{ id: "c", label: "Gamma" },
+			],
+			[{ from: "a", to: "b", relation: "causes", context: "initial", weight: 1 }],
+			options,
+		);
+		// Append fast path under cap
+		const soonExpiry = Date.now() + 40;
+		rememberGraph(
+			[],
+			[{ from: "b", to: "c", relation: "causes", context: "ephemeral", valid_until: soonExpiry }],
+			options,
+		);
+		// Update existing edge (must rewrite/dedupe rather than duplicate)
+		rememberGraph(
+			[],
+			[{ from: "a", to: "b", relation: "causes", context: "initial", weight: 4 }],
+			options,
+		);
+
+		const beforeExpiry = recallGraph({ views: ["semantic"], query: "ephemeral", limit: 10 }, options);
+		expect(beforeExpiry).toHaveLength(1);
+		const updatedEdge = recallGraph({ views: ["semantic"], query: "initial", limit: 10 }, options);
+		expect(updatedEdge).toHaveLength(1);
+		expect(updatedEdge[0]!.edge.weight).toBe(4);
+
+		// Wait past valid_until without any disk write: cached recall must still exclude expired edge
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		const afterExpiry = recallGraph({ views: ["semantic", "temporal"], query: "ephemeral", limit: 10 }, options);
+		expect(afterExpiry.some((hit) => hit.edge.context === "ephemeral")).toBe(false);
+	} finally {
+		clearGraph(options);
+	}
+});
