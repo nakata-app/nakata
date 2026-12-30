@@ -237,7 +237,9 @@ export interface CompletionEvent {
 	 * Undefined means the wire cannot express this distinction; the engine then
 	 * falls back to its stop-hook policy. Mirrors the Responses `end_turn` field. */
 	endTurn?: boolean;
-	usage?: TokenUsage;
+	/** Some providers report ordinary input separately from cache writes.
+	 * Both are already included in input. Only combine them for the CLI miss count. */
+	usage?: TokenUsage & { uncachedInput?: number };
 	status?: number;
 	retryable?: boolean;
 	retryAfterMs?: number;

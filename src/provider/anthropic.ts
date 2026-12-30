@@ -411,6 +411,7 @@ export class AnthropicProvider implements LLMProvider {
 			let usageOut = 0;
 			let usageCacheRead = 0;
 			let usageCacheCreate = 0;
+			let uncachedInput: number | undefined;
 			let sawDone = false;
 
 			try {
@@ -459,12 +460,16 @@ export class AnthropicProvider implements LLMProvider {
 										? u.cache_creation_input_tokens
 										: 0;
 								usageIn = base + usageCacheRead + usageCacheCreate;
+								if (typeof u?.cache_read_input_tokens === "number" ||
+									typeof u?.cache_creation_input_tokens === "number") {
+									uncachedInput = base;
+								}
 								// Cache-guard phase 2: a >5% and >2k drop in cache reads vs the
 								// previous call of this conversation is a confirmed cache break;
 								// logged to the ledger with its cause.
 								checkCacheBreak(
 									cacheGuardKey, usageCacheRead, usageCacheCreate,
-									request.isKeepalive, requestId, usageIn - usageCacheRead,
+									request.isKeepalive, requestId, usageCacheCreate + (uncachedInput ?? 0),
 								);
 								break;
 							}
@@ -603,7 +608,8 @@ export class AnthropicProvider implements LLMProvider {
 						input: usageIn,
 						output: usageOut,
 						cacheHit: usageCacheRead,
-						cacheMiss: usageIn - usageCacheRead,
+						cacheMiss: usageCacheCreate,
+						...(uncachedInput !== undefined ? { uncachedInput } : {}),
 					},
 				};
 			}

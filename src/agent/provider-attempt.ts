@@ -373,9 +373,8 @@ export async function* runProviderAttempt(opts: ProviderAttemptOptions): AsyncGe
 					if (ev.usage.cacheHit)
 						totalUsage.cacheHit =
 							(totalUsage.cacheHit ?? 0) + ev.usage.cacheHit;
-					if (ev.usage.cacheMiss)
-						totalUsage.cacheMiss =
-							(totalUsage.cacheMiss ?? 0) + ev.usage.cacheMiss;
+					const misses = (ev.usage.cacheMiss ?? 0) + (ev.usage.uncachedInput ?? 0);
+					if (misses) totalUsage.cacheMiss = (totalUsage.cacheMiss ?? 0) + misses;
 					lastInput = ev.usage.input;
 					yield {
 						type: "usage",

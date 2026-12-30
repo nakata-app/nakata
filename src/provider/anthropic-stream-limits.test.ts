@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { runAgent } from "../agent/engine.ts";
 import { AnthropicProvider } from "./anthropic.ts";
 import type { CompletionEvent, CompletionRequest } from "../types/core.ts";
 
@@ -96,9 +97,28 @@ test("uncached input and cache writes both count towards non-read tokens", async
 		{ type: "message_start", message: { usage: {
 			input_tokens: 150, cache_read_input_tokens: 800, cache_creation_input_tokens: 50,
 		} } },
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Summary ready." } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
 		{ type: "message_stop" },
 	));
-	expect(events.find(e => e.type === "done")?.usage).toMatchObject({ input: 1000, cacheHit: 800, cacheMiss: 200 });
+	expect(events.find(e => e.type === "done")?.usage).toMatchObject({
+		input: 1000, cacheHit: 800, cacheMiss: 50, uncachedInput: 150,
+	});
+	let done = false;
+	for await (const event of runAgent({
+		provider: new AnthropicProvider({ type: "anthropic", model: LEGACY_MODEL, apiKey: "local-test" }),
+		model: LEGACY_MODEL, systemPrompt: "Review", maxTokens: 512, tools: [],
+		messages: [{ type: "user", content: "Summarize." }], executeTool: async () => ({ content: "" }),
+	})) {
+		if (event.type === "error") throw Error(event.error);
+		if (event.type === "done") {
+			expect(event.usage).toMatchObject({ input: 1000, output: 5, cacheHit: 800, cacheMiss: 200 });
+			done = true;
+		}
+	}
+	expect(done).toBe(true);
 });
 
 test("provider keeps the previous user boundary across 24 parallel file reads", async () => {
