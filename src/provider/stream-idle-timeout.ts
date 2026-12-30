@@ -18,8 +18,20 @@ export function resolveStreamIdleTimeoutMs(
 }
 
 function makeAbortError(signal?: AbortSignal): Error {
+	// Mirror openai-http.ts: build a fresh AbortError instead of mutating the
+	// reason in place — DOMException.name is readonly in Bun, so stamping a
+	// DOMException("TimeoutError") reason would throw a TypeError.
 	const reason = signal?.reason;
-	return reason instanceof Error ? reason : Object.assign(new Error("Stream aborted"), { name: "AbortError" });
+	if (reason instanceof Error && reason.name === "AbortError") return reason;
+	const err = new Error(
+		reason instanceof Error
+			? reason.message
+			: typeof reason === "string" && reason
+				? reason
+				: "Stream aborted",
+	);
+	err.name = "AbortError";
+	return err;
 }
 
 function makeIdleTimeoutError(idleTimeoutMs: number): Error {

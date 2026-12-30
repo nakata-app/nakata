@@ -436,6 +436,34 @@ test("createIdleTimedReader allows slow active chunks and errors on true stall",
 	}
 });
 
+test("createIdleTimedReader stamps AbortError name on custom abort reasons", async () => {
+	// A watchdog aborts with a plain Error reason: without stamping, the
+	// reason's name stays "Error" and retryFieldsFromError would classify
+	// this deliberate abort as retryable.
+	const ac = new AbortController();
+	ac.abort(new Error("watchdog"));
+	const err = (await createIdleTimedReader(new ReadableStream({
+		start(c) {
+			c.close();
+		},
+	}).getReader(), 80, ac.signal).read().catch((e: unknown) => e)) as Error;
+	expect(err.name).toBe("AbortError");
+});
+
+test("createIdleTimedReader handles readonly-name DOMException abort reasons", async () => {
+	// DOMException.name is readonly in Bun: stamping it in place throws a
+	// TypeError. The copy-based makeAbortError must still classify it.
+	const ac = new AbortController();
+	ac.abort(new DOMException("timed out", "TimeoutError"));
+	const err = (await createIdleTimedReader(new ReadableStream({
+		start(c) {
+			c.close();
+		},
+	}).getReader(), 80, ac.signal).read().catch((e: unknown) => e)) as Error;
+	expect(err.name).toBe("AbortError");
+	expect(err.message).toBe("timed out");
+});
+
 test("surfaces mid-stream ECONNRESET socket drop cleanly without hanging", async () => {
 	const httpServer = createServer((_req, res) => {
 		res.writeHead(200, { "content-type": "text/event-stream" });
