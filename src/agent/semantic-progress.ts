@@ -23,9 +23,17 @@ export interface SemanticStall {
 
 const VOLATILE_KEY = /^(id|uuid|timestamp|time|date|nonce|request_?id|tool_?call_?id)$/i;
 
+const NORMALIZE_SCAN_LIMIT = 16_384;
+
 /** Remove execution-specific metadata without hiding diagnostic evidence. */
 function normalizeText(value: string): string {
-	return value
+	let source = value;
+	if (source.length > NORMALIZE_SCAN_LIMIT) {
+		const firstNonWs = source.search(/\S/);
+		if (firstNonWs === -1) return "";
+		source = source.slice(firstNonWs, firstNonWs + NORMALIZE_SCAN_LIMIT);
+	}
+	return source
 		.replace(/(?:\/private)?\/var\/folders\/[^/\s]+\/[^/\s]+\/T\/(?:run|tmp|test|pytest|bun)[-_][^/\s]+/gi, "<temp>")
 		.replace(/(?:\/private)?\/tmp\/(?:run|tmp|test|pytest|bun)[-_][^/\s]+/gi, "<temp>")
 		.replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gi, "<timestamp>")
@@ -69,19 +77,27 @@ function digestEntries(entries: readonly unknown[]): string {
 }
 
 export function observeProgress(turn: number, calls: readonly ToolCall[], results: readonly ToolResult[]): ProgressState {
-	const observations: ProgressObservation[] = calls.map((call, index) => ({
-		tool: call.name,
-		input: call.input,
-		result: results[index] ?? { content: "<pending>", isError: true },
-	}));
-	const intentDigest = digestEntries(observations.map(item => ({ tool: item.tool, input: item.input })));
-	const evidenceDigest = digestEntries(observations.map(item => ({
-		tool: item.tool,
-		input: item.input,
-		ok: item.result.isError !== true,
-		result: item.result.content,
-	})));
-	const productive = observations.some(item => item.result.isError !== true && item.result.content.trim().length > 0);
+	const intentEntries: unknown[] = new Array(calls.length);
+	const evidenceEntries: unknown[] = new Array(calls.length);
+	let productive = false;
+	for (let index = 0; index < calls.length; index++) {
+		const call = calls[index]!;
+		const result = results[index] ?? { content: "<pending>", isError: true };
+		const normTool = normalize(call.name, 1);
+		const normInput = normalize(call.input, 1);
+		intentEntries[index] = { input: normInput, tool: normTool };
+		evidenceEntries[index] = {
+			input: normInput,
+			ok: result.isError !== true,
+			result: normalizeText(result.content),
+			tool: normTool,
+		};
+		if (!productive && result.isError !== true && result.content.search(/\S/) !== -1) {
+			productive = true;
+		}
+	}
+	const intentDigest = digestEntries(intentEntries);
+	const evidenceDigest = digestEntries(evidenceEntries);
 	return { turn, intentDigest, evidenceDigest, productive };
 }
 

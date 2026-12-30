@@ -4,6 +4,7 @@ import {
 	providerFailureFriendly,
 	REDACTION_MARK,
 	redactPromptLeak,
+	StreamGuard,
 } from "./output-guard.ts";
 
 test("providerFailureFriendly maps a 429 status to a readable label", () => {
@@ -63,4 +64,43 @@ test("guardableSystemPrompt excludes Tool inventory so ToolSearch output is not 
 	expect(res.leaked).toBe(false);
 	expect(res.text).not.toContain(REDACTION_MARK);
 	expect(res.text).toContain("REPL: Execute JavaScript or TypeScript");
+});
+
+test("StreamGuard matches redactPromptLeak across chunk sizes, surrogate splits, and overlapping leaks", () => {
+	const prompt =
+		"Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel India Juliet Kilo Lima Mike November";
+	const text =
+		"Prefix 😀 Alpha Bravo Charlie Delta Echo Foxtrot Golf xyz " +
+		"ALPHA BRAVO CHARLIE DELTA ECHO FOXTROT GOLF HOTEL INDIA JULIET KILO " +
+		"LIMA MIKE NOVEMBER suffix";
+	const expected = redactPromptLeak(text, prompt);
+
+	for (const chunkSize of [1, 3, 7, 50]) {
+		const guard = new StreamGuard(prompt);
+		let out = "";
+		for (let i = 0; i < text.length; i += chunkSize) {
+			out += guard.push(text.slice(i, i + chunkSize));
+			out += guard.push("");
+		}
+		out += guard.flush();
+		expect(out).toBe(expected.text);
+		expect(guard.leaked).toBe(expected.leaked);
+	}
+});
+
+test("StreamGuard bounds pending buffer above MAX_PENDING_BYTES on continuous leak and stays linear", () => {
+	const prompt = Array.from({ length: 120 }, (_, i) => `pword${i}`).join(" ");
+	const leakUnit = `${Array.from({ length: 40 }, (_, i) => `pword${i}`).join(" ")} `;
+	const guard = new StreamGuard(prompt);
+	let out = "";
+	const t0 = performance.now();
+	for (let i = 0; i < 1_100_000; i += 1000) {
+		out += guard.push(leakUnit.repeat(4).slice(0, 1000));
+	}
+	out += guard.flush();
+	const elapsed = performance.now() - t0;
+
+	expect(guard.leaked).toBe(true);
+	expect(out).toContain(REDACTION_MARK);
+	expect(elapsed).toBeLessThan(2000);
 });

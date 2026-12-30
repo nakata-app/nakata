@@ -92,6 +92,29 @@ export interface QueryDoneInput {
 	intraRunCompacted?: boolean;
 }
 
+/** Guard `event.messages` at turn end while skipping historical non-assistant records already persisted in prior turns. */
+function guardEventMessages(
+	messages: ConversationMessage[],
+	priorMessages: readonly ConversationMessage[] | undefined,
+	guardValue: (value: unknown) => unknown,
+): ConversationMessage[] {
+	if (messages.length === 0) return messages;
+	const historical = priorMessages && priorMessages.length > 0 ? new Set(priorMessages) : null;
+	let copy: ConversationMessage[] | null = null;
+	for (let i = 0; i < messages.length; i++) {
+		const msg = messages[i]!;
+		if (historical !== null && historical.has(msg) && msg.type !== "assistant") {
+			continue;
+		}
+		const guarded = guardValue(msg) as ConversationMessage;
+		if (guarded !== msg) {
+			if (!copy) copy = messages.slice();
+			copy[i] = guarded;
+		}
+	}
+	return copy ?? messages;
+}
+
 export async function* handleQueryDone(input: QueryDoneInput): AsyncGenerator<EngineEvent, void> {
 	const { event, opts, turn, accumulatedText, accumulatedThinking, pendingToolCalls, guardedPrompt, drainGreetingFilter, guardPersisted, guardValue, guardedToolCalls, turnStart, gitBaseline, actMirror, evolutionObserver, finishEpisode, injection, originalUserText, retrievedMemoryIdsForFeedback, intraRunCompacted } = input;
 	// StreamGuard may be holding the last <= 7 words. Flush before constructing
@@ -112,9 +135,7 @@ export async function* handleQueryDone(input: QueryDoneInput): AsyncGenerator<En
 		servingProvider?: typeof opts.provider.type;
 	};
 	if (event.messages) {
-		event.messages = guardValue(
-			event.messages,
-		) as ConversationMessage[];
+		event.messages = guardEventMessages(event.messages, opts.messages, guardValue);
 	}
 	// Persist the final assistant turn (a text-only last turn ends with
 	// 'done', not turn_done). Skip if already persisted this turn.
@@ -401,7 +422,9 @@ export async function* handleQueryError(input: QueryErrorInput): AsyncGenerator<
 	const billedModel = serving.servingModel ?? opts.model;
 	const billedProvider = serving.servingProvider ?? opts.provider.type;
 	if (event.error) event.error = guardError(event.error, event.providerFailure);
-	if (event.messages) event.messages = guardValue(event.messages) as ConversationMessage[];
+	if (event.messages) {
+		event.messages = guardEventMessages(event.messages, opts.messages, guardValue);
+	}
 	// An interrupted answer is still transcript data. Persist partial
 	// prose before clearing it; never turn it into a completed answer or
 	// persist unexecuted tool calls as successful work.

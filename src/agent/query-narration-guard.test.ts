@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import type { ToolCall } from "../types/core.ts";
+import type { ConversationMessage, ToolCall } from "../types/core.ts";
 import { StreamingText } from "../utils/streaming-text.ts";
 import { ACTIVITY_NARRATION_MAX_CHARS } from "./activity.ts";
-import { StreamGuard } from "./output-guard.ts";
-import type { QueryTurnState } from "./query-finalize.ts";
+import { REDACTION_MARK, StreamGuard } from "./output-guard.ts";
+import { handleQueryDone, handleQueryError, type QueryTurnState } from "./query-finalize.ts";
 import { createQueryStreamGuard, toolCallPreviewArg } from "./query-narration-guard.ts";
+import { SECRET_MARK } from "./secret-guard.ts";
 
 function makeGuard(guardedPrompt = "") {
 	const accumulatedText = new StreamingText();
@@ -88,5 +89,134 @@ describe("query-narration-guard", () => {
 		expect(
 			toolCallPreviewArg({ id: "2", name: "Read", input: { path: "README.md" } }),
 		).toBe("README.md");
+	});
+
+	test("guardValue preserves identity on clean objects and detects in-place mutation or prompt changes", () => {
+		const { guard } = makeGuard("alpha beta gamma delta epsilon zeta eta theta");
+		const msg: ConversationMessage = { type: "assistant", content: "Clean reply." };
+		const first = guard.guardValue(msg);
+		expect(first).toBe(msg);
+		const second = guard.guardValue(msg);
+		expect(second).toBe(msg);
+
+		// In-place mutation must invalidate cached clean status.
+		msg.content = "Secret sk-proj-" + "A".repeat(32);
+		const afterMutation = guard.guardValue(msg) as ConversationMessage;
+		expect(afterMutation).not.toBe(msg);
+		expect(afterMutation.content).toContain(SECRET_MARK);
+
+		// Different guardedPrompt must re-evaluate cached clean object.
+		const otherGuard = createQueryStreamGuard({
+			guardedPrompt: "one two three four five six seven eight",
+			renderedCorrectionContext: "",
+			turn: {
+				streamGuard: new StreamGuard("one two three four five six seven eight"),
+				assistantPersistedThisTurn: false,
+				completedAssistantTextForMemory: "",
+			},
+			accumulatedText: new StreamingText(),
+		});
+		const cleanForFirst: ConversationMessage = {
+			type: "assistant",
+			content: "one two three four five six seven eight",
+		};
+		expect(guard.guardValue(cleanForFirst)).toBe(cleanForFirst);
+		const leakedForOther = otherGuard.guardValue(cleanForFirst) as ConversationMessage;
+		expect(leakedForOther.content).toBe(REDACTION_MARK);
+	});
+
+	test("handleQueryDone and handleQueryError skip historical non-assistant tool_results while guarding current-turn messages", async () => {
+		const prompt = "one two three four five six seven eight";
+		const secret = `sk-proj-${"B".repeat(32)}`;
+		const historicalTool: ConversationMessage = {
+			type: "tool_result",
+			toolCallId: "t-old",
+			toolName: "Read",
+			content: "historical payload",
+		};
+		const currentTool: ConversationMessage = {
+			type: "tool_result",
+			toolCallId: "t-new",
+			toolName: "Read",
+			content: `leaked key ${secret}`,
+		};
+		const currentAssistant: ConversationMessage = {
+			type: "assistant",
+			content: "one two three four five six seven eight",
+		};
+
+		const { guard, turn, accumulatedText } = makeGuard(prompt);
+		const doneEvent = {
+			type: "done" as const,
+			stopReason: "end_turn" as const,
+			messages: [historicalTool, currentTool, currentAssistant],
+		};
+		for await (const _ of handleQueryDone({
+			event: doneEvent,
+			opts: {
+				provider: { type: "openai", model: "m" } as never,
+				model: "m",
+				systemPrompt: prompt,
+				maxTokens: 256,
+				tools: [],
+				executeTool: async () => ({ content: "" }),
+				messages: [historicalTool],
+			},
+			turn,
+			accumulatedText,
+			accumulatedThinking: new StreamingText(),
+			pendingToolCalls: [],
+			guardedPrompt: prompt,
+			drainGreetingFilter: guard.drainGreetingFilter,
+			guardPersisted: guard.guardPersisted,
+			guardValue: guard.guardValue,
+			guardedToolCalls: () => [],
+			turnStart: performance.now(),
+			gitBaseline: null,
+			actMirror: null,
+			evolutionObserver: null,
+			finishEpisode: async () => {},
+			injection: { flagged: false },
+			originalUserText: undefined,
+			retrievedMemoryIdsForFeedback: [],
+		})) {
+			// consume
+		}
+		expect(doneEvent.messages[0]).toBe(historicalTool);
+		expect((doneEvent.messages[1] as { content: string }).content).toContain(SECRET_MARK);
+		expect((doneEvent.messages[2] as { content: string }).content).toBe(REDACTION_MARK);
+
+		const errorEvent = {
+			type: "error" as const,
+			error: "failed",
+			messages: [historicalTool, currentTool],
+		};
+		for await (const _ of handleQueryError({
+			event: errorEvent,
+			opts: {
+				provider: { type: "openai", model: "m" } as never,
+				model: "m",
+				systemPrompt: prompt,
+				maxTokens: 256,
+				tools: [],
+				executeTool: async () => ({ content: "" }),
+				messages: [historicalTool],
+			},
+			turn,
+			accumulatedText,
+			accumulatedThinking: new StreamingText(),
+			pendingToolCalls: [],
+			guardedPrompt: prompt,
+			drainGreetingFilter: guard.drainGreetingFilter,
+			guardPersisted: guard.guardPersisted,
+			guardValue: guard.guardValue,
+			guardError: guard.guardError,
+			evolutionObserver: null,
+			finishEpisode: async () => {},
+		})) {
+			// consume
+		}
+		expect(errorEvent.messages[0]).toBe(historicalTool);
+		expect((errorEvent.messages[1] as { content: string }).content).toContain(SECRET_MARK);
 	});
 });
