@@ -6,12 +6,12 @@ import { diffLines } from "diff";
 import { sentenceIsComplete } from "../../agent/activity.ts";
 import type { EngineEvent } from "../../agent/engine.ts";
 import { userRequestText } from "../../agent/user-request.ts";
-import { backgroundLabelFor } from "../../tools/bg-process.ts";
 import {
 	compactPromptText,
 	formatCountdown,
 	shortScheduleCadence,
 } from "../../tasks/schedule-summary.ts";
+import { backgroundLabelFor } from "../../tools/bg-process.ts";
 import type { ConversationMessage } from "../../types/core.ts";
 import type { DisplayMessage, TurnTool } from "./types.ts";
 

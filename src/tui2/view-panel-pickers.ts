@@ -1,8 +1,8 @@
 // Modal pickers & overlays: theme, model, effort, skill, wire peer,
 // and reverse search.
 
-import { detectProviderType, modelCatalogDisplayName, resolveProviderConfig } from "../provider/index.ts";
 import { modelCacheQuote } from "../provider/custom-providers.ts";
+import { detectProviderType, modelCatalogDisplayName, resolveProviderConfig } from "../provider/index.ts";
 import { modelSupportsVision } from "../provider/vision.ts";
 import { ANIMATION_TICK_MS } from "./shared/animation-clock.ts";
 import { paint, paintBold, RESET } from "./shared/paint.ts";
