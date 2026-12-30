@@ -655,7 +655,7 @@ function loadSessionMetaFast(metaFilePath: string): SessionMeta {
 		localMetaCache.delete(metaFilePath);
 		return {};
 	}
-	const stamp = `${st.mtimeMs}:${st.size}`;
+	const stamp = `${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
 	const cached = localMetaCache.get(metaFilePath);
 	if (cached !== undefined && cached.stamp === stamp) {
 		return cached.meta;
@@ -691,19 +691,28 @@ const MAX_PROJECT_INDEX_CACHE = 32;
 interface IndexedSessionRecord {
 	id: string;
 	mtimeMs: number;
+	ctimeMs?: number;
+	size?: number;
+	ino?: number;
 	createdAt?: number;
 	seq?: number;
 	title?: string;
 	closedAt?: number;
 	archivedAt?: number;
 	hasMeta?: boolean;
+	metaMtimeMs?: number;
+	metaCtimeMs?: number;
+	metaSize?: number;
+	metaIno?: number;
 	firstUserLine?: string;
 	firstUserLineMtimeMs?: number;
 }
 
 interface ProjectIndexState {
 	dirMtimeMs: number;
+	dirCtimeMs: number;
 	indexFileMtimeMs: number;
+	checkedAt: number;
 	entries: Map<string, IndexedSessionRecord>;
 	sortedRecent?: IndexedSessionRecord[];
 }
@@ -734,16 +743,42 @@ function readSessionRecordFromDisk(
 	const mtimeMs = Math.floor(st.mtimeMs);
 	const birth = Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : st.ctimeMs;
 	const createdAt = Math.floor(birth || st.mtimeMs);
-	const meta = hasMetaFile ? loadSessionMetaFast(join(dir, `${id}.meta.json`)) : {};
+	let meta: SessionMeta = {};
+	let metaMtimeMs: number | undefined;
+	let metaCtimeMs: number | undefined;
+	let metaSize: number | undefined;
+	let metaIno: number | undefined;
+	if (hasMetaFile) {
+		const metaPath = join(dir, `${id}.meta.json`);
+		try {
+			const mst = lstatSync(metaPath);
+			if (!mst.isSymbolicLink() && mst.isFile() && mst.size <= MAX_LOCAL_META_BYTES) {
+				metaMtimeMs = mst.mtimeMs;
+				metaCtimeMs = mst.ctimeMs;
+				metaSize = mst.size;
+				metaIno = mst.ino;
+				meta = loadSessionMetaFast(metaPath);
+			}
+		} catch {
+			/* ignore */
+		}
+	}
 	return {
 		id,
 		mtimeMs,
+		ctimeMs: st.ctimeMs,
+		size: st.size,
+		ino: st.ino,
 		createdAt: meta.createdAt ?? createdAt,
 		seq: meta.seq,
 		title: meta.title,
 		closedAt: meta.closedAt,
 		archivedAt: meta.archivedAt,
 		hasMeta: hasMetaFile,
+		metaMtimeMs,
+		metaCtimeMs,
+		metaSize,
+		metaIno,
 	};
 }
 
@@ -775,19 +810,28 @@ function loadSessionsIndexFromDisk(dir: string): ProjectIndexState | undefined {
 			entries.set(rec.id, {
 				id: rec.id,
 				mtimeMs: rec.mtimeMs,
+				ctimeMs: typeof rec.ctimeMs === "number" && Number.isFinite(rec.ctimeMs) ? rec.ctimeMs : undefined,
+				size: nonNegInt(rec.size),
+				ino: nonNegInt(rec.ino),
 				createdAt: nonNegInt(rec.createdAt),
 				seq: Number.isSafeInteger(rec.seq) && (rec.seq as number) > 0 ? rec.seq : undefined,
 				title: typeof rec.title === "string" ? rec.title.slice(0, 80) : undefined,
 				closedAt: nonNegInt(rec.closedAt),
 				archivedAt: nonNegInt(rec.archivedAt),
 				hasMeta: typeof rec.hasMeta === "boolean" ? rec.hasMeta : undefined,
+				metaMtimeMs: typeof rec.metaMtimeMs === "number" && Number.isFinite(rec.metaMtimeMs) ? rec.metaMtimeMs : undefined,
+				metaCtimeMs: typeof rec.metaCtimeMs === "number" && Number.isFinite(rec.metaCtimeMs) ? rec.metaCtimeMs : undefined,
+				metaSize: nonNegInt(rec.metaSize),
+				metaIno: nonNegInt(rec.metaIno),
 				firstUserLine: typeof rec.firstUserLine === "string" ? rec.firstUserLine : undefined,
 				firstUserLineMtimeMs: nonNegInt(rec.firstUserLineMtimeMs),
 			});
 		}
 		return {
 			dirMtimeMs: -1,
+			dirCtimeMs: -1,
 			indexFileMtimeMs: st.mtimeMs,
+			checkedAt: Date.now(),
 			entries,
 		};
 	} catch {
@@ -831,7 +875,12 @@ function onSessionCreatedOrUpdated(dir: string, id: string): void {
 		if (state.entries.size > SMALL_PROJECT_LIVE_THRESHOLD) {
 			state.indexFileMtimeMs = writeSessionsIndexToDisk(dir, state.entries);
 		}
-		try { state.dirMtimeMs = statSync(dir).mtimeMs; } catch { /* ignore */ }
+		try {
+			const ds = statSync(dir);
+			state.dirMtimeMs = ds.mtimeMs;
+			state.dirCtimeMs = ds.ctimeMs;
+			state.checkedAt = Date.now();
+		} catch { /* ignore */ }
 		return;
 	}
 	if (existsSync(join(dir, SESSIONS_INDEX_FILE))) {
@@ -842,7 +891,12 @@ function onSessionCreatedOrUpdated(dir: string, id: string): void {
 			if (disk.entries.size > SMALL_PROJECT_LIVE_THRESHOLD) {
 				disk.indexFileMtimeMs = writeSessionsIndexToDisk(dir, disk.entries);
 			}
-			try { disk.dirMtimeMs = statSync(dir).mtimeMs; } catch { /* ignore */ }
+			try {
+				const ds = statSync(dir);
+				disk.dirMtimeMs = ds.mtimeMs;
+				disk.dirCtimeMs = ds.ctimeMs;
+				disk.checkedAt = Date.now();
+			} catch { /* ignore */ }
 			setProjectIndexCache(dir, disk);
 		}
 	}
@@ -867,7 +921,11 @@ function onSessionAppended(filePath: string): void {
 	const rec = state.entries.get(id);
 	if (rec) {
 		try {
-			rec.mtimeMs = Math.floor(statSync(filePath).mtimeMs);
+			const st = statSync(filePath);
+			rec.mtimeMs = Math.floor(st.mtimeMs);
+			rec.ctimeMs = st.ctimeMs;
+			rec.size = st.size;
+			rec.ino = st.ino;
 		} catch {
 			rec.mtimeMs = Date.now();
 		}
@@ -885,7 +943,12 @@ function onSessionDeleted(dir: string, id: string): void {
 		} else {
 			try { rmSync(join(dir, SESSIONS_INDEX_FILE), { force: true }); } catch { /* ignore */ }
 		}
-		try { state.dirMtimeMs = statSync(dir).mtimeMs; } catch { /* ignore */ }
+		try {
+			const ds = statSync(dir);
+			state.dirMtimeMs = ds.mtimeMs;
+			state.dirCtimeMs = ds.ctimeMs;
+			state.checkedAt = Date.now();
+		} catch { /* ignore */ }
 		return;
 	}
 	if (existsSync(join(dir, SESSIONS_INDEX_FILE))) {
@@ -897,7 +960,12 @@ function onSessionDeleted(dir: string, id: string): void {
 			} else {
 				try { rmSync(join(dir, SESSIONS_INDEX_FILE), { force: true }); } catch { /* ignore */ }
 			}
-			try { disk.dirMtimeMs = statSync(dir).mtimeMs; } catch { /* ignore */ }
+			try {
+				const ds = statSync(dir);
+				disk.dirMtimeMs = ds.mtimeMs;
+				disk.dirCtimeMs = ds.ctimeMs;
+				disk.checkedAt = Date.now();
+			} catch { /* ignore */ }
 			setProjectIndexCache(dir, disk);
 		}
 	}
@@ -968,9 +1036,17 @@ function compareRecentRecords(a: IndexedSessionRecord, b: IndexedSessionRecord):
 function loadOrReconcileProjectEntries(
 	dir: string,
 	dirMtimeMs: number,
+	dirCtimeMs: number,
+	refreshAllStats: boolean,
 ): { entries: Map<string, IndexedSessionRecord>; state?: ProjectIndexState } {
 	const mem = projectIndexCache.get(dir);
-	if (mem && mem.entries.size > SMALL_PROJECT_LIVE_THRESHOLD && mem.dirMtimeMs === dirMtimeMs) {
+	if (
+		!refreshAllStats &&
+		mem &&
+		mem.entries.size > SMALL_PROJECT_LIVE_THRESHOLD &&
+		mem.dirMtimeMs === dirMtimeMs &&
+		mem.dirCtimeMs === dirCtimeMs
+	) {
 		return { entries: mem.entries, state: mem };
 	}
 
@@ -993,6 +1069,7 @@ function loadOrReconcileProjectEntries(
 
 		let added = 0;
 		let removed = 0;
+		let updated = false;
 		for (const id of base.entries.keys()) {
 			if (!currentIds.has(id)) {
 				base.entries.delete(id);
@@ -1007,41 +1084,92 @@ function loadOrReconcileProjectEntries(
 			}
 		}
 
-		// If the disk index was just loaded and directory mtime is within the atomic
-		// rename window of writing .sessions-index.json itself with no added/removed
-		// files, no external rename/create/delete happened after the index write.
 		const externalDirChange = disk
 			? dirMtimeMs > disk.indexFileMtimeMs + 5
-			: dirMtimeMs !== base.dirMtimeMs;
+			: dirMtimeMs !== base.dirMtimeMs || dirCtimeMs !== base.dirCtimeMs;
 
-		if (externalDirChange && added === 0 && removed === 0) {
-			// An existing .meta.json or .jsonl was replaced/renamed externally.
+		if (externalDirChange || refreshAllStats) {
 			for (const [id, rec] of base.entries) {
+				try {
+					const st = statSync(join(dir, `${id}.jsonl`));
+					const m = Math.floor(st.mtimeMs);
+					if (
+						rec.mtimeMs !== m ||
+						rec.ctimeMs !== st.ctimeMs ||
+						rec.size !== st.size ||
+						rec.ino !== st.ino
+					) {
+						rec.mtimeMs = m;
+						rec.ctimeMs = st.ctimeMs;
+						rec.size = st.size;
+						rec.ino = st.ino;
+						updated = true;
+					}
+				} catch {
+					/* ignore */
+				}
 				const hasMeta = metaIds.has(id);
-				if (hasMeta || rec.hasMeta) {
-					const meta = hasMeta ? loadSessionMetaFast(join(dir, `${id}.meta.json`)) : {};
-					rec.seq = meta.seq;
-					rec.title = meta.title;
-					rec.closedAt = meta.closedAt;
-					rec.archivedAt = meta.archivedAt;
-					if (meta.createdAt !== undefined) rec.createdAt = meta.createdAt;
-					rec.hasMeta = hasMeta;
+				if (hasMeta) {
+					const metaPath = join(dir, `${id}.meta.json`);
+					try {
+						const mst = lstatSync(metaPath);
+						if (!mst.isSymbolicLink() && mst.isFile() && mst.size <= MAX_LOCAL_META_BYTES) {
+							if (
+								!rec.hasMeta ||
+								rec.metaMtimeMs !== mst.mtimeMs ||
+								rec.metaCtimeMs !== mst.ctimeMs ||
+								rec.metaSize !== mst.size ||
+								rec.metaIno !== mst.ino
+							) {
+								const meta = loadSessionMetaFast(metaPath);
+								rec.seq = meta.seq;
+								rec.title = meta.title;
+								rec.closedAt = meta.closedAt;
+								rec.archivedAt = meta.archivedAt;
+								if (meta.createdAt !== undefined) rec.createdAt = meta.createdAt;
+								rec.hasMeta = true;
+								rec.metaMtimeMs = mst.mtimeMs;
+								rec.metaCtimeMs = mst.ctimeMs;
+								rec.metaSize = mst.size;
+								rec.metaIno = mst.ino;
+								updated = true;
+							}
+						}
+					} catch {
+						/* ignore */
+					}
+				} else if (rec.hasMeta) {
+					rec.seq = undefined;
+					rec.title = undefined;
+					rec.closedAt = undefined;
+					rec.archivedAt = undefined;
+					rec.hasMeta = false;
+					rec.metaMtimeMs = undefined;
+					rec.metaCtimeMs = undefined;
+					rec.metaSize = undefined;
+					rec.metaIno = undefined;
+					updated = true;
 				}
 			}
 		}
 
 		let indexFileMtimeMs = base.indexFileMtimeMs;
-		const dirty = added > 0 || removed > 0 || externalDirChange;
-		if (dirty) {
-			if (base.entries.size > SMALL_PROJECT_LIVE_THRESHOLD) {
-				indexFileMtimeMs = writeSessionsIndexToDisk(dir, base.entries);
-			}
+		const dirty = added > 0 || removed > 0 || updated || externalDirChange;
+		if (dirty && base.entries.size > SMALL_PROJECT_LIVE_THRESHOLD) {
+			indexFileMtimeMs = writeSessionsIndexToDisk(dir, base.entries);
 		}
 		let finalDirMtime = dirMtimeMs;
-		try { finalDirMtime = statSync(dir).mtimeMs; } catch { /* ignore */ }
+		let finalDirCtime = dirCtimeMs;
+		try {
+			const ds = statSync(dir);
+			finalDirMtime = ds.mtimeMs;
+			finalDirCtime = ds.ctimeMs;
+		} catch { /* ignore */ }
 		const nextState: ProjectIndexState = {
 			dirMtimeMs: finalDirMtime,
+			dirCtimeMs: finalDirCtime,
 			indexFileMtimeMs,
+			checkedAt: Date.now(),
 			entries: base.entries,
 			sortedRecent: dirty ? undefined : base.sortedRecent,
 		};
@@ -1054,10 +1182,17 @@ function loadOrReconcileProjectEntries(
 	if (entries.size > SMALL_PROJECT_LIVE_THRESHOLD) {
 		const indexFileMtimeMs = writeSessionsIndexToDisk(dir, entries);
 		let finalDirMtime = dirMtimeMs;
-		try { finalDirMtime = statSync(dir).mtimeMs; } catch { /* ignore */ }
+		let finalDirCtime = dirCtimeMs;
+		try {
+			const ds = statSync(dir);
+			finalDirMtime = ds.mtimeMs;
+			finalDirCtime = ds.ctimeMs;
+		} catch { /* ignore */ }
 		const nextState: ProjectIndexState = {
 			dirMtimeMs: finalDirMtime,
+			dirCtimeMs: finalDirCtime,
 			indexFileMtimeMs,
+			checkedAt: Date.now(),
 			entries,
 		};
 		setProjectIndexCache(dir, nextState);
@@ -1083,18 +1218,22 @@ export function listSessions(
 		return [];
 	}
 
+	const countHint =
+		options.limit === undefined || !Number.isFinite(options.limit)
+			? Number.POSITIVE_INFINITY
+			: Math.max(0, Math.floor(options.limit));
+	if (countHint === 0) return [];
+
+	const refreshAllStats = countHint > 32;
 	let loaded: { entries: Map<string, IndexedSessionRecord>; state?: ProjectIndexState };
 	try {
-		loaded = loadOrReconcileProjectEntries(dir, dirStat.mtimeMs);
+		loaded = loadOrReconcileProjectEntries(dir, dirStat.mtimeMs, dirStat.ctimeMs, refreshAllStats);
 	} catch {
 		return [];
 	}
 	const { entries: records, state } = loaded;
 
-	const count =
-		options.limit === undefined || !Number.isFinite(options.limit)
-			? records.size
-			: Math.max(0, Math.floor(options.limit));
+	const count = Math.min(records.size, countHint);
 	if (count === 0) return [];
 
 	const sortEntries = (list: SessionListEntry[]) => {
@@ -1151,22 +1290,69 @@ export function listSessions(
 		selected = entries.slice(0, count);
 	}
 
-	// For large indexed directories, refresh live mtimeMs on the selected top
-	// rows so recent appends remain exact without statting all 2,000+ files.
+	// For large indexed directories, refresh live (ino, ctimeMs, mtimeMs, size)
+	// on the selected top rows so recent appends or in-place touches remain
+	// exact without statting all 2,000+ files.
 	if (records.size > SMALL_PROJECT_LIVE_THRESHOLD && selected.length > 0 && selected.length <= 32) {
-		let mtimeChanged = false;
+		let entryChanged = false;
 		for (const entry of selected) {
+			const rec = records.get(entry.id);
 			try {
-				const m = Math.floor(statSync(entry.path).mtimeMs);
-				if (m !== entry.mtimeMs) {
+				const st = statSync(entry.path);
+				const m = Math.floor(st.mtimeMs);
+				if (
+					!rec ||
+					m !== entry.mtimeMs ||
+					rec.ctimeMs !== st.ctimeMs ||
+					rec.size !== st.size ||
+					rec.ino !== st.ino
+				) {
 					entry.mtimeMs = m;
-					const rec = records.get(entry.id);
-					if (rec) rec.mtimeMs = m;
-					mtimeChanged = true;
+					if (rec) {
+						rec.mtimeMs = m;
+						rec.ctimeMs = st.ctimeMs;
+						rec.size = st.size;
+						rec.ino = st.ino;
+						rec.firstUserLine = undefined;
+						rec.firstUserLineMtimeMs = undefined;
+					}
+					entryChanged = true;
 				}
 			} catch { /* ignore */ }
+			if (rec?.hasMeta) {
+				const metaPath = join(dir, `${entry.id}.meta.json`);
+				try {
+					const mst = lstatSync(metaPath);
+					if (
+						!mst.isSymbolicLink() &&
+						mst.isFile() &&
+						mst.size <= MAX_LOCAL_META_BYTES &&
+						(rec.metaMtimeMs !== mst.mtimeMs ||
+							rec.metaCtimeMs !== mst.ctimeMs ||
+							rec.metaSize !== mst.size ||
+							rec.metaIno !== mst.ino)
+					) {
+						const meta = loadSessionMetaFast(metaPath);
+						entry.seq = meta.seq;
+						entry.title = meta.title;
+						entry.closedAt = meta.closedAt;
+						entry.archivedAt = meta.archivedAt;
+						if (meta.createdAt !== undefined) entry.createdAt = meta.createdAt;
+						rec.seq = meta.seq;
+						rec.title = meta.title;
+						rec.closedAt = meta.closedAt;
+						rec.archivedAt = meta.archivedAt;
+						if (meta.createdAt !== undefined) rec.createdAt = meta.createdAt;
+						rec.metaMtimeMs = mst.mtimeMs;
+						rec.metaCtimeMs = mst.ctimeMs;
+						rec.metaSize = mst.size;
+						rec.metaIno = mst.ino;
+						entryChanged = true;
+					}
+				} catch { /* ignore */ }
+			}
 		}
-		if (mtimeChanged) {
+		if (entryChanged) {
 			if (state) state.sortedRecent = undefined;
 			sortEntries(selected);
 		}
@@ -1207,6 +1393,7 @@ interface TranscriptIndex {
 	ino: number;
 	size: number;
 	mtimeMs: number;
+	ctimeMs: number;
 	total: number;
 	checkpoints: number[];
 	lastCompleteOffset: number;
@@ -1246,6 +1433,7 @@ function loadTranscriptSidecar(path: string): TranscriptIndex | undefined {
 			ino?: unknown;
 			size?: unknown;
 			mtimeMs?: unknown;
+			ctimeMs?: unknown;
 			total?: unknown;
 			checkpoints?: unknown;
 			lastCompleteOffset?: unknown;
@@ -1257,6 +1445,7 @@ function loadTranscriptSidecar(path: string): TranscriptIndex | undefined {
 			typeof parsed.ino !== "number" ||
 			typeof parsed.size !== "number" ||
 			typeof parsed.mtimeMs !== "number" ||
+			typeof parsed.ctimeMs !== "number" ||
 			typeof parsed.total !== "number" ||
 			typeof parsed.lastCompleteOffset !== "number" ||
 			!Array.isArray(parsed.checkpoints)
@@ -1280,6 +1469,7 @@ function loadTranscriptSidecar(path: string): TranscriptIndex | undefined {
 			ino: parsed.ino,
 			size: parsed.size,
 			mtimeMs: parsed.mtimeMs,
+			ctimeMs: parsed.ctimeMs,
 			total: parsed.total,
 			checkpoints,
 			lastCompleteOffset: parsed.lastCompleteOffset,
@@ -1305,22 +1495,9 @@ function saveTranscriptSidecar(path: string, idx: TranscriptIndex): void {
 	}
 }
 
-const TYPE_NEEDLE = Buffer.from('"type"');
-const TIMESTAMP_NEEDLE = Buffer.from('"timestamp"');
-const FAST_SCAN_MIN_BYTES = 256 * 1024;
-
-function isValidPersistedLine(buf: Buffer, strictJson: boolean): boolean {
+function isValidPersistedLine(buf: Buffer): boolean {
 	if (buf.length > SESSION_TAIL_MAX_LINE_BYTES) return false;
-	if (strictJson) return persistedMessageFromLine(buf) !== undefined;
-	let s = 0;
-	let e = buf.length;
-	while (s < e && (buf[s] === 0x20 || buf[s] === 0x09 || buf[s] === 0x0d)) s++;
-	while (e > s && (buf[e - 1] === 0x20 || buf[e - 1] === 0x09 || buf[e - 1] === 0x0d)) e--;
-	if (e <= s || buf[s] !== 0x7b || buf[e - 1] !== 0x7d) return false;
-	const typeIdx = buf.indexOf(TYPE_NEEDLE, s);
-	if (typeIdx === -1 || typeIdx >= e) return false;
-	const tsIdx = buf.indexOf(TIMESTAMP_NEEDLE, s);
-	return tsIdx !== -1 && tsIdx < e;
+	return persistedMessageFromLine(buf) !== undefined;
 }
 
 function scanTranscriptIndexFrom(
@@ -1328,7 +1505,6 @@ function scanTranscriptIndexFrom(
 	st: Stats,
 	base?: TranscriptIndex,
 ): TranscriptIndex {
-	const strictJson = st.size < FAST_SCAN_MIN_BYTES;
 	const fd = openSync(path, "r");
 	const checkpoints = base ? [...base.checkpoints] : [];
 	let count = base ? base.total : 0;
@@ -1351,7 +1527,7 @@ function scanTranscriptIndexFrom(
 				const nl = buf.indexOf(0x0a, pos);
 				if (nl === -1) break;
 				const lineBuf = buf.subarray(pos, nl);
-				if (isValidPersistedLine(lineBuf, strictJson)) {
+				if (isValidPersistedLine(lineBuf)) {
 					if (count % TRANSCRIPT_CHECKPOINT_STRIDE === 0) {
 						checkpoints.push(lineStartByte);
 					}
@@ -1372,7 +1548,7 @@ function scanTranscriptIndexFrom(
 			filePos += n;
 		}
 		// Trailing final line without newline
-		if (remainder.length > 0 && isValidPersistedLine(remainder, strictJson)) {
+		if (remainder.length > 0 && isValidPersistedLine(remainder)) {
 			if (count % TRANSCRIPT_CHECKPOINT_STRIDE === 0) {
 				checkpoints.push(lineStartByte);
 			}
@@ -1386,6 +1562,7 @@ function scanTranscriptIndexFrom(
 		ino: st.ino,
 		size: st.size,
 		mtimeMs: st.mtimeMs,
+		ctimeMs: st.ctimeMs,
 		total: count,
 		checkpoints,
 		lastCompleteOffset,
@@ -1394,12 +1571,12 @@ function scanTranscriptIndexFrom(
 
 function getOrBuildTranscriptIndex(path: string, st: Stats): TranscriptIndex {
 	let base = transcriptIndexCache.get(path);
-	if (base && base.ino === st.ino && base.size === st.size && base.mtimeMs === st.mtimeMs) {
+	if (base && base.ino === st.ino && base.size === st.size && base.mtimeMs === st.mtimeMs && base.ctimeMs === st.ctimeMs) {
 		return base;
 	}
 	if (!base && st.size >= TRANSCRIPT_SIDECAR_MIN_BYTES) {
 		base = loadTranscriptSidecar(path);
-		if (base && base.ino === st.ino && base.size === st.size && base.mtimeMs === st.mtimeMs) {
+		if (base && base.ino === st.ino && base.size === st.size && base.mtimeMs === st.mtimeMs && base.ctimeMs === st.ctimeMs) {
 			setTranscriptIndexCache(path, base);
 			return base;
 		}

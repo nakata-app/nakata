@@ -131,7 +131,7 @@ function memoryRevision(content: string): string {
 }
 
 const MEMDIR_INDEX_FILE = ".memdir-index.json";
-const MEMDIR_INDEX_VERSION = 1;
+const MEMDIR_INDEX_VERSION = 2;
 const MAX_MEMDIR_INDEX_BYTES = 32 * 1024 * 1024;
 const SMALL_MEMDIR_LIVE_THRESHOLD = 128;
 const MAX_MEMDIR_CACHE_HOMES = 16;
@@ -139,6 +139,7 @@ const MAX_MEMDIR_CACHE_HOMES = 16;
 interface MemdirIndexRecord {
 	name: string;
 	mtimeMs: number;
+	ctimeMs: number;
 	size: number;
 	ino: number;
 	preview: string;
@@ -147,6 +148,7 @@ interface MemdirIndexRecord {
 
 interface MemdirTierState {
 	dirMtimeMs: number;
+	dirCtimeMs: number;
 	records: Map<string, MemdirIndexRecord>;
 }
 
@@ -175,8 +177,9 @@ function getOrCreateHomeCache(homeDir: string): MemdirHomeState {
 
 function parseTierState(raw: unknown): MemdirTierState | undefined {
 	if (!raw || typeof raw !== "object") return undefined;
-	const obj = raw as { dirMtimeMs?: unknown; files?: unknown };
+	const obj = raw as { dirMtimeMs?: unknown; dirCtimeMs?: unknown; files?: unknown };
 	if (typeof obj.dirMtimeMs !== "number" || !Number.isFinite(obj.dirMtimeMs)) return undefined;
+	if (typeof obj.dirCtimeMs !== "number" || !Number.isFinite(obj.dirCtimeMs)) return undefined;
 	if (!obj.files || typeof obj.files !== "object" || Array.isArray(obj.files)) return undefined;
 	const records = new Map<string, MemdirIndexRecord>();
 	for (const [fileName, value] of Object.entries(obj.files as Record<string, unknown>)) {
@@ -186,6 +189,7 @@ function parseTierState(raw: unknown): MemdirTierState | undefined {
 		if (
 			typeof rec.name !== "string" ||
 			typeof rec.mtimeMs !== "number" || !Number.isFinite(rec.mtimeMs) ||
+			typeof rec.ctimeMs !== "number" || !Number.isFinite(rec.ctimeMs) ||
 			typeof rec.size !== "number" || !Number.isFinite(rec.size) || rec.size < 0 ||
 			typeof rec.ino !== "number" || !Number.isFinite(rec.ino) ||
 			typeof rec.preview !== "string" ||
@@ -196,13 +200,14 @@ function parseTierState(raw: unknown): MemdirTierState | undefined {
 		records.set(fileName, {
 			name: rec.name,
 			mtimeMs: rec.mtimeMs,
+			ctimeMs: rec.ctimeMs,
 			size: rec.size,
 			ino: rec.ino,
 			preview: rec.preview,
 			revision: rec.revision,
 		});
 	}
-	return { dirMtimeMs: obj.dirMtimeMs, records };
+	return { dirMtimeMs: obj.dirMtimeMs, dirCtimeMs: obj.dirCtimeMs, records };
 }
 
 function loadMemdirIndexFromDisk(homeDir: string): MemdirHomeState | undefined {
@@ -235,13 +240,13 @@ function loadMemdirIndexFromDisk(homeDir: string): MemdirHomeState | undefined {
 	}
 }
 
-function serializeTierState(state: MemdirTierState | undefined): { dirMtimeMs: number; files: Record<string, MemdirIndexRecord> } | undefined {
+function serializeTierState(state: MemdirTierState | undefined): { dirMtimeMs: number; dirCtimeMs: number; files: Record<string, MemdirIndexRecord> } | undefined {
 	if (!state) return undefined;
 	const files: Record<string, MemdirIndexRecord> = {};
 	for (const [k, v] of state.records) {
 		files[k] = v;
 	}
-	return { dirMtimeMs: state.dirMtimeMs, files };
+	return { dirMtimeMs: state.dirMtimeMs, dirCtimeMs: state.dirCtimeMs, files };
 }
 
 function saveMemdirIndexToDisk(homeDir: string, state: MemdirHomeState): void {
@@ -282,10 +287,13 @@ function updateMemdirIndexEntry(
 		const stats = lstatSync(path);
 		if (!stats.isFile() || stats.isSymbolicLink()) return;
 		const dir = memoryTierDir(tier, homeDir);
-		tierState.dirMtimeMs = lstatSync(dir).mtimeMs;
+		const dirStats = lstatSync(dir);
+		tierState.dirMtimeMs = dirStats.mtimeMs;
+		tierState.dirCtimeMs = dirStats.ctimeMs;
 		tierState.records.set(fileName, {
 			name: fileName.slice(0, -3),
 			mtimeMs: stats.mtimeMs,
+			ctimeMs: stats.ctimeMs,
 			size: stats.size,
 			ino: stats.ino,
 			preview: content.trim().split("\n")[0]?.slice(0, 100) ?? "",
@@ -304,7 +312,9 @@ function removeMemdirIndexEntry(homeDir: string, tier: MemoryTier, fileName: str
 	tierState.records.delete(fileName);
 	try {
 		const dir = memoryTierDir(tier, homeDir);
-		tierState.dirMtimeMs = lstatSync(dir).mtimeMs;
+		const dirStats = lstatSync(dir);
+		tierState.dirMtimeMs = dirStats.mtimeMs;
+		tierState.dirCtimeMs = dirStats.ctimeMs;
 		saveMemdirIndexToDisk(homeDir, state);
 	} catch {
 		// ignore
@@ -361,6 +371,7 @@ export function listMemory(homeDir: string = runtimeHome()): MemoryEntry[] {
 			regularNames.length > SMALL_MEMDIR_LIVE_THRESHOLD &&
 			cachedTier &&
 			cachedTier.dirMtimeMs === dirStat.mtimeMs &&
+			cachedTier.dirCtimeMs === dirStat.ctimeMs &&
 			cachedTier.records.size === regularNames.length
 		) {
 			let allHit = true;
@@ -401,6 +412,7 @@ export function listMemory(homeDir: string = runtimeHome()): MemoryEntry[] {
 			if (
 				prev &&
 				prev.mtimeMs === stats.mtimeMs &&
+				prev.ctimeMs === stats.ctimeMs &&
 				prev.size === stats.size &&
 				prev.ino === stats.ino
 			) {
@@ -427,6 +439,7 @@ export function listMemory(homeDir: string = runtimeHome()): MemoryEntry[] {
 			const rec: MemdirIndexRecord = {
 				name,
 				mtimeMs: stats.mtimeMs,
+				ctimeMs: stats.ctimeMs,
 				size: stats.size,
 				ino: stats.ino,
 				preview,
@@ -440,12 +453,14 @@ export function listMemory(homeDir: string = runtimeHome()): MemoryEntry[] {
 		if (
 			!cachedTier ||
 			cachedTier.dirMtimeMs !== dirStat.mtimeMs ||
+			cachedTier.dirCtimeMs !== dirStat.ctimeMs ||
 			cachedTier.records.size !== nextRecords.size
 		) {
 			indexDirty = true;
 		}
 		homeState[tier] = {
 			dirMtimeMs: dirStat.mtimeMs,
+			dirCtimeMs: dirStat.ctimeMs,
 			records: nextRecords,
 		};
 	}

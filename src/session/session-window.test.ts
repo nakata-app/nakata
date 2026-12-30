@@ -141,4 +141,36 @@ describe("session tail windows", () => {
 		expect(readSession(big.id, cwd, home).map((m) => m.content)).toEqual(["compacted-only"]);
 		expect(compacted.messages.map((m) => m.content)).toEqual(["compacted-only"]);
 	});
+
+	it("matches readSession exactly even when a >1MB transcript has malformed JSON containing type and timestamp", () => {
+		const adv = createSession(cwd, home);
+		const pad = "z".repeat(4096);
+		const rows: string[] = [];
+		for (let i = 0; i < 300; i++) {
+			if (i === 120 || i === 240) {
+				// Adversarial malformed JSON that passes naive substring checks
+				rows.push(`{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","broken": ${pad}`);
+				rows.push(`{"type":"user","timestamp":"2026-01-01T00:00:00.000Z", broken}`);
+			}
+			rows.push(
+				JSON.stringify({
+					type: i % 2 === 0 ? "user" : "assistant",
+					content: `ok-${i} ${pad}`,
+					timestamp: new Date(1700000000000 + i * 1000).toISOString(),
+				}),
+			);
+		}
+		writeFileSync(adv.path, `${rows.join("\n")}\n`);
+		const all = readSession(adv.id, cwd, home);
+		expect(all).toHaveLength(300);
+
+		const tail = readSessionHistoryPage(adv.id, cwd, home, 20);
+		expect(tail.startIndex).toBe(280);
+		expect(tail.hasOlder).toBe(true);
+		expect(tail.messages.map((m) => m.content)).toEqual(all.slice(280).map((m) => m.content));
+
+		const mid = readSessionHistoryPage(adv.id, cwd, home, 20, 140);
+		expect(mid.startIndex).toBe(120);
+		expect(mid.messages.map((m) => m.content)).toEqual(all.slice(120, 140).map((m) => m.content));
+	});
 });

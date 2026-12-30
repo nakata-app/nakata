@@ -82,7 +82,7 @@ interface ActivityIndex {
 
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 const MAX_CACHED_HOMES = 8;
-const activityMemoryCache = new Map<string, { mtimeMs: number; size: number; activity: TokenActivity }>();
+const activityMemoryCache = new Map<string, { ino: number; ctimeMs: number; mtimeMs: number; size: number; activity: TokenActivity }>();
 const inflightRefresh = new Map<string, Promise<void>>();
 const lastRefreshAt = new Map<string, number>();
 const REFRESH_COOLDOWN_MS = 15_000;
@@ -394,7 +394,7 @@ export function loadTokenActivityFromIndex(home: string = runtimeHome()): TokenA
 		return aggregateIndexEntries([]);
 	}
 	const mem = activityMemoryCache.get(home);
-	if (mem && mem.mtimeMs === st.mtimeMs && mem.size === st.size) {
+	if (mem && mem.ino === st.ino && mem.ctimeMs === st.ctimeMs && mem.mtimeMs === st.mtimeMs && mem.size === st.size) {
 		return mem.activity;
 	}
 	const cached = loadIndex(home);
@@ -403,7 +403,7 @@ export function loadTokenActivityFromIndex(home: string = runtimeHome()): TokenA
 		const oldest = activityMemoryCache.keys().next().value;
 		if (oldest !== undefined) activityMemoryCache.delete(oldest);
 	}
-	activityMemoryCache.set(home, { mtimeMs: st.mtimeMs, size: st.size, activity });
+	activityMemoryCache.set(home, { ino: st.ino, ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, activity });
 	return activity;
 }
 
@@ -540,7 +540,7 @@ export async function loadTokenActivityAsync(
 	const activity = aggregateIndexEntries(Object.values(next));
 	const st = statRegularIndex(home);
 	if (st) {
-		activityMemoryCache.set(home, { mtimeMs: st.mtimeMs, size: st.size, activity });
+		activityMemoryCache.set(home, { ino: st.ino, ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, activity });
 	}
 	return activity;
 }

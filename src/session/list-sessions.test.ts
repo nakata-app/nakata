@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -180,5 +180,27 @@ describe("listSessions bounds", () => {
 		rmSync(idxPath, { force: true });
 		writeFileSync(idxPath, "{broken");
 		expect(listSessions(cwd, home, { limit: 3 })).toHaveLength(3);
+
+		// Out-of-process append & utimesSync touch recovery on indexed (>128) project
+		const touchedId = "00000000-0000-4000-8000-000000000140";
+		const touchedPath = join(dir, `${touchedId}.jsonl`);
+		const touchedMetaPath = join(dir, `${touchedId}.meta.json`);
+		// Same-second/same-size in-place meta rewrite with preserved mtimeMs (only ctimeMs changes)
+		const origMetaStat = statSync(touchedMetaPath);
+		const newMetaRaw = JSON.stringify({ seq: 141, createdAt: now - 140 * 1000, title: "in-place!" });
+		writeFileSync(touchedMetaPath, newMetaRaw);
+		utimesSync(touchedMetaPath, origMetaStat.atime, origMetaStat.mtime);
+		appendFileSync(
+			touchedPath,
+			`${JSON.stringify({ type: "user", content: "out-of-process-append", timestamp: new Date(now + 10_000).toISOString() })}\n`,
+		);
+		const future = new Date(now + 120_000);
+		utimesSync(touchedPath, future, future);
+		// Remove closedAt on meta so mtimeMs governs ranking and verify full list + getSessionEntry reflect both
+		writeFileSync(touchedMetaPath, JSON.stringify({ seq: 141, title: "touched-live" }));
+		const fullAfterTouch = listSessions(cwd, home);
+		expect(fullAfterTouch[0]?.id).toBe(touchedId);
+		expect(fullAfterTouch[0]?.title).toBe("touched-live");
+		expect(getSessionEntry(touchedId, cwd, home)?.title).toBe("touched-live");
 	});
 });
