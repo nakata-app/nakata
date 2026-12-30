@@ -1,6 +1,6 @@
 // Curated model identities and routing policy.
 import type { ProviderType } from "../types/core.ts";
-import { customProviderModels } from "./custom-providers.ts";
+import { customProviderModels, matchCustomProvider } from "./custom-providers.ts";
 
 // NVIDIA NIM model ids (also consulted by detectProviderType, so declared
 // before it). Verified live against this machine's NIM key on 2026-06-28 and
@@ -481,7 +481,19 @@ const REFUSELESS_MODELS = [
 
 /** Human label for picker/list output; the endpoint still receives the real id. */
 export function modelCatalogDisplayName(model: string): string {
-	return detectProviderType(model) === "anthropic" ? `${model}  · API / Console` : model;
+	if (detectProviderType(model) === "anthropic") {
+		return `${model}  · API / Console`;
+	}
+	const routing = matchCustomProvider(model)?.providerRouting;
+	const rawRoutes = Array.isArray(routing?.order)
+		? routing.order
+		: Array.isArray(routing?.only)
+			? routing.only
+			: [];
+	const routes = rawRoutes.filter(
+		(r): r is string => typeof r === "string" && r.trim().length > 0,
+	);
+	return routes.length > 0 ? `${model}  · ${routes.join(", ")}` : model;
 }
 
 /**

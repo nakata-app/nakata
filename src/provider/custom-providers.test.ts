@@ -13,6 +13,7 @@ import {
 	credentialsMessage,
 	hasCredentials,
 	modelCatalog,
+	modelCatalogDisplayName,
 	resolveProviderConfig,
 } from "./index.ts";
 import { withFallback } from "../agent/fallback.ts";
@@ -572,5 +573,47 @@ describe("custom-providers", () => {
 			if (prevNakataEffort === undefined) delete process.env.NAKATA_EFFORT;
 			else process.env.NAKATA_EFFORT = prevNakataEffort;
 		}
+	});
+
+	test("modelCatalogDisplayName appends custom provider route order so picker search matches baidu", () => {
+		const home = makeTempHome();
+		mkdirSync(join(home, ".nakata"), { recursive: true });
+		writeFileSync(
+			join(home, ".nakata", "custom-providers.json"),
+			JSON.stringify({
+				providers: {
+					orcache: {
+						baseUrl: "https://openrouter.ai/api/v1",
+						apiKeyEnv: "TEST_CUSTOM_GW_KEY",
+						stripPrefix: true,
+						provider: { order: ["modelrun/fp4"], allow_fallbacks: false },
+						modelProviders: {
+							"deepseek/deepseek-v4.1-flash-1214": {
+								only: ["baidu", "modelrun/fp4"],
+								order: ["baidu", "modelrun/fp4"],
+								allow_fallbacks: false,
+							},
+						},
+						models: [
+							"deepseek/deepseek-v4.1-flash-1214",
+							"tencent/hy4.1-flash",
+						],
+					},
+				},
+			}),
+		);
+		process.env.NAKATA_RUNTIME_HOME = home;
+		process.env.SVELKA_RUNTIME_HOME = home;
+		resetCustomProvidersCacheForTest();
+
+		expect(
+			modelCatalogDisplayName("orcache/deepseek/deepseek-v4.1-flash-1214"),
+		).toBe("orcache/deepseek/deepseek-v4.1-flash-1214  · baidu, modelrun/fp4");
+		expect(modelCatalogDisplayName("orcache/tencent/hy4.1-flash")).toBe(
+			"orcache/tencent/hy4.1-flash  · modelrun/fp4",
+		);
+		expect(modelCatalogDisplayName("deepseek-v4.1-flash")).toBe(
+			"deepseek-v4.1-flash",
+		);
 	});
 });
