@@ -120,4 +120,30 @@ describe("model tool registry", () => {
 		expect(eager.has("ComputerScreenshot")).toBe(false);
 		expect(eager.has("ComputerAct")).toBe(false);
 	});
+
+	test("buildLazyFullRegistry registers full surface while keeping only minimal eager tools visible", () => {
+		const full = registrySetup.buildRegistry();
+		const lazy = registrySetup.buildLazyFullRegistry();
+		expect(lazy.all().length).toBe(full.all().length);
+		expect(lazy.toVisibleDefinitions().map((t) => t.name).sort()).toEqual(
+			[...registrySetup.minimalEagerToolNames()].sort(),
+		);
+		expect(lazy.get("Workflow")?.name).toBe("Workflow");
+	});
+
+	test("NAKATA_BOT_NAME dynamically includes BotSend in both core and full registries", () => {
+		const prev = process.env.NAKATA_BOT_NAME;
+		try {
+			delete process.env.NAKATA_BOT_NAME;
+			expect(registrySetup.buildCoreRegistry().get("BotSend")).toBeUndefined();
+			expect(registrySetup.buildRegistry().get("BotSend")).toBeUndefined();
+
+			process.env.NAKATA_BOT_NAME = "test-bot";
+			expect(registrySetup.buildCoreRegistry().get("BotSend")?.name).toBe("BotSend");
+			expect(registrySetup.buildRegistry().get("BotSend")?.name).toBe("BotSend");
+		} finally {
+			if (prev === undefined) delete process.env.NAKATA_BOT_NAME;
+			else process.env.NAKATA_BOT_NAME = prev;
+		}
+	});
 });

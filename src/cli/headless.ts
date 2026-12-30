@@ -1,22 +1,4 @@
 #!/usr/bin/env bun
-import { killLingeringShellGroups } from "../tools/bash.ts";
-import { type BgExitInfo, killAllBackground, setBackgroundExitListener } from "../tools/bg-process.ts";
-import { warnUnknownFlags } from "./headless-flags.ts";
-import { createApprovalAsker } from "../bots/approvals.ts";
-import { notifyApprovalPending } from "../bots/notify.ts";
-import {
-	maybeHandleStopAutoResume,
-	maybePrintHelpAndExit,
-	maybePrintVersionAndExit,
-	maybeRunBestOfNAndExit,
-	parseAndValidateHeadlessFlags,
-	resolvePrompt,
-	runWatchdogStartupGuards,
-	writeStdoutAndDrain,
-} from "./headless-bootstrap.ts";
-import { tryRunHeadlessLocalCommand } from "./headless-local-command.ts";
-import { resolveSessionStart } from "./headless-session.ts";
-
 // Svelka headless (-p / --print) entrypoint.
 // One engine, one registry. The provider may be a fallback chain
 // (one primary + SVELKA_FALLBACK_MODELS), still a single LLMProvider to the engine.
@@ -40,41 +22,14 @@ import { resolveSessionStart } from "./headless-session.ts";
 // getSystemPrompt() and joined with "\n\n". NOTE: this reproduces the RAW
 // getSystemPrompt() output; a runtime "# Git" section is intentionally omitted for now.
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isDevelopmentChild } from "../tools/development-boundary.ts";
-import { resolveSessionIsolationHooks } from "../safety/isolation-policy-loader.ts";
-import { isEnvTruthy } from "../utils/env.ts";
-import {
-	createProviderChain,
-	resolveProviderConfig,
-	runtimeEffort,
-} from "../provider/index.ts";
-import { loadModelName } from "../tui2/shared/modelPersist.ts";
+import type { CommandContext } from "../commands/index.ts";
+import type { BgExitInfo } from "../tools/bg-process.ts";
 import type { ToolContext } from "../tools/types.ts";
-import { createUndoLog } from "../tools/undo-log.ts";
-import { createAuditLog } from "../tools/audit-log.ts";
-import { createToolOutputWriter } from "./stream-json.ts";
-import { createStdinAsker } from "./stream-ask.ts";
-import { createStreamInput } from "./stream-input.ts";
-import { loadSettings, persistUserAllowRule } from "../config/settings.ts";
-import {
-	readSessionWindow,
-	setSessionClosedAt,
-} from "../session/store.ts";
-import { activateProfileFromArgv, runtimeHome } from "../profile/runtime.ts";
-import {
-	buildCommandRegistry,
-	registerUserCommands,
-	parseSlashCommand,
-	dispatchCommand,
-	type CommandContext,
-} from "../commands/index.ts";
-import { remainingAutoResumeTurns } from "../orchestration/auto-resume.ts";
-import { permissionQuestion } from "./permission-question.ts";
-import { markCheckpoint, readCheckpoint } from "../orchestration/checkpoint.ts";
-import { bindAutoResumeCancellation, deleteAutoResume } from "../orchestration/auto-resume-scheduler.ts";
+import { warnUnknownFlags } from "./headless-flags.ts";
+import { CLI_HELP_TEXT } from "./help.ts";
 
 // ── ToolContext ──────────────────────────────────────────────────────────────
 
@@ -107,8 +62,87 @@ async function main(): Promise<void> {
 		process.env.SVELKA_EXPLAIN_INSTRUCTION = "1";
 	}
 	warnUnknownFlags();
-	maybePrintHelpAndExit();
-	maybePrintVersionAndExit();
+	// Fast path for --help / -h and --version / -v before loading startup modules.
+	const fastArgs = process.argv.slice(2);
+	if (fastArgs.includes("--help") || fastArgs.includes("-h")) {
+		process.stdout.write(CLI_HELP_TEXT);
+		process.exit(0);
+	}
+	if (fastArgs.includes("--version") || fastArgs.includes("-v")) {
+		let version = "unknown";
+		try {
+			const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+				version?: string;
+			};
+			if (pkg.version) version = pkg.version;
+		} catch {
+			// Bundled binary without a co-located package.json: fall back to "unknown".
+		}
+		process.stdout.write(`nakata ${version}\n`);
+		process.exit(0);
+	}
+
+	const [
+		{ killLingeringShellGroups },
+		{ killAllBackground, setBackgroundExitListener },
+		{ createApprovalAsker },
+		{ notifyApprovalPending },
+		{
+			maybeHandleStopAutoResume,
+			maybeRunBestOfNAndExit,
+			parseAndValidateHeadlessFlags,
+			resolvePrompt,
+			runWatchdogStartupGuards,
+			writeStdoutAndDrain,
+		},
+		{ tryRunHeadlessLocalCommand },
+		{ resolveSessionStart },
+		{ isDevelopmentChild },
+		{ resolveSessionIsolationHooks },
+		{ isEnvTruthy },
+		{ createProviderChain, resolveProviderConfig, runtimeEffort },
+		{ loadModelName },
+		{ createUndoLog },
+		{ createAuditLog },
+		{ createToolOutputWriter },
+		{ createStdinAsker },
+		{ createStreamInput },
+		{ loadSettings, persistUserAllowRule },
+		{ readSessionWindow, setSessionClosedAt },
+		{ activateProfileFromArgv, runtimeHome },
+		{ buildCommandRegistry, registerUserCommands, parseSlashCommand, dispatchCommand },
+		{ remainingAutoResumeTurns },
+		{ permissionQuestion },
+		{ markCheckpoint, readCheckpoint },
+		{ bindAutoResumeCancellation, deleteAutoResume },
+	] = await Promise.all([
+		import("../tools/bash.ts"),
+		import("../tools/bg-process.ts"),
+		import("../bots/approvals.ts"),
+		import("../bots/notify.ts"),
+		import("./headless-bootstrap.ts"),
+		import("./headless-local-command.ts"),
+		import("./headless-session.ts"),
+		import("../tools/development-boundary.ts"),
+		import("../safety/isolation-policy-loader.ts"),
+		import("../utils/env.ts"),
+		import("../provider/index.ts"),
+		import("../tui2/shared/modelPersist.ts"),
+		import("../tools/undo-log.ts"),
+		import("../tools/audit-log.ts"),
+		import("./stream-json.ts"),
+		import("./stream-ask.ts"),
+		import("./stream-input.ts"),
+		import("../config/settings.ts"),
+		import("../session/store.ts"),
+		import("../profile/runtime.ts"),
+		import("../commands/index.ts"),
+		import("../orchestration/auto-resume.ts"),
+		import("./permission-question.ts"),
+		import("../orchestration/checkpoint.ts"),
+		import("../orchestration/auto-resume-scheduler.ts"),
+	]);
+
 	const activeProfile = activateProfileFromArgv();
 	if (activeProfile) {
 		process.stderr.write(

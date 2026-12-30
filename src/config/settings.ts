@@ -10,7 +10,7 @@
 // rules, but they may not execute hooks/plugins, weaken permission/sandbox
 // policy, inject process env/provider endpoints, or enable advisor processes.
 
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, type BigIntStats } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
@@ -20,6 +20,73 @@ import { atomicWriteFile } from "../utils/atomic-write.ts";
 import type { PermissionMode } from "../permission/types.ts";
 
 const MAX_SETTINGS_BYTES = 4 * 1024 * 1024;
+const MAX_SETTINGS_CACHE_ENTRIES = 64;
+
+interface FileCacheEntry {
+	sig: string;
+	data: Record<string, unknown>;
+}
+
+interface MergedSettingsCacheEntry {
+	sig: string;
+	settings: Record<string, unknown>;
+}
+
+const settingsFileCache = new Map<string, FileCacheEntry>();
+const mergedSettingsCache = new Map<string, MergedSettingsCacheEntry>();
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V): void {
+	if (map.has(key)) map.delete(key);
+	else if (map.size >= MAX_SETTINGS_CACHE_ENTRIES) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) map.delete(oldest);
+	}
+	map.set(key, value);
+}
+
+function safeBigIntStat(path: string): BigIntStats | null {
+	try {
+		return statSync(path, { bigint: true });
+	} catch {
+		return null;
+	}
+}
+
+function formatStatSig(stat: BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+function cloneJsonValue(v: unknown): unknown {
+	if (v === null || typeof v !== "object") return v;
+	if (Array.isArray(v)) {
+		const len = v.length;
+		for (let i = 0; i < len; i++) {
+			const item = v[i];
+			if (item !== null && typeof item === "object") {
+				const out = v.slice();
+				for (let j = i; j < len; j++) {
+					const el = out[j];
+					if (el !== null && typeof el === "object") out[j] = cloneJsonValue(el);
+				}
+				return out;
+			}
+		}
+		return v.slice();
+	}
+	const src = v as Record<string, unknown>;
+	const out: Record<string, unknown> = {};
+	for (const key of Object.keys(src)) {
+		const val = src[key];
+		out[key] = val !== null && typeof val === "object" ? cloneJsonValue(val) : val;
+	}
+	return out;
+}
+
+/** Clear in-memory stat-validated settings caches. */
+export function clearSettingsCache(): void {
+	settingsFileCache.clear();
+	mergedSettingsCache.clear();
+}
 
 export interface Settings {
 	model?: string;
@@ -284,6 +351,8 @@ function readMutableUserSettings(path: string): Settings | null {
 function persistUserSettings(path: string, data: Settings): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	atomicWriteFile(path, `${JSON.stringify(data, null, 2)}\n`);
+	settingsFileCache.delete(path);
+	mergedSettingsCache.clear();
 }
 
 export function persistUserAllowRule(
@@ -409,20 +478,44 @@ export function loadSettingsFile(path: string): {
 	data: Record<string, unknown>;
 	errors: string[];
 } {
-	if (!existsSync(path)) return { data: {}, errors: [] };
+	let stat: BigIntStats;
+	try {
+		stat = statSync(path, { bigint: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			settingsFileCache.delete(path);
+			return { data: {}, errors: [] };
+		}
+		const msg = `[nakata/settings] Cannot read ${path}: ${
+			error instanceof Error ? error.message : String(error)
+		}`;
+		process.stderr.write(`${msg}\n`);
+		return { data: {}, errors: [msg] };
+	}
+
+	if (!stat.isFile()) {
+		const msg = `[nakata/settings] Cannot read ${path}: not a regular file`;
+		process.stderr.write(`${msg}\n`);
+		return { data: {}, errors: [msg] };
+	}
+	if (stat.size > BigInt(MAX_SETTINGS_BYTES)) {
+		const msg = `[nakata/settings] ${path} exceeds ${MAX_SETTINGS_BYTES} bytes, ignored`;
+		process.stderr.write(`${msg}\n`);
+		return { data: {}, errors: [msg] };
+	}
+
+	const sig = formatStatSig(stat);
+	const cached = settingsFileCache.get(path);
+	if (cached && cached.sig === sig) {
+		return {
+			data: cloneJsonValue(cached.data) as Record<string, unknown>,
+			errors: [],
+		};
+	}
+
 	let raw: string;
 	try {
-		const stat = statSync(path);
-		if (!stat.isFile()) {
-			const msg = `[nakata/settings] Cannot read ${path}: not a regular file`;
-			process.stderr.write(`${msg}\n`);
-			return { data: {}, errors: [msg] };
-		}
-		if (stat.size > MAX_SETTINGS_BYTES) {
-			const msg = `[nakata/settings] ${path} exceeds ${MAX_SETTINGS_BYTES} bytes, ignored`;
-			process.stderr.write(`${msg}\n`);
-			return { data: {}, errors: [msg] };
-		}
 		raw = readFileSync(path, "utf8");
 	} catch (error) {
 		const msg = `[nakata/settings] Cannot read ${path}: ${
@@ -436,7 +529,10 @@ export function loadSettingsFile(path: string): {
 		process.stderr.write(`${msg}\n`);
 		return { data: {}, errors: [msg] };
 	}
-	if (!raw.trim()) return { data: {}, errors: [] };
+	if (!raw.trim()) {
+		setBoundedCache(settingsFileCache, path, { sig, data: {} });
+		return { data: {}, errors: [] };
+	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw) as unknown;
@@ -452,7 +548,11 @@ export function loadSettingsFile(path: string): {
 		process.stderr.write(`${msg}\n`);
 		return { data: {}, errors: [msg] };
 	}
-	return { data: parsed, errors: [] };
+	setBoundedCache(settingsFileCache, path, { sig, data: parsed });
+	return {
+		data: cloneJsonValue(parsed) as Record<string, unknown>,
+		errors: [],
+	};
 }
 
 export function loadSettingsLayers(
@@ -513,14 +613,58 @@ export function mergeLayers(
 	return merged;
 }
 
+function resolveLayerStatToken(primary: string, legacy: string): string {
+	const primaryStat = safeBigIntStat(primary);
+	if (primaryStat) return `p:${primary}:${formatStatSig(primaryStat)}`;
+	const legacyStat = safeBigIntStat(legacy);
+	if (legacyStat) return `l:${legacy}:${formatStatSig(legacyStat)}`;
+	return "none";
+}
+
+function computeMergedSettingsSignature(resolvedCwd: string): string {
+	const home = runtimeHome();
+	const profile = nakataEnv("PROFILE") ?? "";
+	const trust = process.env.SVELKA_TRUST_PROJECT_SETTINGS ?? "";
+	const paths = resolvePlatformPaths(resolvedCwd, home);
+	const userTok = resolveLayerStatToken(paths.userSettingsPath, paths.legacyUserSettingsPath);
+	const projTok = profile
+		? "profile-skip"
+		: resolveLayerStatToken(paths.projectSettingsPath, paths.legacyProjectSettingsPath);
+	const localTok = profile
+		? "profile-skip"
+		: resolveLayerStatToken(paths.localSettingsPath, paths.legacyLocalSettingsPath);
+	const policyTok = resolveLayerStatToken(paths.policySettingsPath, paths.legacyPolicySettingsPath);
+	return `${home}\0${profile}\0${trust}\0${userTok}\0${projTok}\0${localTok}\0${policyTok}`;
+}
+
 export function loadSettings(
 	cwd?: string,
 	flagSettings?: Record<string, unknown>,
 ): LoadedSettings {
 	const resolvedCwd = cwd ?? process.cwd();
+	const hasFlags = flagSettings !== undefined && Object.keys(flagSettings).length > 0;
+	if (!hasFlags) {
+		const sig = computeMergedSettingsSignature(resolvedCwd);
+		const cached = mergedSettingsCache.get(resolvedCwd);
+		if (cached && cached.sig === sig) {
+			return {
+				settings: cloneJsonValue(cached.settings) as Record<string, unknown>,
+			};
+		}
+		const layers = loadSettingsLayers(resolvedCwd, {}, {});
+		const merged = mergeLayers(layers);
+		const hasErrors = layers.some((layer) => layer.errors.length > 0);
+		if (!hasErrors) {
+			setBoundedCache(mergedSettingsCache, resolvedCwd, {
+				sig,
+				settings: cloneJsonValue(merged) as Record<string, unknown>,
+			});
+		}
+		return { settings: merged };
+	}
 	return {
 		settings: mergeLayers(
-			loadSettingsLayers(resolvedCwd, flagSettings ?? {}, {}),
+			loadSettingsLayers(resolvedCwd, flagSettings, {}),
 		),
 	};
 }

@@ -35,12 +35,16 @@ export interface PluginLoadOptions {
   timeoutMs?: number;
 }
 
+const DEFAULT_LOAD_CONCURRENCY = 32;
+
 async function awaitUntilDeadline<T>(
   promise: Promise<T>,
   deadline: number,
   label: string,
 ): Promise<T> {
   const remaining = deadline - Date.now();
+  // Prevent unhandled rejections if the underlying promise rejects after timing out.
+  promise.catch(() => {});
   if (remaining <= 0) throw new Error(`${label} timed out`);
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -59,6 +63,12 @@ async function awaitUntilDeadline<T>(
   }
 }
 
+type PreparedPluginOutcome =
+  | { status: "ok"; path: string; plugin: Plugin; state: Record<string, unknown> }
+  | { status: "null"; path: string }
+  | { status: "error"; path: string; error: unknown }
+  | { status: "budget-exhausted"; path: string };
+
 // ---------------------------------------------------------------------------
 // Loader
 // ---------------------------------------------------------------------------
@@ -66,7 +76,11 @@ async function awaitUntilDeadline<T>(
 export class PluginLoader {
   private loaded = new Set<string>();
 
-  /** Load plugins from configuration. Optional timeout bounds the whole batch. */
+  /**
+   * Load plugins from configuration concurrently (bounded pool) and commit
+   * registrations/hooks in deterministic config order. Optional timeout bounds
+   * the whole batch while isolating individual plugin failures/timeouts.
+   */
   async loadFromConfig(
     config: PluginConfigEntry[],
     options: PluginLoadOptions = {},
@@ -77,41 +91,104 @@ export class PluginLoader {
         : undefined;
     const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
 
+    // Resolve and deduplicate eligible plugin paths in deterministic config order.
+    const pendingPaths: string[] = [];
+    const seenPaths = new Set<string>();
     for (const entry of config) {
-      if (deadline !== undefined && Date.now() >= deadline) {
-        console.error("Plugin startup budget exhausted; remaining plugins were skipped.");
-        break;
-      }
-      const pluginConfig = typeof entry === "string"
-        ? { path: entry }
-        : entry;
-
+      const pluginConfig = typeof entry === "string" ? { path: entry } : entry;
       if (pluginConfig.enabled === false) continue;
 
       const path = pluginConfig.path ?? pluginConfig.id;
       if (!path) continue;
+      if (this.loaded.has(path) || seenPaths.has(path)) continue;
 
-      if (this.loaded.has(path)) continue;
+      seenPaths.add(path);
+      pendingPaths.push(path);
+    }
 
-      try {
-        const plugin = deadline === undefined
-          ? await this.loadPlugin(path)
-          : await awaitUntilDeadline(
-              this.loadPlugin(path),
-              deadline,
-              `Plugin "${path}" load`,
-            );
-        if (plugin) {
+    if (pendingPaths.length === 0) return;
+
+    if (deadline !== undefined && Date.now() >= deadline) {
+      console.error("Plugin startup budget exhausted; remaining plugins were skipped.");
+      return;
+    }
+
+    const outcomes = new Array<PreparedPluginOutcome>(pendingPaths.length);
+    let nextIndex = 0;
+    const concurrency = Math.min(pendingPaths.length, DEFAULT_LOAD_CONCURRENCY);
+
+    const runWorker = async (): Promise<void> => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= pendingPaths.length) return;
+        const path = pendingPaths[index]!;
+
+        if (deadline !== undefined && Date.now() >= deadline) {
+          outcomes[index] = { status: "budget-exhausted", path };
+          continue;
+        }
+
+        try {
+          const plugin = deadline === undefined
+            ? await this.loadPlugin(path)
+            : await awaitUntilDeadline(
+                this.loadPlugin(path),
+                deadline,
+                `Plugin "${path}" load`,
+              );
+
+          if (!plugin) {
+            outcomes[index] = { status: "null", path };
+            continue;
+          }
+
+          if (pluginManager.has(plugin.id)) {
+            throw new Error(`Plugin "${plugin.id}" is already registered`);
+          }
+
           const activationTimeoutMs =
             deadline === undefined ? undefined : deadline - Date.now();
           if (activationTimeoutMs !== undefined && activationTimeoutMs <= 0) {
             throw new Error(`Plugin "${path}" startup timed out`);
           }
-          await pluginManager.register(plugin, { activationTimeoutMs });
-          this.loaded.add(path);
+
+          const state = await pluginManager.activateIsolated(plugin, {
+            activationTimeoutMs,
+          });
+          outcomes[index] = { status: "ok", path, plugin, state };
+        } catch (error) {
+          outcomes[index] = { status: "error", path, error };
         }
+      }
+    };
+
+    await Promise.allSettled(
+      Array.from({ length: concurrency }, () => runWorker()),
+    );
+
+    // Commit registrations and hooks strictly in config order.
+    let loggedBudgetExhausted = false;
+    for (const outcome of outcomes) {
+      if (!outcome) continue;
+      if (outcome.status === "budget-exhausted") {
+        if (!loggedBudgetExhausted) {
+          console.error("Plugin startup budget exhausted; remaining plugins were skipped.");
+          loggedBudgetExhausted = true;
+        }
+        continue;
+      }
+      if (outcome.status === "error") {
+        console.error(`Failed to load plugin "${outcome.path}":`, outcome.error);
+        continue;
+      }
+      if (outcome.status === "null") {
+        continue;
+      }
+      try {
+        pluginManager.registerActivated(outcome.plugin, outcome.state);
+        this.loaded.add(outcome.path);
       } catch (err) {
-        console.error(`Failed to load plugin "${path}":`, err);
+        console.error(`Failed to load plugin "${outcome.path}":`, err);
       }
     }
   }

@@ -1,95 +1,24 @@
 // Svelka tool registry wiring, registers all built-in tools.
 // Import this once; the returned registry is ready to pass to makeExecuteTool().
-import { ToolRegistry } from "../tools/registry.ts";
-import { readTool } from "../tools/read.ts";
-import { writeTool } from "../tools/write.ts";
-import { editTool } from "../tools/edit.ts";
-import { multieditTool } from "../tools/multiedit.ts";
-import { bashTool } from "../tools/bash.ts";
-import { globTool } from "../tools/glob.ts";
-import { grepTool } from "../tools/grep.ts";
-import { lsTool } from "../tools/ls.ts";
-import { webFetchTool } from "../tools/web-fetch.ts";
-import { todoWriteTool } from "../tools/todo-write.ts";
-import { notebookEditTool } from "../tools/notebook-edit.ts";
-import { taskCreateTool } from "../tools/task-create.ts";
-import { taskGetTool } from "../tools/task-get.ts";
-import { taskListTool } from "../tools/task-list.ts";
-import { taskUpdateTool } from "../tools/task-update.ts";
-import { taskStopTool } from "../tools/task-stop.ts";
-import { agentTool } from "../tools/agent.ts";
-import { swarmStartTool } from "../tools/swarm.ts";
-import { swarmStatusTool, swarmCancelTool, swarmResumeTool } from "../tools/swarm-control.ts";
-import { sendMessageTool } from "../tools/send-message.ts";
-import { structuredOutputTool } from "../tools/structured-output.ts";
-import { memoryTool } from "../tools/memory.ts";
-import { mnemonTool } from "../tools/mnemon.ts";
-import { zeusTool } from "../tools/zeus.ts";
-import { zeusStatusTool, zeusJoinTool, zeusCancelTool } from "../tools/zeus-session-tools.ts";
-import { nestTool } from "../tools/nest.ts";
-import { fleetTool } from "../tools/fleet.ts";
-import { workflowTool } from "../tools/workflow.ts";
-import { bashOutputTool } from "../tools/bash-output.ts";
-import { killBashTool } from "../tools/kill-bash.ts";
-import { webSearchTool } from "../tools/web-search.ts";
-import { weatherTool } from "../tools/weather.ts";
-import { enterPlanModeTool } from "../tools/enter-plan-mode.ts";
-import { exitPlanModeTool } from "../tools/exit-plan-mode.ts";
-import { setPermissionModeTool } from "../tools/set-permission-mode.ts";
-import { enterWorktreeTool } from "../tools/enter-worktree.ts";
-import { exitWorktreeTool } from "../tools/exit-worktree.ts";
-import { askUserQuestionTool } from "../tools/ask-user-question.ts";
-import { previewTool } from "../tools/preview.ts";
-import { suggestionsTool } from "../tools/suggestions.ts";
-import { slashCommandTool } from "../tools/slash-command.ts";
-import { skillTool } from "../tools/skill.ts";
-import { skillManageTool } from "../tools/skill-manage.ts";
-import { listMcpResourcesTool } from "../tools/list-mcp-resources.ts";
-import { readMcpResourceTool } from "../tools/read-mcp-resource.ts";
-import { taskOutputTool } from "../tools/task-output.ts";
-import { cronCreateTool } from "../tools/cron-create.ts";
-import { cronListTool } from "../tools/cron-list.ts";
-import { cronDeleteTool } from "../tools/cron-delete.ts";
-import { scheduleWakeupTool } from "../tools/schedule-wakeup.ts";
-import { scheduleTool } from "../tools/schedule.ts";
-import { verifyPlanExecutionTool } from "../tools/verify-plan-execution.ts";
-import { replTool } from "../tools/repl.ts";
-import { pushNotificationTool } from "../tools/push-notification.ts";
-import { monitorTool } from "../tools/monitor.ts";
-import { toolSearchTool } from "../tools/tool-search.ts";
-import { enableMcpTool } from "../tools/enable-mcp.ts";
-import { lspTool } from "../tools/lsp.ts";
-import { browserScreenshotTool } from "../tools/browser-screenshot.ts";
-import { computerUseTool } from "../tools/computer-use.ts";
-import {
-  computerStatusTool,
-  computerListAppsTool,
-  computerListWindowsTool,
-  computerListSurfacesTool,
-  computerSnapshotTool,
-  computerFindTool,
-  computerGetTool,
-  computerIsTool,
-  computerWaitTool,
-  computerLaunchAppTool,
-  computerWindowTool,
-  computerActTool,
-  computerHoverTool,
-  computerDragTool,
-  computerPointerTool,
-  computerScreenshotTool,
-  computerCursorOverlayTool,
-} from "../tools/agent-desktop-computer-use.ts";
-import { createComputerExtendedTools } from "../tools/agent-desktop-extended.ts";
-import { getProofReceiptTool } from "../tools/get-proof-receipt.ts";
-import { recordRefusalTool } from "../tools/record-refusal.ts";
-import { rememberPreferenceTool } from "../tools/remember-preference.ts";
-import { scheduleTaskTool } from "../tools/schedule-task.ts";
-import { updateWorkStateTool } from "../tools/update-workstate.ts";
-import { shadowTool } from "../shadow/tool.ts";
-import { wireSendTool } from "../tools/wire.ts";
-import { botSendTool } from "../tools/bot-send.ts";
+//
+// Tool modules are loaded on demand via static string-literal require() so:
+//   1. Importing this module for helpers/notices/profile parsing pays ~0ms.
+//   2. `--lean` / `buildCoreRegistry()` loads ONLY the 21 core tools and skips
+//      parsing/evaluating all 50+ extended tool modules (directors, MCP, desktop
+//      automation, shadow, browser, LSP, etc.).
+//   3. `buildRegistry()` / `buildLazyFullRegistry()` preserve exact synchronous
+//      signatures and exact registration order, and static string literals stay
+//      100% bundleable by `bun build --compile`.
+import type { ToolRegistry } from "../tools/registry.ts";
 import { isEnvTruthy } from "../utils/env.ts";
+
+declare const require: (id: string) => unknown;
+
+function newToolRegistry(): ToolRegistry {
+	const { ToolRegistry: ToolRegistryCtor } =
+		require("../tools/registry.ts") as typeof import("../tools/registry.ts");
+	return new ToolRegistryCtor();
+}
 
 /** One source of truth for CLI/TUI lean-mode selection. */
 export function isLeanRequested(
@@ -158,31 +87,33 @@ export function leanStartupNotice(toolCount: number): string {
  * EnableMcp + ToolSearch stay so the model can opt into heavier surfaces.
  */
 export function buildCoreRegistry(): ToolRegistry {
-  const registry = new ToolRegistry();
-  registry.register(readTool);
-  registry.register(writeTool);
-  registry.register(editTool);
-  registry.register(multieditTool);
-  registry.register(bashTool);
-  registry.register(globTool);
-  registry.register(grepTool);
-  registry.register(lsTool);
-  registry.register(todoWriteTool);
-  registry.register(webFetchTool);
-  registry.register(webSearchTool);
-  registry.register(weatherTool);
-  registry.register(bashOutputTool);
-  registry.register(killBashTool);
-  registry.register(toolSearchTool);
-  registry.register(scheduleTool);
-  registry.register(scheduleTaskTool);
-  registry.register(enableMcpTool);
-  registry.register(skillTool);
-  registry.register(skillManageTool);
+  const registry = newToolRegistry();
+  registry.register((require("../tools/read.ts") as typeof import("../tools/read.ts")).readTool);
+  registry.register((require("../tools/write.ts") as typeof import("../tools/write.ts")).writeTool);
+  registry.register((require("../tools/edit.ts") as typeof import("../tools/edit.ts")).editTool);
+  registry.register((require("../tools/multiedit.ts") as typeof import("../tools/multiedit.ts")).multieditTool);
+  registry.register((require("../tools/bash.ts") as typeof import("../tools/bash.ts")).bashTool);
+  registry.register((require("../tools/glob.ts") as typeof import("../tools/glob.ts")).globTool);
+  registry.register((require("../tools/grep.ts") as typeof import("../tools/grep.ts")).grepTool);
+  registry.register((require("../tools/ls.ts") as typeof import("../tools/ls.ts")).lsTool);
+  registry.register((require("../tools/todo-write.ts") as typeof import("../tools/todo-write.ts")).todoWriteTool);
+  registry.register((require("../tools/web-fetch.ts") as typeof import("../tools/web-fetch.ts")).webFetchTool);
+  registry.register((require("../tools/web-search.ts") as typeof import("../tools/web-search.ts")).webSearchTool);
+  registry.register((require("../tools/weather.ts") as typeof import("../tools/weather.ts")).weatherTool);
+  registry.register((require("../tools/bash-output.ts") as typeof import("../tools/bash-output.ts")).bashOutputTool);
+  registry.register((require("../tools/kill-bash.ts") as typeof import("../tools/kill-bash.ts")).killBashTool);
+  registry.register((require("../tools/tool-search.ts") as typeof import("../tools/tool-search.ts")).toolSearchTool);
+  registry.register((require("../tools/schedule.ts") as typeof import("../tools/schedule.ts")).scheduleTool);
+  registry.register((require("../tools/schedule-task.ts") as typeof import("../tools/schedule-task.ts")).scheduleTaskTool);
+  registry.register((require("../tools/enable-mcp.ts") as typeof import("../tools/enable-mcp.ts")).enableMcpTool);
+  registry.register((require("../tools/skill.ts") as typeof import("../tools/skill.ts")).skillTool);
+  registry.register((require("../tools/skill-manage.ts") as typeof import("../tools/skill-manage.ts")).skillManageTool);
   // ComputerUse is a core capability for headless development workers; keep
   // it visible in lean mode so the allowedTools gate can actually expose it.
-  registry.register(computerUseTool);
-  if (process.env.NAKATA_BOT_NAME) registry.register(botSendTool);
+  registry.register((require("../tools/computer-use.ts") as typeof import("../tools/computer-use.ts")).computerUseTool);
+  if (process.env.NAKATA_BOT_NAME) {
+    registry.register((require("../tools/bot-send.ts") as typeof import("../tools/bot-send.ts")).botSendTool);
+  }
   return registry;
 }
 
@@ -266,94 +197,99 @@ export function buildLazyFullRegistry(): ToolRegistry {
 }
 
 export function buildRegistry(): ToolRegistry {
-  const registry = new ToolRegistry();
-  registry.register(readTool);
-  registry.register(writeTool);
-  registry.register(editTool);
-  registry.register(multieditTool);
-  registry.register(bashTool);
-  registry.register(globTool);
-  registry.register(grepTool);
-  registry.register(lsTool);
-  registry.register(webFetchTool);
-  registry.register(todoWriteTool);
-  registry.register(notebookEditTool);
-  registry.register(taskCreateTool);
-  registry.register(taskGetTool);
-  registry.register(taskListTool);
-  registry.register(taskUpdateTool);
-  registry.register(taskStopTool);
-  registry.register(taskOutputTool);
-  registry.register(agentTool);
-  registry.register(swarmStartTool);
-  registry.register(swarmStatusTool);
-  registry.register(swarmResumeTool);
-  registry.register(swarmCancelTool);
-  registry.register(sendMessageTool);
-  registry.register(structuredOutputTool);
-  registry.register(memoryTool);
-  registry.register(mnemonTool);
-  registry.register(zeusTool);
-  registry.register(zeusStatusTool);
-  registry.register(zeusJoinTool);
-  registry.register(zeusCancelTool);
-  registry.register(nestTool);
-  registry.register(fleetTool);
-  registry.register(workflowTool);
-  registry.register(bashOutputTool);
-  registry.register(killBashTool);
-  registry.register(webSearchTool);
-  registry.register(weatherTool);
-  registry.register(enterPlanModeTool);
-  registry.register(exitPlanModeTool);
-  registry.register(setPermissionModeTool);
-  registry.register(enterWorktreeTool);
-  registry.register(exitWorktreeTool);
-  registry.register(askUserQuestionTool);
-  registry.register(previewTool);
-  registry.register(suggestionsTool);
-  registry.register(slashCommandTool);
-  registry.register(skillTool);
-  registry.register(skillManageTool);
-  registry.register(listMcpResourcesTool);
-  registry.register(readMcpResourceTool);
-  registry.register(cronCreateTool);
-  registry.register(cronListTool);
-  registry.register(cronDeleteTool);
-  registry.register(scheduleTool);
-  registry.register(scheduleWakeupTool);
-  registry.register(verifyPlanExecutionTool);
-  registry.register(replTool);
-  registry.register(pushNotificationTool);
-  registry.register(monitorTool);
-  registry.register(toolSearchTool);
-  registry.register(scheduleTaskTool);
-  registry.register(enableMcpTool);
-  registry.register(lspTool);
-  registry.register(browserScreenshotTool);
-  registry.register(computerUseTool);
-  registry.register(computerStatusTool);
-  registry.register(computerListAppsTool);
-  registry.register(computerListWindowsTool);
-  registry.register(computerListSurfacesTool);
-  registry.register(computerSnapshotTool);
-  registry.register(computerFindTool);
-  registry.register(computerGetTool);
-  registry.register(computerIsTool);
-  registry.register(computerWaitTool);
-  registry.register(computerLaunchAppTool);
-  registry.register(computerWindowTool);
-  registry.register(computerActTool);
-  registry.register(computerHoverTool);
-  registry.register(computerDragTool);
-  registry.register(computerPointerTool);
-  registry.register(computerScreenshotTool);
-  registry.register(computerCursorOverlayTool);
-  for (const tool of createComputerExtendedTools()) registry.register(tool);
-  registry.register(getProofReceiptTool);
-  registry.register(recordRefusalTool);
-  registry.register(rememberPreferenceTool);
-  registry.register(updateWorkStateTool);
+  const registry = newToolRegistry();
+  const swarmControl = require("../tools/swarm-control.ts") as typeof import("../tools/swarm-control.ts");
+  const zeusSessionTools = require("../tools/zeus-session-tools.ts") as typeof import("../tools/zeus-session-tools.ts");
+  const desktopComputerUse = require("../tools/agent-desktop-computer-use.ts") as typeof import("../tools/agent-desktop-computer-use.ts");
+  const desktopExtended = require("../tools/agent-desktop-extended.ts") as typeof import("../tools/agent-desktop-extended.ts");
+
+  registry.register((require("../tools/read.ts") as typeof import("../tools/read.ts")).readTool);
+  registry.register((require("../tools/write.ts") as typeof import("../tools/write.ts")).writeTool);
+  registry.register((require("../tools/edit.ts") as typeof import("../tools/edit.ts")).editTool);
+  registry.register((require("../tools/multiedit.ts") as typeof import("../tools/multiedit.ts")).multieditTool);
+  registry.register((require("../tools/bash.ts") as typeof import("../tools/bash.ts")).bashTool);
+  registry.register((require("../tools/glob.ts") as typeof import("../tools/glob.ts")).globTool);
+  registry.register((require("../tools/grep.ts") as typeof import("../tools/grep.ts")).grepTool);
+  registry.register((require("../tools/ls.ts") as typeof import("../tools/ls.ts")).lsTool);
+  registry.register((require("../tools/web-fetch.ts") as typeof import("../tools/web-fetch.ts")).webFetchTool);
+  registry.register((require("../tools/todo-write.ts") as typeof import("../tools/todo-write.ts")).todoWriteTool);
+  registry.register((require("../tools/notebook-edit.ts") as typeof import("../tools/notebook-edit.ts")).notebookEditTool);
+  registry.register((require("../tools/task-create.ts") as typeof import("../tools/task-create.ts")).taskCreateTool);
+  registry.register((require("../tools/task-get.ts") as typeof import("../tools/task-get.ts")).taskGetTool);
+  registry.register((require("../tools/task-list.ts") as typeof import("../tools/task-list.ts")).taskListTool);
+  registry.register((require("../tools/task-update.ts") as typeof import("../tools/task-update.ts")).taskUpdateTool);
+  registry.register((require("../tools/task-stop.ts") as typeof import("../tools/task-stop.ts")).taskStopTool);
+  registry.register((require("../tools/task-output.ts") as typeof import("../tools/task-output.ts")).taskOutputTool);
+  registry.register((require("../tools/agent.ts") as typeof import("../tools/agent.ts")).agentTool);
+  registry.register((require("../tools/swarm.ts") as typeof import("../tools/swarm.ts")).swarmStartTool);
+  registry.register(swarmControl.swarmStatusTool);
+  registry.register(swarmControl.swarmResumeTool);
+  registry.register(swarmControl.swarmCancelTool);
+  registry.register((require("../tools/send-message.ts") as typeof import("../tools/send-message.ts")).sendMessageTool);
+  registry.register((require("../tools/structured-output.ts") as typeof import("../tools/structured-output.ts")).structuredOutputTool);
+  registry.register((require("../tools/memory.ts") as typeof import("../tools/memory.ts")).memoryTool);
+  registry.register((require("../tools/mnemon.ts") as typeof import("../tools/mnemon.ts")).mnemonTool);
+  registry.register((require("../tools/zeus.ts") as typeof import("../tools/zeus.ts")).zeusTool);
+  registry.register(zeusSessionTools.zeusStatusTool);
+  registry.register(zeusSessionTools.zeusJoinTool);
+  registry.register(zeusSessionTools.zeusCancelTool);
+  registry.register((require("../tools/nest.ts") as typeof import("../tools/nest.ts")).nestTool);
+  registry.register((require("../tools/fleet.ts") as typeof import("../tools/fleet.ts")).fleetTool);
+  registry.register((require("../tools/workflow.ts") as typeof import("../tools/workflow.ts")).workflowTool);
+  registry.register((require("../tools/bash-output.ts") as typeof import("../tools/bash-output.ts")).bashOutputTool);
+  registry.register((require("../tools/kill-bash.ts") as typeof import("../tools/kill-bash.ts")).killBashTool);
+  registry.register((require("../tools/web-search.ts") as typeof import("../tools/web-search.ts")).webSearchTool);
+  registry.register((require("../tools/weather.ts") as typeof import("../tools/weather.ts")).weatherTool);
+  registry.register((require("../tools/enter-plan-mode.ts") as typeof import("../tools/enter-plan-mode.ts")).enterPlanModeTool);
+  registry.register((require("../tools/exit-plan-mode.ts") as typeof import("../tools/exit-plan-mode.ts")).exitPlanModeTool);
+  registry.register((require("../tools/set-permission-mode.ts") as typeof import("../tools/set-permission-mode.ts")).setPermissionModeTool);
+  registry.register((require("../tools/enter-worktree.ts") as typeof import("../tools/enter-worktree.ts")).enterWorktreeTool);
+  registry.register((require("../tools/exit-worktree.ts") as typeof import("../tools/exit-worktree.ts")).exitWorktreeTool);
+  registry.register((require("../tools/ask-user-question.ts") as typeof import("../tools/ask-user-question.ts")).askUserQuestionTool);
+  registry.register((require("../tools/preview.ts") as typeof import("../tools/preview.ts")).previewTool);
+  registry.register((require("../tools/suggestions.ts") as typeof import("../tools/suggestions.ts")).suggestionsTool);
+  registry.register((require("../tools/slash-command.ts") as typeof import("../tools/slash-command.ts")).slashCommandTool);
+  registry.register((require("../tools/skill.ts") as typeof import("../tools/skill.ts")).skillTool);
+  registry.register((require("../tools/skill-manage.ts") as typeof import("../tools/skill-manage.ts")).skillManageTool);
+  registry.register((require("../tools/list-mcp-resources.ts") as typeof import("../tools/list-mcp-resources.ts")).listMcpResourcesTool);
+  registry.register((require("../tools/read-mcp-resource.ts") as typeof import("../tools/read-mcp-resource.ts")).readMcpResourceTool);
+  registry.register((require("../tools/cron-create.ts") as typeof import("../tools/cron-create.ts")).cronCreateTool);
+  registry.register((require("../tools/cron-list.ts") as typeof import("../tools/cron-list.ts")).cronListTool);
+  registry.register((require("../tools/cron-delete.ts") as typeof import("../tools/cron-delete.ts")).cronDeleteTool);
+  registry.register((require("../tools/schedule.ts") as typeof import("../tools/schedule.ts")).scheduleTool);
+  registry.register((require("../tools/schedule-wakeup.ts") as typeof import("../tools/schedule-wakeup.ts")).scheduleWakeupTool);
+  registry.register((require("../tools/verify-plan-execution.ts") as typeof import("../tools/verify-plan-execution.ts")).verifyPlanExecutionTool);
+  registry.register((require("../tools/repl.ts") as typeof import("../tools/repl.ts")).replTool);
+  registry.register((require("../tools/push-notification.ts") as typeof import("../tools/push-notification.ts")).pushNotificationTool);
+  registry.register((require("../tools/monitor.ts") as typeof import("../tools/monitor.ts")).monitorTool);
+  registry.register((require("../tools/tool-search.ts") as typeof import("../tools/tool-search.ts")).toolSearchTool);
+  registry.register((require("../tools/schedule-task.ts") as typeof import("../tools/schedule-task.ts")).scheduleTaskTool);
+  registry.register((require("../tools/enable-mcp.ts") as typeof import("../tools/enable-mcp.ts")).enableMcpTool);
+  registry.register((require("../tools/lsp.ts") as typeof import("../tools/lsp.ts")).lspTool);
+  registry.register((require("../tools/browser-screenshot.ts") as typeof import("../tools/browser-screenshot.ts")).browserScreenshotTool);
+  registry.register((require("../tools/computer-use.ts") as typeof import("../tools/computer-use.ts")).computerUseTool);
+  registry.register(desktopComputerUse.computerStatusTool);
+  registry.register(desktopComputerUse.computerListAppsTool);
+  registry.register(desktopComputerUse.computerListWindowsTool);
+  registry.register(desktopComputerUse.computerListSurfacesTool);
+  registry.register(desktopComputerUse.computerSnapshotTool);
+  registry.register(desktopComputerUse.computerFindTool);
+  registry.register(desktopComputerUse.computerGetTool);
+  registry.register(desktopComputerUse.computerIsTool);
+  registry.register(desktopComputerUse.computerWaitTool);
+  registry.register(desktopComputerUse.computerLaunchAppTool);
+  registry.register(desktopComputerUse.computerWindowTool);
+  registry.register(desktopComputerUse.computerActTool);
+  registry.register(desktopComputerUse.computerHoverTool);
+  registry.register(desktopComputerUse.computerDragTool);
+  registry.register(desktopComputerUse.computerPointerTool);
+  registry.register(desktopComputerUse.computerScreenshotTool);
+  registry.register(desktopComputerUse.computerCursorOverlayTool);
+  for (const tool of desktopExtended.createComputerExtendedTools()) registry.register(tool);
+  registry.register((require("../tools/get-proof-receipt.ts") as typeof import("../tools/get-proof-receipt.ts")).getProofReceiptTool);
+  registry.register((require("../tools/record-refusal.ts") as typeof import("../tools/record-refusal.ts")).recordRefusalTool);
+  registry.register((require("../tools/remember-preference.ts") as typeof import("../tools/remember-preference.ts")).rememberPreferenceTool);
+  registry.register((require("../tools/update-workstate.ts") as typeof import("../tools/update-workstate.ts")).updateWorkStateTool);
   // SetGoal is intentionally NOT registered: automatic goal-setting is disabled.
   // The persistent GOAL lifecycle used to auto-create a project-scoped goal that
   // activeGoal() then re-injected into EVERY session, so one unsatisfiable goal
@@ -361,9 +297,11 @@ export function buildRegistry(): ToolRegistry {
   // all sessions with "GOAL not yet satisfied". The lifecycle code stays in the
   // tree but is inert without a tool to create goals. Do not re-register this
   // without an explicit opt-in decision.
-  registry.register(shadowTool);
-  registry.register(wireSendTool);
+  registry.register((require("../shadow/tool.ts") as typeof import("../shadow/tool.ts")).shadowTool);
+  registry.register((require("../tools/wire.ts") as typeof import("../tools/wire.ts")).wireSendTool);
   // Bot-to-bot hand-offs exist only inside a bot run (the sender is the bot).
-  if (process.env.NAKATA_BOT_NAME) registry.register(botSendTool);
+  if (process.env.NAKATA_BOT_NAME) {
+    registry.register((require("../tools/bot-send.ts") as typeof import("../tools/bot-send.ts")).botSendTool);
+  }
   return registry;
 }
