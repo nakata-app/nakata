@@ -155,14 +155,16 @@ function main(): void {
 		const settle = indexOfNeedle(block, "const settleCompact =");
 		const toolStart = indexOfNeedle(block, 'type: "tool_call"');
 		const toolResult = indexOfNeedle(block, 'type: "tool_result"');
-		const success = indexOfNeedle(block, "settleCompact(\n\t\t\t\t`Context compacted");
-		const failure = indexOfNeedle(block, 'settleCompact("Compaction failed; continuing with existing context.", true)');
+		const success = indexOfNeedle(block, "settleCompact(\n\t\t\t\t\t`Context compacted");
+		const aborted = indexOfNeedle(block, 'settleCompact("Compaction interrupted; continuing with existing context.", true)');
+		const failure = indexOfNeedle(block, "`Compaction failed (${cleanReason})${trimmedNote};");
 		return (
 			settle >= 0 &&
 			toolStart >= 0 &&
 			toolResult >= 0 &&
 			success > toolStart &&
-			failure > success &&
+			aborted > success &&
+			failure > aborted &&
 			block.includes("deps.onEngineEvent?.(event)") &&
 			block.includes("applyEngineEvent(current, event)")
 		);
