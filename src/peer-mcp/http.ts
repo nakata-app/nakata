@@ -122,25 +122,31 @@ export function createPeerMcpHttpHandler(
 			return new Response("Payload Too Large", { status: 413 });
 		}
 		const reader = request.body?.getReader();
-		const buffer = Buffer.alloc(MAX_BODY_BYTES);
+		const chunks: Uint8Array[] = [];
 		let size = 0;
 		try {
 			while (reader) {
 				const { done, value } = await reader.read();
 				if (done) break;
+				if (value.byteLength === 0) continue;
 				size += value.byteLength;
 				if (size > MAX_BODY_BYTES) {
-					await reader.cancel();
+					await reader.cancel().catch(() => {});
 					return new Response("Payload Too Large", { status: 413 });
 				}
-				buffer.set(value, size - value.byteLength);
+				chunks.push(value);
 			}
 		} catch {
 			return new Response("Bad Request", { status: 400 });
 		} finally {
 			reader?.releaseLock();
 		}
-		const body = buffer.subarray(0, size).toString("utf8");
+		const body =
+			chunks.length === 0
+				? ""
+				: chunks.length === 1
+					? Buffer.from(chunks[0]!.buffer, chunks[0]!.byteOffset, chunks[0]!.byteLength).toString("utf8")
+					: Buffer.concat(chunks, size).toString("utf8");
 		let rpc: JsonRpcRequest;
 		try {
 			rpc = JSON.parse(body) as JsonRpcRequest;

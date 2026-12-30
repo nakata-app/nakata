@@ -29,6 +29,7 @@ const MAX_REPLY_CHARS = 24_000;
 const PEER_LIVE_MS = 12_000;
 export const PEER_CLIENT_AWAKE_MS = 15_000;
 const HEARTBEAT_MS = 2_000;
+const CLIENT_SEEN_FLUSH_INTERVAL_MS = 1_000;
 const DEFAULT_POLL_MS = 350;
 const INITIAL_REPLY_REPLAY_MS = 60_000;
 
@@ -326,6 +327,8 @@ export class PeerChannelEndpoint {
 	private readonly record: PeerChannelPeer;
 	private timer: ReturnType<typeof setInterval> | null = null;
 	private closed = false;
+	private lastWrittenAt = 0;
+	private lastWrittenClientSeenAt = 0;
 
 	constructor(options: RegisterPeerChannelOptions) {
 		const peerId = validateId(options.peerId, "peer id");
@@ -363,15 +366,20 @@ export class PeerChannelEndpoint {
 
 	markClientSeen(): void {
 		if (this.closed) return;
-		this.record.clientSeenAt = Date.now();
-		this.writeHeartbeat();
+		const now = Date.now();
+		this.record.clientSeenAt = now;
+		if (this.lastWrittenClientSeenAt === 0 || now - this.lastWrittenAt >= CLIENT_SEEN_FLUSH_INTERVAL_MS) {
+			this.writeHeartbeat(now);
+		}
 	}
 
-	private writeHeartbeat(): void {
+	private writeHeartbeat(now = Date.now()): void {
 		if (this.closed) return;
-		this.record.updatedAt = Date.now();
+		this.record.updatedAt = now;
 		try {
 			atomicWrite(this.recordPath, this.record);
+			this.lastWrittenAt = now;
+			this.lastWrittenClientSeenAt = this.record.clientSeenAt;
 		} catch {
 			// Presence is best effort. Inbox still works for an already-known peer.
 		}

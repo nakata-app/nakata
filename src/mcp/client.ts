@@ -5,7 +5,6 @@
 // close() and on a fatal transport error, no leaked child processes.
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { StringDecoder } from "node:string_decoder";
 import { buildMcpSpawnSpec, guardMcpSink, guardMcpResource, isolateMcpOutput, isolateMcpResource, isolateMcpPrompt, rejectMcpServerRequest, scrubMcpValue, type McpSecurityOptions } from "./security-proxy.ts";
 import { admitCatalogManifest } from "./catalog.ts";
 import type {
@@ -117,8 +116,7 @@ export class McpClient {
 	private proc: ChildProcess | null = null;
 	private nextId = 1;
 	private readonly pending = new Map<number, Pending>();
-	private readonly decoder = new StringDecoder("utf8");
-	private buffer = "";
+	private pendingChunks: Buffer[] = [];
 	private bufferBytes = 0;
 	private closed = false;
 	private startError: Error | null = null;
@@ -207,25 +205,43 @@ export class McpClient {
 	}
 
 	private onData(chunk: Buffer): void {
-		if (this.closed) return;
-		// Enforce the UTF-8 byte cap BEFORE decoding into `this.buffer` so a
-		// single >16 MiB burst is rejected before doubling memory.
+		if (this.closed || chunk.length === 0) return;
+		// Enforce the UTF-8 byte cap BEFORE decoding so a >16 MiB burst is
+		// rejected without quadratic string copying or doubling memory.
 		this.bufferBytes += chunk.length;
 		if (this.bufferBytes > MAX_BUFFER_BYTES) {
-			this.buffer = "";
+			this.pendingChunks = [];
 			this.bufferBytes = 0;
 			this.failAll(new Error(`MCP server '${this.name}' exceeded ${MAX_BUFFER_BYTES} byte buffer`));
 			this.close();
 			return;
 		}
-		this.buffer += this.decoder.write(chunk);
-		// Messages are newline-delimited; process every complete line.
-		let nl: number;
-		let consumedLine = false;
-		while (!this.closed && (nl = this.buffer.indexOf("\n")) !== -1) {
-			consumedLine = true;
-			const line = this.buffer.slice(0, nl).trim();
-			this.buffer = this.buffer.slice(nl + 1);
+		// Messages are newline-delimited. 0x0a ('\n') never occurs inside a
+		// multi-byte UTF-8 sequence, so scanning raw bytes in the incoming chunk
+		// is O(chunk.length) and preserves split multi-byte characters across chunks.
+		let pos = 0;
+		while (!this.closed) {
+			const nl = chunk.indexOf(0x0a, pos);
+			if (nl === -1) break;
+			const seg = chunk.subarray(pos, nl);
+			let lineBytesCount = seg.length;
+			let line: string;
+			if (this.pendingChunks.length === 0) {
+				line = seg.toString("utf8").trim();
+			} else {
+				for (const prev of this.pendingChunks) lineBytesCount += prev.length;
+				const assembled = Buffer.allocUnsafe(lineBytesCount);
+				let outOffset = 0;
+				for (const prev of this.pendingChunks) {
+					prev.copy(assembled, outOffset);
+					outOffset += prev.length;
+				}
+				seg.copy(assembled, outOffset);
+				this.pendingChunks = [];
+				line = assembled.toString("utf8").trim();
+			}
+			this.bufferBytes -= lineBytesCount + 1;
+			pos = nl + 1;
 			if (!line) continue;
 			let parsed: unknown;
 			try {
@@ -275,8 +291,8 @@ export class McpClient {
 				p.resolve(msg.result);
 			}
 		}
-		if (consumedLine && !this.closed) {
-			this.bufferBytes = Buffer.byteLength(this.buffer, "utf8");
+		if (!this.closed && pos < chunk.length) {
+			this.pendingChunks.push(chunk.subarray(pos));
 		}
 	}
 
@@ -417,7 +433,7 @@ export class McpClient {
 	close(): void {
 		if (this.closed) return;
 		this.closed = true;
-		this.buffer = "";
+		this.pendingChunks = [];
 		this.bufferBytes = 0;
 		this.failAll(new Error(`MCP server '${this.name}' closed`));
 		const proc = this.proc;

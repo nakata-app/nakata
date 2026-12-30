@@ -49,12 +49,34 @@ function flattenPromptMessages(messages: McpPromptMessage[] | undefined): string
 	return parts.join("\n\n");
 }
 
+const MCP_CONCURRENCY = 8;
+
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	const workerCount = Math.min(Math.max(1, concurrency), items.length);
+	const workers = Array.from({ length: workerCount }, async () => {
+		while (nextIndex < items.length) {
+			const idx = nextIndex++;
+			results[idx] = await fn(items[idx]!, idx);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
 export class McpManager {
 	private readonly clients: McpClient[] = [];
 	private readonly tools: Tool[] = [];
 	private readonly prompts: { client: McpClient; def: McpPromptDef }[] = [];
 	/** Configured but not yet connected (lazy). enableServer() moves them here→clients. */
 	private readonly deferred: McpServerConfig[] = [];
+	private readonly connecting = new Map<string, Promise<{ ok: boolean; message: string; tools: Tool[] }>>();
 	private started = false;
 	private log: (msg: string) => void = () => {};
 
@@ -211,9 +233,7 @@ export class McpManager {
 	/** Connect every deferred server (used by /mcp test diagnostics). */
 	async enableAllDeferred(): Promise<void> {
 		const names = this.deferredServerNames();
-		for (const name of names) {
-			await this.enableServer(name);
-		}
+		await mapWithConcurrency(names, MCP_CONCURRENCY, (name) => this.enableServer(name));
 	}
 
 	/**
@@ -242,6 +262,8 @@ export class McpManager {
 				tools: [],
 			};
 		}
+		const inFlight = this.connecting.get(trimmed);
+		if (inFlight) return inFlight;
 		const idx = this.deferred.findIndex((c) => c.name === trimmed);
 		if (idx < 0) {
 			const pending = this.deferredServerNames();
@@ -256,26 +278,34 @@ export class McpManager {
 			};
 		}
 		const cfg = this.deferred.splice(idx, 1)[0]!;
-		const tools = await this.connectOne(cfg);
-		if (!this.clients.some((c) => c.name === trimmed)) {
-			// connect failed; put config back so the model can retry
-			this.deferred.push(cfg);
-			return {
-				ok: false,
-				message: `Failed to connect MCP server '${trimmed}'. See stderr mcp log.`,
-				tools: [],
-			};
-		}
-		const toolNames = tools.map((t) => t.name);
-		return {
-			ok: true,
-			message:
-				`Connected MCP server '${trimmed}'` +
-				(toolNames.length
-					? ` (${toolNames.length} tools). Tools are available on the next turn: ${toolNames.slice(0, 12).join(", ")}${toolNames.length > 12 ? ", …" : ""}.`
-					: " (0 tools bridged)."),
-			tools,
-		};
+		const task = (async () => {
+			try {
+				const tools = await this.connectOne(cfg);
+				if (!this.clients.some((c) => c.name === trimmed)) {
+					// connect failed; put config back so the model can retry
+					this.deferred.push(cfg);
+					return {
+						ok: false,
+						message: `Failed to connect MCP server '${trimmed}'. See stderr mcp log.`,
+						tools: [],
+					};
+				}
+				const toolNames = tools.map((t) => t.name);
+				return {
+					ok: true,
+					message:
+						`Connected MCP server '${trimmed}'` +
+						(toolNames.length
+							? ` (${toolNames.length} tools). Tools are available on the next turn: ${toolNames.slice(0, 12).join(", ")}${toolNames.length > 12 ? ", …" : ""}.`
+							: " (0 tools bridged)."),
+					tools,
+				};
+			} finally {
+				this.connecting.delete(trimmed);
+			}
+		})();
+		this.connecting.set(trimmed, task);
+		return task;
 	}
 
 	/** Wrap one remote MCP tool as a Svelka Tool. */
@@ -349,15 +379,13 @@ export class McpManager {
 		const targets = server
 			? this.clients.filter((c) => c.name === server)
 			: this.clients;
-		const out: { server: string; resources: McpResource[] }[] = [];
-		for (const c of targets) {
+		return mapWithConcurrency(targets, MCP_CONCURRENCY, async (c) => {
 			try {
-				out.push({ server: c.name, resources: await c.listResources() });
+				return { server: c.name, resources: await c.listResources() };
 			} catch {
-				out.push({ server: c.name, resources: [] });
+				return { server: c.name, resources: [] };
 			}
-		}
-		return out;
+		});
 	}
 
 	/** Read one resource from a named server. */

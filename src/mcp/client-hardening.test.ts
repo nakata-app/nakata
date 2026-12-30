@@ -546,4 +546,27 @@ describe("McpClient transport hardening", () => {
 		const res = await client.callTool("greet", {});
 		expect(res.content?.[0]?.text).toBe("merhaba 🌍🚀");
 	});
+
+	test("handles multi-megabyte 1 KiB-chunked UTF-8 JSON-RPC response and resets bufferBytes", async () => {
+		const client = new McpClient({ name: "chunked-mb", command: "true", args: [], env: {} });
+		const payload = "ğüşıöç🚀".repeat(125_000);
+		const frame = Buffer.from(
+			`${JSON.stringify({ jsonrpc: "2.0", id: 77, result: { content: [{ type: "text", text: payload }] } })}\n`,
+			"utf8",
+		);
+		let resolved: unknown;
+		const pending = (client as unknown as {
+			pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>;
+		}).pending;
+		const timer = setTimeout(() => {}, 10_000);
+		pending.set(77, { resolve: (v) => { resolved = v; }, reject: (e) => { throw e; }, timer });
+
+		const onData = (client as unknown as { onData: (c: Buffer) => void }).onData.bind(client);
+		for (let off = 0; off < frame.length; off += 1024) {
+			onData(frame.subarray(off, Math.min(frame.length, off + 1024)));
+		}
+		clearTimeout(timer);
+		expect((resolved as { content: { text: string }[] }).content[0]!.text).toBe(payload);
+		expect((client as unknown as { bufferBytes: number }).bufferBytes).toBe(0);
+	});
 });
