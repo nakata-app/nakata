@@ -63,22 +63,68 @@ function readRegular(path: string, limit: number) {
 	} finally { closeSync(fd); }
 }
 
-function pinPath(dir: string) {
+export const DEFENSE_POLICY_VERSION = 1;
+
+export interface SkillCheckContext {
+	readonly pinDir: string;
+	readonly pinFiles: Set<string> | null;
+	readonly canonicalParents: Map<string, string>;
+}
+
+export function createSkillCheckContext(): SkillCheckContext {
+	const pinDir = join(homedir(), ".nakata", "skill-integrity");
+	let pinFiles: Set<string> | null = null;
+	try {
+		pinFiles = new Set(readdirSync(pinDir));
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+	}
+	return { pinDir, pinFiles, canonicalParents: new Map() };
+}
+
+function pinFileName(dir: string, ctx?: SkillCheckContext): string {
 	// Normalize aliases of the parent (macOS /var vs /private/var), while
 	// keeping the final link identity so retargeting it cannot lose the pin.
 	const parent = dirname(resolve(dir));
-	let canonical = parent;
-	try { canonical = realpathSync(parent); }
-	catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-	return join(homedir(), ".nakata", "skill-integrity", hash(join(canonical, basename(dir))) + ".json");
+	let canonical = ctx?.canonicalParents.get(parent);
+	if (canonical === undefined) {
+		canonical = parent;
+		try { canonical = realpathSync(parent); }
+		catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+		ctx?.canonicalParents.set(parent, canonical);
+	}
+	return hash(join(canonical, basename(dir))) + ".json";
+}
+
+function pinPath(dir: string, ctx?: SkillCheckContext) {
+	const dirBase = ctx ? ctx.pinDir : join(homedir(), ".nakata", "skill-integrity");
+	return join(dirBase, pinFileName(dir, ctx));
+}
+
+export function skillPinStamp(dir: string, ctx: SkillCheckContext): string {
+	if (!ctx.pinFiles || ctx.pinFiles.size === 0) return "";
+	const fileName = pinFileName(dir, ctx);
+	if (!ctx.pinFiles.has(fileName)) return "";
+	const file = join(ctx.pinDir, fileName);
+	try {
+		const st = lstatSync(file, { throwIfNoEntry: false });
+		if (!st) return "";
+		if (!st.isFile()) return "invalid";
+		return `${st.mtimeMs}:${st.size}:${st.ino}`;
+	} catch {
+		return "invalid";
+	}
 }
 
 export function pinnedSkill(dir: string) {
 	return !!getPin(dir);
 }
 
-function getPin(dir: string) {
-	const file = pinPath(dir);
+function getPin(dir: string, ctx?: SkillCheckContext) {
+	if (ctx && (!ctx.pinFiles || ctx.pinFiles.size === 0)) return undefined;
+	const name = pinFileName(dir, ctx);
+	if (ctx && !ctx.pinFiles!.has(name)) return undefined;
+	const file = ctx ? join(ctx.pinDir, name) : join(homedir(), ".nakata", "skill-integrity", name);
 	try {
 		const pin = JSON.parse(readRegular(file, 8192).toString());
 		if (!pin?.digest || !pin.markdown || !pin.source) throw new Error("Invalid skill record");
@@ -146,9 +192,18 @@ export function pinSkill(dir: string, expected: string) {
 }
 
 export function checkedSkill(file: string, metadata = false) {
+	return checkedSkillWithContext(file, metadata);
+}
+
+export function checkedSkillWithContext(
+	file: string,
+	metadata = false,
+	ctx?: SkillCheckContext,
+	resolvedDir?: string,
+) {
 	const dir = dirname(file);
-	const pin = getPin(dir);
-	if (pin && pin.source !== realpathSync(dir)) throw new Error("Skill link changed");
+	const pin = getPin(dir, ctx);
+	if (pin && pin.source !== (resolvedDir ?? realpathSync(dir))) throw new Error("Skill link changed");
 	if (metadata) {
 		const md = markdown(dir);
 		if (pin && pin.markdown !== md.digest) throw new Error("Skill instructions changed");

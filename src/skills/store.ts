@@ -9,8 +9,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
-import { primeJsonRecordsCache, readJsonRecordsCached, type RecordCache } from "../harness/record-cache.ts";
-import { join } from "node:path";
+import {
+  createIndexedRecordCache,
+  primeJsonRecordsIndexed,
+  readJsonRecordsIndexed,
+} from "../harness/record-cache.ts";
+import { join, resolve } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import { atomicWriteFile } from "../utils/atomic-write.ts";
@@ -121,13 +125,67 @@ function assertTreeFreeOfSymlinks(path: string): void {
   }
 }
 
+function scanSkillDirs(root: string): Map<string, boolean> | null {
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const map = new Map<string, boolean>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.isSymbolicLink()) map.set(entry.name, true);
+    else if (entry.isDirectory()) map.set(entry.name, false);
+  }
+  return map;
+}
+
+function assertSkillEntryPathsSafe(
+  skillsPrefix: string,
+  candidate: string,
+  skillDirs: Map<string, boolean> | null,
+): string {
+  const skillDir = `${skillsPrefix}${candidate}`;
+  if (skillDirs !== null) {
+    const isLink = skillDirs.get(candidate);
+    if (isLink === undefined) return "";
+    if (isLink) throw new Error(`agent skill store refuses symlink: ${skillDir}`);
+  } else {
+    const dirStat = lstatSync(skillDir, { throwIfNoEntry: false });
+    if (dirStat?.isSymbolicLink()) {
+      throw new Error(`agent skill store refuses symlink: ${skillDir}`);
+    }
+    if (!dirStat) return "";
+  }
+  const mdPath = `${skillDir}/SKILL.md`;
+  const mdStat = lstatSync(mdPath, { throwIfNoEntry: false });
+  if (mdStat?.isSymbolicLink()) {
+    throw new Error(`agent skill store refuses symlink: ${mdPath}`);
+  }
+  if (mdStat?.isFile()) {
+    return `${mdStat.mtimeMs}:${mdStat.size}:${mdStat.ino}`;
+  }
+  return "";
+}
+
 function assertRecordEntriesSafe(home: string, paths: AgentSkillPaths): void {
   if (!existsSync(paths.records)) return;
-  for (const name of readdirSync(paths.records)) {
+  const root = skillRoot(home);
+  const skillsPrefix = root.endsWith("/") ? root : `${root}/`;
+  const recordsPrefix = paths.records.endsWith("/") ? paths.records : `${paths.records}/`;
+  const skillDirs = scanSkillDirs(root);
+  for (const entry of readdirSync(paths.records, { withFileTypes: true })) {
+    const name = entry.name;
     if (!name.endsWith(".json")) continue;
-    assertNoSymlink(join(paths.records, name));
+    const recordFile = `${recordsPrefix}${name}`;
+    if (entry.isSymbolicLink()) {
+      throw new Error(`agent skill store refuses symlink: ${recordFile}`);
+    }
+    assertNoSymlink(recordFile);
     const candidate = name.slice(0, -5);
-    if (SAFE_NAME.test(candidate)) assertSkillPathsSafe(home, paths, candidate);
+    if (SAFE_NAME.test(candidate)) assertSkillEntryPathsSafe(skillsPrefix, candidate, skillDirs);
   }
 }
 
@@ -209,21 +267,56 @@ export function injectableAgentSkills(
   });
 }
 
-const readOnlySkillCache: RecordCache<AgentSkillRecord> = new Map();
+const readOnlySkillCache = createIndexedRecordCache<AgentSkillRecord>();
+const checkedSkillMdStampsByHome = new Map<string, Map<string, string>>();
+
+export function getCheckedSkillMdStamps(home: string = runtimeHome()): ReadonlyMap<string, string> | undefined {
+  return checkedSkillMdStampsByHome.get(resolve(home));
+}
 
 export function listAgentSkillsReadOnly(home: string = runtimeHome()): readonly AgentSkillRecord[] {
   const paths = skillLearningPaths(home);
   assertSkillPathsSafe(home, paths);
-  if (!existsSync(paths.records)) return [];
-  assertRecordEntriesSafe(home, paths);
-  return readJsonRecordsCached(paths.records, readRecord, readOnlySkillCache);
+  const root = skillRoot(home);
+  const skillsPrefix = root.endsWith("/") ? root : `${root}/`;
+  const skillDirs = scanSkillDirs(root);
+  const mdStamps = new Map<string, string>();
+  const records = readJsonRecordsIndexed({
+    dir: paths.records,
+    indexPath: join(paths.root, "records.index.json"),
+    read: readRecord,
+    cache: readOnlySkillCache,
+    rejectSymlinkEntries: true,
+    symlinkErrorPrefix: "agent skill store",
+    onEntry: (fileName) => {
+      const candidate = fileName.slice(0, -5);
+      if (SAFE_NAME.test(candidate)) {
+        mdStamps.set(candidate, assertSkillEntryPathsSafe(skillsPrefix, candidate, skillDirs));
+      }
+    },
+  });
+  checkedSkillMdStampsByHome.set(resolve(home), mdStamps);
+  return records;
 }
 
 export function primeAgentSkillsReadOnly(home: string = runtimeHome()): Promise<void> {
   const paths = skillLearningPaths(home);
   assertSkillPathsSafe(home, paths);
-  assertRecordEntriesSafe(home, paths);
-  return primeJsonRecordsCache(paths.records, parseRecord, readOnlySkillCache);
+  const root = skillRoot(home);
+  const skillsPrefix = root.endsWith("/") ? root : `${root}/`;
+  const skillDirs = scanSkillDirs(root);
+  return primeJsonRecordsIndexed({
+    dir: paths.records,
+    indexPath: join(paths.root, "records.index.json"),
+    read: readRecord,
+    cache: readOnlySkillCache,
+    rejectSymlinkEntries: true,
+    symlinkErrorPrefix: "agent skill store",
+    onEntry: (fileName) => {
+      const candidate = fileName.slice(0, -5);
+      if (SAFE_NAME.test(candidate)) assertSkillEntryPathsSafe(skillsPrefix, candidate, skillDirs);
+    },
+  });
 }
 
 export function listAgentSkills(home: string = runtimeHome()): AgentSkillRecord[] {
