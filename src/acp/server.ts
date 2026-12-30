@@ -16,6 +16,9 @@ import { runQuery } from "../agent/query.ts";
 import { createProviderChain, resolveProviderConfig } from "../provider/index.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { buildRegistry } from "../cli/registry-setup.ts";
+import { runtimeHome } from "../profile/runtime.ts";
+import { resolveSessionIsolationHooks } from "../safety/isolation-policy-loader.ts";
+import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { makeExecuteTool } from "../tools/registry.ts";
 import { buildUserMessage } from "../cli/at-mention.ts";
@@ -53,6 +56,7 @@ interface SessionState {
 	permConfig: PermissionConfig;
 	cwd: string;
 	messages: ConversationMessage[];
+	isolationHooks?: McpIsolationHooks;
 	abort?: AbortController;
 }
 
@@ -246,6 +250,11 @@ function buildSession(cwd: string): SessionState {
 		readFileState: new Map(),
 	};
 	const handle = createSession(cwd);
+	const isolationHooks = resolveSessionIsolationHooks({
+		cwd,
+		home: runtimeHome(),
+		builtins: registry.all().map((t) => t.name),
+	});
 	return {
 		provider,
 		model: providerConfig.model,
@@ -257,6 +266,7 @@ function buildSession(cwd: string): SessionState {
 		permConfig,
 		cwd,
 		messages: [],
+		isolationHooks,
 	};
 }
 
@@ -277,7 +287,7 @@ async function runPrompt(
 		systemPrompt: state.systemPrompt,
 		maxTokens: state.maxTokens,
 		tools: () => state.registry.toDefinitions(),
-		executeTool: makeExecuteTool(state.registry, state.ctx),
+		executeTool: makeExecuteTool(state.registry, state.ctx, undefined, state.isolationHooks),
 		toolIsConcurrencySafe: (name) => state.registry.get(name)?.concurrencySafe ?? false,
 		messages: [...state.messages, buildUserMessage(text)],
 		permission: {

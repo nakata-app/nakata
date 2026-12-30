@@ -13,6 +13,7 @@ import { normalizeHookSettings } from "../hooks/config.ts";
 import { HookManager } from "../hooks/manager.ts";
 import { LspManager } from "../lsp/index.ts";
 import { McpManager } from "../mcp/index.ts";
+import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
 import { wireMcpContext } from "../mcp/wire.ts";
 import type { PermissionConfig } from "../permission/types.ts";
 import { loadConfiguredPlugins } from "../plugins/loader.ts";
@@ -265,10 +266,14 @@ export async function startHeadlessMcpAndLsp(opts: {
 	commandRegistry: CommandRegistry;
 	developmentChild: boolean;
 	lean: boolean;
+	isolationHooks?: McpIsolationHooks;
 	writeStderr?: (chunk: string) => void;
 }): Promise<{ mcp: McpManager; lsp: LspManager }> {
 	const writeStderr = opts.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
-	const mcp = new McpManager(opts.ctx.cwd);
+	const mcp = new McpManager(
+		opts.ctx.cwd,
+		opts.isolationHooks ? { isolation: opts.isolationHooks } : undefined,
+	);
 	if (!opts.developmentChild) {
 		await mcp.start((msg) => writeStderr(`${msg}\n`), { forceLazy: true });
 	}

@@ -78,23 +78,25 @@ export function isLessonTrialEligible(lesson: AgentLessonRecord): boolean {
 	return lessonHasCheckableClaim(lesson.description) || lessonHasCheckableClaim(lesson.body);
 }
 
-/** Enforce repository and tool-schema boundaries when applicability scope exists. */
+/** Enforce repository, tool-schema, and check boundaries; scoped/unverified lessons fail closed on missing context. */
 export function isLessonApplicable(lesson: AgentLessonRecord, context?: LessonContext): boolean {
-	if (!context) return true;
 	const app = lesson.applicability;
+	if (!lesson.verified) {
+		if (!context?.cwdDigest) return false;
+		if (app?.toolSchemaDigest && !context.toolSchemaDigest) return false;
+	}
 	if (!app) return true;
-	if (app.cwdDigest && context.cwdDigest && app.cwdDigest !== context.cwdDigest) {
+	if (app.cwdDigest && (!context?.cwdDigest || app.cwdDigest !== context.cwdDigest)) {
 		return false;
 	}
 	if (
 		app.toolSchemaDigest &&
-		context.toolSchemaDigest &&
-		app.toolSchemaDigest !== context.toolSchemaDigest
+		(!context?.toolSchemaDigest || app.toolSchemaDigest !== context.toolSchemaDigest)
 	) {
 		return false;
 	}
 	if (
-		context.requiredChecks &&
+		context?.requiredChecks &&
 		context.requiredChecks.length > 0 &&
 		app.requiredChecks.length > 0
 	) {

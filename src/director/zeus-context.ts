@@ -1,7 +1,13 @@
 // Worker context is isolated from dispatch; bodies preserved from 811473fd.
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import type { ZeusProfile } from "./profiles.ts";
 import { listAgentLessons } from "../harness/auto-lesson.ts";
-import { injectableLessons, retrieveLessonsBySimilarity } from "../harness/lesson-retrieval.ts";
+import {
+	injectableLessons,
+	type LessonContext,
+	retrieveLessonsBySimilarity,
+} from "../harness/lesson-retrieval.ts";
 
 export function microPrompt(profile: ZeusProfile, memory?: string): string {
 	const canWrite = profile.tools.some((t) =>
@@ -35,9 +41,30 @@ Rules:
 - ${modifyRule} Max ${profile.maxTurns} turns.`;
 }
 
-export function defaultLessonRetriever(query: string, topK = 3): string {
+export function workerLessonContext(
+	cwd?: string,
+	tools?: ReadonlyArray<{ name: string; description: string; parametersJsonSchema: Record<string, unknown> }>,
+): LessonContext | undefined {
+	const cwdDigest = cwd?.trim()
+		? createHash("sha256").update(resolve(cwd)).digest("hex")
+		: undefined;
+	const toolSchemaDigest = tools?.length
+		? createHash("sha256").update(JSON.stringify(tools)).digest("hex")
+		: undefined;
+	if (!cwdDigest && !toolSchemaDigest) return undefined;
+	return {
+		...(cwdDigest ? { cwdDigest } : {}),
+		...(toolSchemaDigest ? { toolSchemaDigest } : {}),
+	};
+}
+
+export function defaultLessonRetriever(
+	query: string,
+	topK = 3,
+	context?: LessonContext,
+): string {
 	try {
-		const lessons = injectableLessons(listAgentLessons());
+		const lessons = injectableLessons(listAgentLessons(), context);
 		if (lessons.length === 0) return "";
 		const hits = retrieveLessonsBySimilarity(query, lessons, topK);
 		if (hits.length === 0) return "";

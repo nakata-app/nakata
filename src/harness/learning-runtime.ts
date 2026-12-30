@@ -51,6 +51,7 @@ interface Candidate {
 	quality: number;
 	successCount: number;
 	evidenceCount?: number;
+	requiredChecks?: readonly string[];
 }
 
 const GENERIC = new Set([
@@ -213,6 +214,11 @@ function lessonCandidate(record: AgentLessonRecord): Candidate {
 		...checks,
 		...(record.applicability?.triggerTokens ?? []),
 	].join(" ");
+	const enforcedChecks = record.applicability?.requiredChecks.length
+		? [...record.applicability.requiredChecks]
+		: !record.verified && record.provenance.checks.length > 0
+			? [...record.provenance.checks]
+			: undefined;
 	const candidate: Candidate = {
 		source: "lesson",
 		name: record.name,
@@ -222,6 +228,7 @@ function lessonCandidate(record: AgentLessonRecord): Candidate {
 		quality: empiricalQuality(record.successCount, record.failureCount, record.recentUses),
 		successCount: record.successCount,
 		evidenceCount: record.applicability?.supportingEpisodeIds.length,
+		...(enforcedChecks ? { requiredChecks: enforcedChecks } : {}),
 	};
 	lessonCandidateCache.set(record, candidate);
 	return candidate;
@@ -339,6 +346,7 @@ export function prepareLearningExecution(options: {
 	limit?: number;
 	maxChars?: number;
 	toolSchemaDigest?: string;
+	requiredChecks?: readonly string[];
 }): LearningExecutionReceipt {
 	// Repository membership is not relevance. A greeting in a familiar cwd must
 	// not pull project lessons into the prompt; admission is driven by the task.
@@ -346,6 +354,7 @@ export function prepareLearningExecution(options: {
 	const context: LessonContext = {
 		cwdDigest: hash(resolve(options.cwd)),
 		...(options.toolSchemaDigest ? { toolSchemaDigest: options.toolSchemaDigest } : {}),
+		...(options.requiredChecks?.length ? { requiredChecks: options.requiredChecks } : {}),
 	};
 	const all = [...candidates(options.home, context), ...developmentCandidates(options.cwd)];
 	const documentFrequency = new Map<string, number>();
@@ -461,6 +470,7 @@ export function applyLearningOutcome(options: {
 		options.episode.stopReason,
 	].join(" "));
 	const scored: string[] = [];
+	const passedCheckNames = new Set(passedChecks.map((check) => check.name.trim().toLowerCase()));
 	const outcomeContext: LessonContext = {
 		...(options.episode.repository?.cwdDigest
 			? { cwdDigest: options.episode.repository.cwdDigest }
@@ -480,6 +490,15 @@ export function applyLearningOutcome(options: {
 		if (!current || hash(current.evidence) !== item.contentHash) continue;
 		if (!item.matchedTokens.some((token) => evidenceTokens.has(token))) continue;
 		if (item.source === "lesson") {
+			if (
+				success &&
+				current.requiredChecks?.length &&
+				!current.requiredChecks.every((req) => passedCheckNames.has(req.trim().toLowerCase()))
+			) {
+				// Passing unrelated checks (e.g. "lint docs" when lesson requires "bun test widget")
+				// must never grant success or promote verified=true.
+				continue;
+			}
 			recordLessonUse({
 				home: options.home,
 				name: item.name,

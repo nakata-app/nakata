@@ -13,7 +13,8 @@
 import type { LLMProvider } from "../provider/provider.ts";
 import { markSessionRewriteBase } from "../session/rewrite-guard.ts";
 import type { ConversationMessage } from "../types/core.ts";
-import { recentUserTurns, prepareSummaryInput, trimToolOutputs, sanitizeToolPairs, summarizeWithModelFallback } from "./compaction.ts";
+import { createTaskRuleArchive, recentUserTurns, type TaskConstraintRule } from "./task-intent.ts";
+import { prepareSummaryInput, trimToolOutputs, sanitizeToolPairs, summarizeWithModelFallback } from "./compaction.ts";
 import {
 	type WorkState,
 	extractWorkStateUpdate,
@@ -52,6 +53,8 @@ export interface AnchoredCompactOptions {
   workState?: WorkState;
   /** Best-effort callback after a valid work-state refresh. */
   onWorkStateUpdate?: (state: WorkState) => void;
+  /** Persistent session/archived Cyrene task constraints to preserve verbatim across compaction. */
+  taskRules?: TaskConstraintRule;
 }
 
 // ---------------------------------------------------------------------------
@@ -306,12 +309,16 @@ export async function compactAnchored(
     ? renderWorkStateCompact(workStateUpdate)
     : "";
 
-  // Build result
+  // Build result (preserve full Cyrene task constraints verbatim regardless of summary slot cap)
+  const ruleArchive = createTaskRuleArchive(opts?.taskRules);
+  ruleArchive.applyMessages(messages);
+  const preservedConstraintBlock = ruleArchive.renderSummaryBlock();
   const summaryMessage: ConversationMessage = {
     type: "system",
     content:
       `[Earlier conversation summary]\n${cleanSummary}` +
-      (stateBlock ? `\n\n[Work state, refreshed]\n${stateBlock}` : ""),
+      (stateBlock ? `\n\n[Work state, refreshed]\n${stateBlock}` : "") +
+      (preservedConstraintBlock ? `\n\n${preservedConstraintBlock}` : ""),
   };
 
   const keep = recentUserTurns(messages);

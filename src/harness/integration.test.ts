@@ -186,8 +186,9 @@ describe("runSelfImprovingPipeline", () => {
 		}
 	});
 
-	test("failing holdout blocks proposal acceptance and Sleep evidence reports verificationTokens", () => {
+	test("failing holdout persistently rejects proposals even with promotionEvidence and Sleep promotes clean runs", () => {
 		const isolated = mkdtempSync(join(tmpdir(), "svelka-cls-rsi-int-"));
+		const promotedHome = mkdtempSync(join(tmpdir(), "svelka-cls-rsi-prom-"));
 		try {
 			const lesson = {
 				name: "int-lesson",
@@ -209,18 +210,45 @@ describe("runSelfImprovingPipeline", () => {
 			// Seed 2 failures so the 3rd triggers proposal generation
 			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "f-1" }), home: isolated });
 			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "f-2" }), home: isolated });
-			// 3rd failure with a FAILING holdout episode must block auto-acceptance
+			// 3rd failure with a FAILING holdout episode must reject persistently even if positive promotionEvidence is passed
 			const blocked = runSelfImprovingPipeline({
 				episode: baseEpisode({ episodeId: "f-3" }),
 				lessons: [lesson],
 				holdoutEpisodes: [baseEpisode({ episodeId: "holdout-bad" })],
+				promotionEvidence: {
+					proposalHash: "prop-int-bypass-attempt",
+					baselineHash: "base-int-1",
+					fixed: 5,
+					negativeFlips: 0,
+					heldOutDelta: 0.2,
+					noiseFloor: 0.01,
+					verificationTokens: 111,
+				},
 				home: isolated,
 			});
 			expect(blocked.regressionGate?.verdict).toBe("REJECT");
 			expect(blocked.newProposals.length).toBeGreaterThan(0);
 			expect(blocked.proposalReview?.accepted).toEqual([]);
 
-			// Passing holdout + Sleep PromotionEvidence promotes pending proposals and logs verificationTokens
+			// Subsequent normal turn must NOT accept the holdout-rejected proposal
+			const followUpNormal = runSelfImprovingPipeline({
+				episode: baseEpisode({
+					episodeId: "ok-after-holdout-fail",
+					outcome: "VERIFIED",
+					toolTrace: [tool("Edit", false)],
+					checks: [check("unit", "passed")],
+					stopReason: "stop",
+				}),
+				lessons: [lesson],
+				home: isolated,
+			});
+			expect(followUpNormal.proposalReview?.accepted).toEqual([]);
+
+			// Clean run: Wake generates & scopes proposal, then passing holdout + Sleep PromotionEvidence promotes to permanent
+			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "p-1" }), home: promotedHome });
+			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "p-2" }), home: promotedHome });
+			runSelfImprovingPipeline({ episode: baseEpisode({ episodeId: "p-3" }), home: promotedHome });
+
 			const promoted = runSelfImprovingPipeline({
 				episode: baseEpisode({
 					episodeId: "ok-4",
@@ -244,7 +272,7 @@ describe("runSelfImprovingPipeline", () => {
 					noiseFloor: 0.01,
 					verificationTokens: 777,
 				},
-				home: isolated,
+				home: promotedHome,
 			});
 			expect(promoted.regressionGate?.verdict).toBe("ACCEPT");
 			expect(promoted.proposalReview?.accepted.length).toBeGreaterThan(0);
@@ -277,11 +305,12 @@ describe("runSelfImprovingPipeline", () => {
 					heldOutDelta: -0.02,
 					verificationTokens: 120,
 				},
-				home: isolated,
+				home: promotedHome,
 			});
 			expect(calibrated.report).toContain("verification tokens:");
 		} finally {
 			rmSync(isolated, { recursive: true, force: true });
+			rmSync(promotedHome, { recursive: true, force: true });
 		}
 	});
 });

@@ -26,11 +26,13 @@ import { planSwarmIntelligence } from "../swarm/intelligence.ts";
 import { ToolRegistry, makeExecuteTool } from "../tools/registry.ts";
 import type { ToolContext } from "../tools/types.ts";
 import type { HookManager } from "../hooks/manager.ts";
+import type { McpIsolationHooks } from "../mcp/security-proxy.ts";
+import type { LessonContext } from "../harness/lesson-retrieval.ts";
 import { detectProviderType, runtimeEffort } from "../provider/index.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import { consumeWorkerStream, formatToolActivity, type ZeusProgressEvent } from "./worker-stream.ts";
-import { defaultLessonRetriever, microPrompt } from "./zeus-context.ts";
-export { defaultLessonRetriever, microPrompt } from "./zeus-context.ts";
+import { defaultLessonRetriever, microPrompt, workerLessonContext } from "./zeus-context.ts";
+export { defaultLessonRetriever, microPrompt, workerLessonContext } from "./zeus-context.ts";
 import {
 	recordProviderFailure,
 	recordProviderSuccess,
@@ -109,6 +111,7 @@ export interface DispatchZeusDeps {
 	onAsk?: (call: ToolCall) => Promise<"allow" | "deny">;
 	hooks?: HookManager;
 	signal?: AbortSignal;
+	delegationIsolation?: McpIsolationHooks;
 	/** Called on worker start/done/error so the TUI can show live progress. */
 	onProgress?: (event: ZeusProgressEvent) => void;
 	/**
@@ -126,7 +129,7 @@ export interface DispatchZeusDeps {
 	 * A throwing retriever must never take a worker down: failures degrade to
 	 * "no memory" silently.
 	 */
-	lessonRetriever?: (query: string) => string;
+	lessonRetriever?: (query: string, context?: LessonContext) => string;
 }
 
 export function parseZeusOutput(text: string): ReturnType<typeof parseZeusEvidence> {
@@ -270,11 +273,12 @@ export async function runZeus(
 		// them into the worker's system prompt. LLM-free and deterministic
 		// (lexical similarity, no model call). A failure here must never take the
 		// worker down — degrade to "no memory" and proceed.
+		const workerContext = workerLessonContext(subCtx.cwd, subTools);
 		let memory = "";
 		try {
 			memory = deps.lessonRetriever
-				? deps.lessonRetriever(task.task)
-				: defaultLessonRetriever(task.task);
+				? deps.lessonRetriever(task.task, workerContext)
+				: defaultLessonRetriever(task.task, 3, workerContext);
 		} catch {
 			memory = "";
 		}
@@ -299,7 +303,7 @@ ${evidencePrompt("Verify the assigned task directly using evidence.", true)}`
 			maxTokens: deps.maxTokens,
 			reasoningEffort: runtimeEffort(),
 			tools: subTools,
-			executeTool: makeExecuteTool(subRegistry, subCtx),
+			executeTool: makeExecuteTool(subRegistry, subCtx, undefined, deps.delegationIsolation),
 			verificationScope,
 			// Optional lessons + context ride ahead of the bare task so a mechanical
 			// subtask sees the wider ask without busting sibling workers' KV prefix.

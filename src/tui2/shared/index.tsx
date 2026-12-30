@@ -42,6 +42,7 @@ import { normalizeHookSettings } from "../../hooks/config.ts";
 import { HookManager } from "../../hooks/manager.ts";
 import { LspManager } from "../../lsp/manager.ts";
 import { McpManager } from "../../mcp/manager.ts";
+import type { McpIsolationHooks } from "../../mcp/security-proxy.ts";
 import { deferredMcpPromptSection, wireMcpContext } from "../../mcp/wire.ts";
 import { ensureMnemonicsDaemon } from "../../memory/mnemonics-daemon.ts";
 import type { PermissionConfig, PermissionMode } from "../../permission/types.ts";
@@ -64,6 +65,7 @@ import {
 } from "../../provider/index.ts";
 import type { LLMProvider } from "../../provider/provider.ts";
 import { warmUpModel } from "../../provider/warmup.ts";
+import { resolveSessionIsolationHooks } from "../../safety/isolation-policy-loader.ts";
 import { resolveSandbox, type SandboxSettings } from "../../sandbox/index.ts";
 import {
 	canUseSessionMemoryCache,
@@ -152,6 +154,8 @@ export interface TuiRuntime {
 			isError?: boolean;
 		}) => void;
 	};
+	/** Host-owned MCP/tool isolation hooks loaded at boot when configured. */
+	isolationHooks?: McpIsolationHooks;
 	/** Optional high-stake tool-call capture for counterfactual exploration. */
 	shadowCapture?: (call: ToolCall) => void;
 	/** Inject usable shadow ledger priors into high-stake tool results. */
@@ -261,9 +265,18 @@ export async function buildTuiRuntime(
 	});
 	const shadowModulePromise = import("../../shadow/engine.js");
 
+	const isolationHooks = resolveSessionIsolationHooks({
+		cwd: ctx.cwd,
+		home: runtimeHome(),
+		builtins: registry.all().map((t) => t.name),
+	});
+
 	// MCP: connect eager servers + register bridged tools BEFORE the system prompt.
 	// Lazy servers stay deferred until the model calls EnableMcp.
-	const mcp = new McpManager(ctx.cwd);
+	const mcp = new McpManager(
+		ctx.cwd,
+		isolationHooks ? { isolation: isolationHooks } : undefined,
+	);
 	await mcp.start(log, { forceLazy: true });
 	for (const t of mcp.bridgedTools()) registry.register(t);
 	// MCP prompts → slash commands (/mcp__<server>__<prompt>); built-in/user
@@ -591,6 +604,7 @@ export async function buildTuiRuntime(
 			).join("\n\n"),
 		baseRegistry: registry,
 		baseCtx: ctx,
+		delegationIsolation: isolationHooks,
 		permission: { config: permConfig, ctx: { cwd: ctx.cwd } },
 		hooks,
 		signal: ac.signal,
@@ -660,6 +674,7 @@ export async function buildTuiRuntime(
 		ctx, provider, model: providerConfig.model, maxTokens,
 		registry, permission: { config: permConfig, ctx: { cwd: ctx.cwd } }, hooks, signal: ac.signal,
 		onProgress: (ev) => zeusProgressRef.current?.(ev),
+		delegationIsolation: isolationHooks,
 	});
 
 	// Counterfactual decision intelligence. Headless already wires this engine;
@@ -815,6 +830,7 @@ export async function buildTuiRuntime(
 		signal: ac.signal,
 		zeusProgressRef,
 		bgSubagentCompleteRef,
+		isolationHooks,
 		shadowCapture,
 		shadowPriors,
 		setShadowSession: (sessionId) => shadowUniverse?.setSessionId(sessionId),

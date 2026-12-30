@@ -17,6 +17,7 @@
 //   applied.json        — accepted improvements (mutable)
 //   proposal-log.jsonl  — every proposal create/accept/reject, append-only
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
@@ -49,20 +50,40 @@ export interface EpisodeSummary {
   durationMs: number;
   tokens: { input: number; output: number };
   stopReason: string;
+  cwdDigest?: string;
 }
 
 export type PromotionDecision = "scoped" | "promote" | "reject" | "needs_data";
 
 export type PromotionTier = "scoped" | "permanent";
 
+export interface ImprovementScope {
+  cwdDigest?: string;
+  domainTokens?: string[];
+}
+
 export interface PromotionEvidence {
+  proposalId?: string;
+  evaluationId?: string;
   proposalHash: string;
   baselineHash: string;
   fixed: number;
   negativeFlips: number;
   heldOutDelta?: number;
   noiseFloor?: number;
+  baselineMeasurements?: readonly number[];
   verificationTokens: number;
+}
+
+export interface EvaluationLedgerEntry {
+  evaluationId: string;
+  proposalId: string;
+  proposalHash: string;
+  baselineHash: string;
+  decision: PromotionDecision;
+  accepted: boolean;
+  verificationTokens: number;
+  recordedAt: string;
 }
 
 /**
@@ -136,12 +157,16 @@ export interface ImprovementProposal {
   promotionDecision?: PromotionDecision;
   verificationTokens?: number;
   promotionEvidenceHash?: string;
-  /**
-   * Provenance: the counter-free key of the detected pattern this came from
-   * (`tool_selection:tool-failures:Bash`). Grouping for dedup uses the
-   * improvement payload instead, so proposals written before this field existed
-   * still group correctly; this field explains WHY a proposal was raised.
-   */
+  /** Canonical hash of domain + improvement payload. */
+  proposalHash?: string;
+  /** Baseline version bound during Wake/Sleep evaluation. */
+  baselineHash?: string;
+  /** Repo/task scope restricting "scoped" (Wake) prompt injection. */
+  scope?: ImprovementScope;
+  /** Set when holdout validation rejected this proposal (blocks future Wake/Sleep re-accept). */
+  holdoutRejected?: boolean;
+  rejectionReason?: string;
+  /** Provenance: the counter-free key of the detected pattern this came from */
   patternKey?: string;
 }
 
@@ -151,6 +176,23 @@ export interface MetaPaths {
   proposals: string;
   applied: string;
   proposalLog: string;
+  evaluations: string;
+}
+
+export function computeProposalHash(
+  proposal: Pick<ImprovementProposal, "domain" | "improvement">,
+): string {
+  return `sha256:${createHash("sha256")
+    .update(
+      JSON.stringify({
+        domain: proposal.domain,
+        type: proposal.improvement.type,
+        target: proposal.improvement.target,
+        content: proposal.improvement.content,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 24)}`;
 }
 
 // ── Paths ────────────────────────────────────────────────────────────────────
@@ -173,6 +215,7 @@ function metaPaths(home: string = runtimeHome()): MetaPaths {
     proposals: join(root, "proposals.json"),
     applied: join(root, "applied.json"),
     proposalLog: join(root, "proposal-log.jsonl"),
+    evaluations: join(root, "evaluations.json"),
   };
 }
 
@@ -240,6 +283,7 @@ export function summarizeEpisode(episode: EpisodeOutcome): EpisodeSummary {
     durationMs: episode.durationMs,
     tokens: episode.tokens,
     stopReason: redactSecrets(episode.stopReason).text,
+    ...(episode.repository?.cwdDigest ? { cwdDigest: episode.repository.cwdDigest } : {}),
   };
 }
 
@@ -427,12 +471,74 @@ export function analyzePatterns(home: string = runtimeHome()): DetectedPattern[]
 
 // ── Proposal Generation ──────────────────────────────────────────────────────
 
+const SCOPE_STOPWORDS = new Set([
+  "the", "and", "for", "from", "with", "into", "when", "that", "this", "before",
+  "after", "if", "of", "to", "in", "on", "by", "or", "is", "are", "be", "not",
+  "do", "recent", "episodes", "tool", "keeps", "failing", "produced", "no",
+  "check", "investigate", "repeated", "failures", "consider", "alternatives",
+  "verify", "input", "format", "file", "existence", "choose", "supported",
+  "alternative", "inspect", "its", "output", "fix", "underlying", "cause",
+  "rerun", "proceeding", "break", "tasks", "smaller", "steps", "avoid",
+  "incomplete", "work", "turn", "sub", "complete", "them", "incrementally",
+  "optimize", "usage", "being", "more", "concise", "read", "files", "selectively",
+  "entirely", "use", "grep", "glob", "locate", "relevant", "sections", "reading",
+  "handle", "errors", "switching", "models", "backing", "off", "switch",
+  "different", "model", "provider", "back", "blindly", "retry", "same", "request",
+  "tool_selection", "error_handling", "workflow", "prompt", "failures",
+]);
+
+export function extractProposalDomainTokens(...parts: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const part of parts) {
+    for (const raw of part.toLowerCase().match(/[a-z0-9_.-]+/g) ?? []) {
+      const cleaned = raw.replace(/^[._-]+|[._-]+$/g, "");
+      if (cleaned.length < 2 || SCOPE_STOPWORDS.has(cleaned)) continue;
+      out.add(cleaned);
+    }
+  }
+  return [...out];
+}
+
+function inferProposalScope(
+  pattern: DetectedPattern,
+  proposal: Pick<ImprovementProposal, "description" | "improvement">,
+  episodesById: ReadonlyMap<string, EpisodeSummary>,
+  fallbackCwdDigest?: string,
+): ImprovementScope {
+  const cwdDigests = new Set<string>();
+  for (const id of pattern.episodeIds) {
+    const digest = episodesById.get(id)?.cwdDigest;
+    if (digest) cwdDigests.add(digest);
+  }
+  const cwdDigest =
+    cwdDigests.size === 1
+      ? [...cwdDigests][0]
+      : cwdDigests.size === 0 && fallbackCwdDigest
+        ? fallbackCwdDigest
+        : undefined;
+  const domainTokens = extractProposalDomainTokens(
+    pattern.key,
+    pattern.pattern,
+    proposal.description,
+    proposal.improvement.content,
+  );
+  return {
+    ...(cwdDigest ? { cwdDigest } : {}),
+    ...(domainTokens.length > 0 ? { domainTokens } : {}),
+  };
+}
+
 /**
  * Generate improvement proposals from detected patterns.
  */
-export function generateProposals(home: string = runtimeHome()): ImprovementProposal[] {
+export function generateProposals(
+  home: string = runtimeHome(),
+  options?: { cwdDigest?: string },
+): ImprovementProposal[] {
   return withMetaLock(home, (paths) => {
     const patterns = analyzePatterns(home);
+    const episodes = readJsonLines<EpisodeSummary>(paths.episodes);
+    const episodesById = new Map(episodes.map((ep) => [ep.episodeId, ep]));
     const existing = readJsonArray<ImprovementProposal>(paths.proposals);
     // Identity is the improvement PAYLOAD (domain + rule text), never the
     // live-count pattern text. Dedup on the text meant every episode produced a
@@ -450,6 +556,8 @@ export function generateProposals(home: string = runtimeHome()): ImprovementProp
 
       const proposal = proposalFromPattern(pattern);
       if (!proposal) continue;
+      proposal.proposalHash = computeProposalHash(proposal);
+      proposal.scope = inferProposalScope(pattern, proposal, episodesById, options?.cwdDigest);
       const identity = improvementIdentity(proposal);
       const open = openByIdentity.get(identity);
       if (open) {
@@ -457,6 +565,10 @@ export function generateProposals(home: string = runtimeHome()): ImprovementProp
         // create a duplicate or revive a terminal proposal.
         open.evidenceEpisodeIds = [...new Set([...open.evidenceEpisodeIds, ...proposal.evidenceEpisodeIds])];
         open.confidence = Math.max(open.confidence, proposal.confidence);
+        open.proposalHash = open.proposalHash ?? proposal.proposalHash;
+        if (open.scope?.cwdDigest && proposal.scope?.cwdDigest && open.scope.cwdDigest !== proposal.scope.cwdDigest) {
+          delete open.scope.cwdDigest;
+        }
         continue;
       }
       if (existingIdentities.has(identity)) continue;
@@ -609,7 +721,7 @@ export function validateProposal(
     const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
     const proposal = proposals.find((p) => p.id === proposalId);
     if (!proposal) return false;
-    if (proposal.status === "accepted" || proposal.status === "rejected" || proposal.status === "expired") return false;
+    if (proposal.holdoutRejected || proposal.status === "accepted" || proposal.status === "rejected" || proposal.status === "expired") return false;
     if (proposal.validated && proposal.status === "validated") return true;
 
     const distinctEpisodes = new Set(proposal.evidenceEpisodeIds).size;
@@ -620,6 +732,7 @@ export function validateProposal(
 
     proposal.validated = true;
     proposal.status = "validated";
+    proposal.proposalHash = proposal.proposalHash ?? computeProposalHash(proposal);
     writeJsonArray(paths.proposals, proposals);
     appendMetaLog(paths.proposalLog, {
       at: new Date().toISOString(),
@@ -647,18 +760,69 @@ export function acceptProposal(
     const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
     const proposal = proposals.find((p) => p.id === proposalId);
     if (!proposal) return false;
-    if (proposal.status === "rejected" || proposal.status === "expired") return false;
+    if (proposal.holdoutRejected || proposal.status === "rejected" || proposal.status === "expired") return false;
 
     if (promotion !== undefined) {
-      const decision = evaluatePromotion(promotion);
+      const evalId = promotion.evaluationId?.trim() || undefined;
+      const ledger = readJsonArray<EvaluationLedgerEntry>(paths.evaluations);
+      if (evalId) {
+        const seen = ledger.find((entry) => entry.evaluationId === evalId);
+        if (seen) {
+          return seen.proposalId === proposalId && seen.accepted && proposal.status === "accepted";
+        }
+      }
+
+      if (promotion.proposalId !== undefined && promotion.proposalId !== proposalId) {
+        return false;
+      }
+
+      const canonicalHash = proposal.proposalHash ?? computeProposalHash(proposal);
+      const matchesDifferentProposal = proposals.some(
+        (other) => other.id !== proposalId && (other.proposalHash ?? computeProposalHash(other)) === promotion.proposalHash,
+      );
+      if (matchesDifferentProposal && promotion.proposalHash !== canonicalHash) {
+        return false;
+      }
+      if (evalId !== undefined && promotion.proposalHash !== canonicalHash) {
+        return false;
+      }
+      if (
+        proposal.promotionEvidenceHash &&
+        proposal.promotionEvidenceHash !== promotion.proposalHash
+      ) {
+        return false;
+      }
+      if (
+        proposal.baselineHash &&
+        proposal.baselineHash !== promotion.baselineHash &&
+        proposal.promotionTier === "scoped" &&
+        promotion.heldOutDelta !== undefined
+      ) {
+        return false;
+      }
+
+      const calibratedNoise =
+        promotion.noiseFloor === undefined &&
+        promotion.baselineMeasurements &&
+        promotion.baselineMeasurements.length >= 2
+          ? computeBaselineNoiseFloor(promotion.baselineMeasurements)
+          : promotion.noiseFloor;
+      const resolvedPromotion: PromotionEvidence =
+        calibratedNoise !== promotion.noiseFloor
+          ? { ...promotion, noiseFloor: calibratedNoise }
+          : promotion;
+
+      const decision = evaluatePromotion(resolvedPromotion);
       const tokenCost = Math.max(
         0,
-        Number.isFinite(promotion.verificationTokens) ? promotion.verificationTokens : 0,
+        Number.isFinite(resolvedPromotion.verificationTokens) ? resolvedPromotion.verificationTokens : 0,
       );
       proposal.verificationTokens = (proposal.verificationTokens ?? 0) + tokenCost;
 
       if (decision === "reject") {
         proposal.status = "rejected";
+        proposal.holdoutRejected = resolvedPromotion.heldOutDelta !== undefined;
+        proposal.rejectionReason = "cls_rsi_regression";
         proposal.promotionDecision = "reject";
         delete proposal.promotionTier;
         writeJsonArray(paths.proposals, proposals);
@@ -666,6 +830,19 @@ export function acceptProposal(
         const remaining = applied.filter((entry) => entry.id !== proposal.id);
         if (remaining.length !== applied.length) {
           writeJsonArray(paths.applied, remaining);
+        }
+        if (evalId) {
+          ledger.push({
+            evaluationId: evalId,
+            proposalId: proposal.id,
+            proposalHash: resolvedPromotion.proposalHash,
+            baselineHash: resolvedPromotion.baselineHash,
+            decision,
+            accepted: false,
+            verificationTokens: tokenCost,
+            recordedAt: new Date().toISOString(),
+          });
+          writeJsonArray(paths.evaluations, ledger);
         }
         appendMetaLog(paths.proposalLog, {
           at: new Date().toISOString(),
@@ -681,14 +858,19 @@ export function acceptProposal(
       if (decision === "needs_data") {
         proposal.promotionDecision = "needs_data";
         writeJsonArray(paths.proposals, proposals);
-        return false;
-      }
-
-      // Guard against mixing evidence from distinct candidate versions.
-      if (
-        proposal.promotionEvidenceHash &&
-        proposal.promotionEvidenceHash !== promotion.proposalHash
-      ) {
+        if (evalId) {
+          ledger.push({
+            evaluationId: evalId,
+            proposalId: proposal.id,
+            proposalHash: resolvedPromotion.proposalHash,
+            baselineHash: resolvedPromotion.baselineHash,
+            decision,
+            accepted: false,
+            verificationTokens: tokenCost,
+            recordedAt: new Date().toISOString(),
+          });
+          writeJsonArray(paths.evaluations, ledger);
+        }
         return false;
       }
 
@@ -699,12 +881,15 @@ export function acceptProposal(
 
       const now = new Date().toISOString();
       const firstAccept = proposal.status !== "accepted";
+      const prevTier = proposal.promotionTier;
       proposal.status = "accepted";
       proposal.appliedAt = proposal.appliedAt ?? now;
       proposal.promotionTier =
         proposal.promotionTier === "permanent" ? "permanent" : nextTier;
       proposal.promotionDecision = decision;
-      proposal.promotionEvidenceHash = promotion.proposalHash;
+      proposal.promotionEvidenceHash = resolvedPromotion.proposalHash;
+      proposal.proposalHash = canonicalHash;
+      proposal.baselineHash = resolvedPromotion.baselineHash;
       writeJsonArray(paths.proposals, proposals);
 
       const applied = readJsonArray<ImprovementProposal>(paths.applied);
@@ -713,7 +898,21 @@ export function acceptProposal(
       else applied.push(proposal);
       writeJsonArray(paths.applied, applied);
 
-      if (firstAccept || proposal.promotionTier === "permanent") {
+      if (evalId) {
+        ledger.push({
+          evaluationId: evalId,
+          proposalId: proposal.id,
+          proposalHash: resolvedPromotion.proposalHash,
+          baselineHash: resolvedPromotion.baselineHash,
+          decision,
+          accepted: true,
+          verificationTokens: tokenCost,
+          recordedAt: now,
+        });
+        writeJsonArray(paths.evaluations, ledger);
+      }
+
+      if (firstAccept || (prevTier !== "permanent" && proposal.promotionTier === "permanent")) {
         appendMetaLog(paths.proposalLog, {
           at: now,
           action: "accept",
@@ -898,6 +1097,52 @@ function reconcileProposals(
  * the real evidence, and so the store shrinks back to one proposal per rule
  * instead of growing without bound.
  */
+/**
+ * Persist holdout failure decisions: permanently reject pending or unpromoted
+ * ("scoped") proposals and strip them from `applied.json` so subsequent normal
+ * turns cannot promote/inject them.
+ */
+export function rejectProposalsOnHoldout(
+  home: string = runtimeHome(),
+  options?: { reason?: string; proposalIds?: readonly string[] },
+): string[] {
+  return withMetaLock(home, (paths) => {
+    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+    const filterIds = options?.proposalIds ? new Set(options.proposalIds) : null;
+    const reason = options?.reason ?? "holdout_regression";
+    const rejectedIds: string[] = [];
+    const now = new Date().toISOString();
+    for (const proposal of proposals) {
+      if (filterIds && !filterIds.has(proposal.id)) continue;
+      if (proposal.status === "rejected" || proposal.status === "expired") continue;
+      if (proposal.status === "accepted" && proposal.promotionTier === "permanent") continue;
+      proposal.status = "rejected";
+      proposal.holdoutRejected = true;
+      proposal.rejectionReason = reason;
+      proposal.promotionDecision = "reject";
+      delete proposal.promotionTier;
+      rejectedIds.push(proposal.id);
+      appendMetaLog(paths.proposalLog, {
+        at: now,
+        action: "reject",
+        proposalId: proposal.id,
+        domain: proposal.domain,
+        reason,
+      });
+    }
+    if (rejectedIds.length > 0) {
+      writeJsonArray(paths.proposals, proposals);
+      const rejectedSet = new Set(rejectedIds);
+      const applied = readJsonArray<ImprovementProposal>(paths.applied);
+      const kept = applied.filter((entry) => !rejectedSet.has(entry.id));
+      if (kept.length !== applied.length) {
+        writeJsonArray(paths.applied, kept);
+      }
+    }
+    return rejectedIds;
+  });
+}
+
 export function reviewProposals(
   home: string = runtimeHome(),
   options?: {
@@ -909,12 +1154,25 @@ export function reviewProposals(
   accepted: string[];
   expired: number;
 } {
+  const hasSleepPromotionEvidence = Boolean(
+    options?.defaultPromotion ||
+      (options?.promotionByProposalId && Object.keys(options.promotionByProposalId).length > 0),
+  );
   const pending = withMetaLock(home, (paths) => {
     const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
     const expired = reconcileProposals(paths, proposals);
     return {
       expired,
-      open: proposals.filter((p) => p.status === "proposed" || p.status === "validated")
+      open: proposals
+        .filter(
+          (p) =>
+            !p.holdoutRejected &&
+            (p.status === "proposed" ||
+              p.status === "validated" ||
+              (hasSleepPromotionEvidence &&
+                p.status === "accepted" &&
+                p.promotionTier === "scoped")),
+        )
         .map((p) => ({ id: p.id, status: p.status })),
     };
   });
@@ -923,11 +1181,16 @@ export function reviewProposals(
   const accepted: string[] = [];
   for (const candidate of pending.open) {
     // validateProposal/acceptProposal each take the store lock themselves.
-    // An already validated survivor can advance without another validation.
     if (candidate.status === "proposed" && !validateProposal(candidate.id, home)) continue;
     if (candidate.status === "proposed") validated.push(candidate.id);
     const promotion =
-      options?.promotionByProposalId?.[candidate.id] ?? options?.defaultPromotion;
+      options?.promotionByProposalId?.[candidate.id] ??
+      (options?.defaultPromotion &&
+      (!options.defaultPromotion.proposalId || options.defaultPromotion.proposalId === candidate.id)
+        ? options.defaultPromotion
+        : undefined);
+    // Do not advance an already-accepted "scoped" entry without matching promotion evidence.
+    if (candidate.status === "accepted" && !promotion) continue;
     if (acceptProposal(candidate.id, home, promotion)) accepted.push(candidate.id);
   }
   return { validated, accepted, expired: pending.expired };
@@ -939,18 +1202,55 @@ export function listAppliedProposals(home: string = runtimeHome()): ImprovementP
 }
 
 /**
+ * Compute empirical re-evaluation noise floor (SE) over repeated baseline
+ * pass-rate measurements for a single `baselineHash`.
+ */
+export function computeBaselineNoiseFloor(
+  samplePassRates: readonly number[],
+  minFloor = 0.01,
+  maxFloor = 0.25,
+): number | undefined {
+  const valid = samplePassRates.filter((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+  if (valid.length < 2) return undefined;
+  const mean = valid.reduce((a, b) => a + b, 0) / valid.length;
+  const variance = valid.reduce((sum, x) => sum + (x - mean) ** 2, 0) / (valid.length - 1);
+  const se = Math.sqrt(variance / valid.length);
+  return Math.min(maxFloor, Math.max(minFloor, Number(se.toFixed(4))));
+}
+
+/**
  * Accepted improvements, in prompt-ready text form. `applied.json` is the
  * durable record the proposal loop writes; this is the read side that makes an
  * acceptance observable to the model instead of a write nobody consumes.
  * Duplicate payloads (several patterns can share one rule) are collapsed.
+ * When `context` is supplied, "scoped" (Wake) improvements require matching repo
+ * and task scope, whereas verified "permanent" rules inject across tasks/repos.
  */
 export function acceptedImprovementsForInjection(
   home: string = runtimeHome(),
   limit = 6,
+  context?: { cwdDigest?: string; task?: string },
 ): string[] {
   if (!Number.isFinite(limit) || limit <= 0) return [];
+  const taskTokens = context?.task ? new Set(extractProposalDomainTokens(context.task)) : null;
   const applied = readJsonArray<ImprovementProposal>(metaPaths(home).applied)
-    .sort((a, b) => b.confidence - a.confidence
+    .filter((proposal) => {
+      if (proposal.holdoutRejected) return false;
+      if (!context) return true;
+      if (proposal.promotionTier === "permanent") return true;
+      if (proposal.scope?.cwdDigest) {
+        if (!context.cwdDigest || proposal.scope.cwdDigest !== context.cwdDigest) {
+          return false;
+        }
+      }
+      if (proposal.scope?.domainTokens?.length && context.task !== undefined) {
+        if (!taskTokens || taskTokens.size === 0) return false;
+        if (!proposal.scope.domainTokens.some((tok) => taskTokens.has(tok))) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (b.promotionTier === "permanent" ? 1 : 0) - (a.promotionTier === "permanent" ? 1 : 0)
+      || b.confidence - a.confidence
       || new Set(b.evidenceEpisodeIds).size - new Set(a.evidenceEpisodeIds).size
       || (b.appliedAt ?? b.createdAt).localeCompare(a.appliedAt ?? a.createdAt));
   const seen = new Set<string>();

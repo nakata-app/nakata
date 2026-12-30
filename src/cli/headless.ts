@@ -44,6 +44,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDevelopmentChild } from "../tools/development-boundary.ts";
+import { resolveSessionIsolationHooks } from "../safety/isolation-policy-loader.ts";
 import { isEnvTruthy } from "../utils/env.ts";
 import {
 	createProviderChain,
@@ -382,12 +383,19 @@ async function main(): Promise<void> {
 	);
 	const provider = createProviderChain(providerConfig);
 
+	const isolationHooks = resolveSessionIsolationHooks({
+		cwd: ctx.cwd,
+		home: runtimeHome(),
+		builtins: registry.all().map((t) => t.name),
+	});
+
 	const { mcp } = await startHeadlessMcpAndLsp({
 		ctx,
 		registry,
 		commandRegistry,
 		developmentChild,
 		lean,
+		isolationHooks,
 	});
 
 	const visibleToolNames = new Set(
@@ -512,6 +520,7 @@ async function main(): Promise<void> {
 				).join("\n\n"),
 			baseRegistry: registry,
 			baseCtx: ctx,
+			delegationIsolation: isolationHooks,
 			permission: { config: permConfig, ctx: { cwd: ctx.cwd } },
 			hooks,
 			signal: ac.signal,
@@ -525,6 +534,7 @@ async function main(): Promise<void> {
 		wireDirectors({
 			ctx, provider, model: providerConfig.model, maxTokens: providerConfig.maxTokens ?? 8192,
 			registry, permission: { config: permConfig, ctx: { cwd: ctx.cwd } }, hooks, signal: ac.signal,
+			delegationIsolation: isolationHooks,
 		});
 	} else {
 		// Still keep exact sub-agent ctx.cwd contract visible even when lean skips eager wiring.
@@ -866,6 +876,7 @@ async function main(): Promise<void> {
 			registry,
 			ctx,
 			toolOutputWriter ? (call, chunk) => toolOutputWriter.push(call.id, chunk) : undefined,
+			isolationHooks,
 		),
 		toolIsConcurrencySafe: (name) =>
 			registry.get(name)?.concurrencySafe ?? false,

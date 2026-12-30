@@ -20,6 +20,7 @@ import {
 import type { EngineEvent } from "../../agent/engine.ts";
 import { messageListChars } from "../../agent/engine-working-set.ts";
 import { runQuery } from "../../agent/query.ts";
+import { loadTaskRuleArchive, saveTaskRuleArchive, syncTaskRuleArchive } from "../../agent/task-intent.ts";
 import { detectUltrathink, ultrathinkMaxTokens } from "../../agent/ultrathink.ts";
 import {
 	defaultVerificationModel,
@@ -490,6 +491,10 @@ export async function runTurn(
 					});
 				}
 				const workState = loadTaskState(deps.ctx.cwd, handle.id);
+				const syncedRules = syncTaskRuleArchive(prior, {
+					cwd: deps.ctx.cwd,
+					sessionId: handle.id,
+				}).snapshot();
 				const compacted = await compact(
 					prior,
 					deps.providerRef.current,
@@ -498,6 +503,7 @@ export async function runTurn(
 						keepRecent: 6,
 						signal: turnSignal,
 						workState,
+						taskRules: syncedRules,
 						onWorkStateUpdate: (update) => {
 							try {
 								saveWorkState(deps.ctx.cwd, update, handle.id);
@@ -510,7 +516,9 @@ export async function runTurn(
 				turnSignal.throwIfAborted();
 				preTurnCompactBackoffs.delete(backoffKey);
 				if (priorCapped && deps.rolloverCompactedSession) {
+					const priorRules = loadTaskRuleArchive(deps.ctx.cwd, handle.id);
 					handle = deps.rolloverCompactedSession(handle, compacted);
+					if (priorRules) saveTaskRuleArchive(deps.ctx.cwd, handle.id, priorRules);
 					priorCapped = false;
 				} else {
 					rewriteSession(handle, compacted);
@@ -702,22 +710,27 @@ export async function runTurn(
 		// Defensive access: test doubles may implement only toDefinitions().
 		tools: () =>
 			deps.registry.toVisibleDefinitions?.() ?? deps.registry.toDefinitions(),
-		executeTool: makeExecuteTool(deps.registry, turnCtx, (call, chunk) => {
-			// Live partial output from a running tool → engine event stream.
-			// The TUI2 sink renders it into the tool overlay; the legacy reducer
-			// path (below) keeps both views in sync during migration.
-			if (!chunk.trim()) return;
-			deps.onEngineEvent?.({
-				type: "tool_output",
-				toolOutput: { toolCallId: call.id, chunk },
-			});
-			deps.setMessages((m) =>
-				applyEngineEvent(m, {
+		executeTool: makeExecuteTool(
+			deps.registry,
+			turnCtx,
+			(call, chunk) => {
+				// Live partial output from a running tool → engine event stream.
+				// The TUI2 sink renders it into the tool overlay; the legacy reducer
+				// path (below) keeps both views in sync during migration.
+				if (!chunk.trim()) return;
+				deps.onEngineEvent?.({
 					type: "tool_output",
 					toolOutput: { toolCallId: call.id, chunk },
-				}),
-			);
-		}),
+				});
+				deps.setMessages((m) =>
+					applyEngineEvent(m, {
+						type: "tool_output",
+						toolOutput: { toolCallId: call.id, chunk },
+					}),
+				);
+			},
+			deps.runtime?.isolationHooks,
+		),
 		toolIsConcurrencySafe: (name) =>
 			deps.registry.get(name)?.concurrencySafe ?? false,
 		messages: [

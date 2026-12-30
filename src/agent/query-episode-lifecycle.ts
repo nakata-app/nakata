@@ -3,7 +3,7 @@
 
 import { isConversationalEvidence } from "../evolution/completion-gate.ts";
 import { EvolutionObserver } from "../evolution/observer.ts";
-import { appendEpisodeOutcome, primeEpisodeStore } from "../evolution/store.ts";
+import { appendEpisodeOutcome, primeEpisodeStore, readEpisodeOutcomes } from "../evolution/store.ts";
 import { autoHarnessEpisode } from "../harness/auto-lesson.ts";
 import { runSelfImprovingPipeline } from "../harness/integration.ts";
 import {
@@ -135,7 +135,29 @@ export function createQueryEpisodeLifecycle(deps: {
 			/* advisory learning is fail-open */
 		}
 		try {
-			runSelfImprove({ episode, home: learningHome, cwd: resolvedCwd });
+			const history = readEpisodeOutcomes({ home: learningHome }).filter(
+				(item) => item.episodeId !== episode.episodeId,
+			);
+			const checkedHistory = history.filter(
+				(item) => item.checks.length > 0 && item.outcome !== "INCONCLUSIVE",
+			);
+			const holdoutEpisodes: typeof checkedHistory = [];
+			const otherEpisodes: typeof history = [];
+			for (let i = 0; i < history.length; i++) {
+				const item = history[i]!;
+				if (item.checks.length > 0 && item.outcome !== "INCONCLUSIVE" && i >= 3 && i % 4 === 3) {
+					holdoutEpisodes.push(item);
+				} else {
+					otherEpisodes.push(item);
+				}
+			}
+			runSelfImprove({
+				episode,
+				otherEpisodes: otherEpisodes.slice(-12),
+				holdoutEpisodes: holdoutEpisodes.slice(-6),
+				home: learningHome,
+				cwd: resolvedCwd,
+			});
 		} catch {
 			/* advisory learning is fail-open */
 		}
