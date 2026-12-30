@@ -196,7 +196,7 @@ describe("SSE EOF flush", () => {
 					},
 				}),
 				{ status: 200 },
-			)) as typeof fetch;
+			)) as unknown as typeof fetch;
 		const provider = new AnthropicProvider({
 			type: "anthropic", model: LEGACY_MODEL, apiKey: "test-placeholder-not-real",
 			baseUrl: "https://api.anthropic.com", reasoningEffort: "medium",
