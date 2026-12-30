@@ -8,6 +8,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	type Stats,
 	statSync,
 } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
@@ -16,15 +17,29 @@ import { atomicWriteFile } from "../utils/atomic-write.ts";
 
 export type RecordCache<T> = Map<string, { stamp: string; record: T }>;
 
+export const RECORD_INDEX_VERSION = 2;
+
+export function statStamp(st: Pick<Stats, "mtimeMs" | "ctimeMs" | "size" | "ino">): string {
+	return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+}
+
 interface DiskIndex<T> {
-	version: 1;
+	version: number;
 	entries: Record<string, { stamp: string; record: T }>;
 }
 
 interface DirIndexState<T> {
 	entries: Map<
 		string,
-		{ mtimeMs: number; size: number; ino: number; stamp: string; record: T; gen: number }
+		{
+			mtimeMs: number;
+			ctimeMs: number;
+			size: number;
+			ino: number;
+			stamp: string;
+			record: T;
+			gen: number;
+		}
 	>;
 	snapshot: readonly T[];
 	hasSnapshot: boolean;
@@ -82,7 +97,7 @@ function readDiskIndex<T>(indexPath: string, prefix: string): DiskIndex<T> | nul
 		if (
 			!parsed ||
 			typeof parsed !== "object" ||
-			parsed.version !== 1 ||
+			parsed.version !== RECORD_INDEX_VERSION ||
 			!parsed.entries ||
 			typeof parsed.entries !== "object" ||
 			Array.isArray(parsed.entries)
@@ -103,7 +118,15 @@ function writeDiskIndex<T>(
 	indexPath: string,
 	entries: Map<
 		string,
-		{ mtimeMs: number; size: number; ino: number; stamp: string; record: T; gen: number }
+		{
+			mtimeMs: number;
+			ctimeMs: number;
+			size: number;
+			ino: number;
+			stamp: string;
+			record: T;
+			gen: number;
+		}
 	>,
 ): void {
 	const payload: Record<string, { stamp: string; record: T }> = {};
@@ -111,7 +134,7 @@ function writeDiskIndex<T>(
 		payload[name] = { stamp: entry.stamp, record: entry.record };
 	}
 	try {
-		atomicWriteFile(indexPath, JSON.stringify({ version: 1, entries: payload }));
+		atomicWriteFile(indexPath, JSON.stringify({ version: RECORD_INDEX_VERSION, entries: payload }));
 	} catch (error) {
 		if (isSymlinkMessage(error)) throw error;
 	}
@@ -167,13 +190,18 @@ export function readJsonRecordsIndexed<T extends object>(
 	}
 	const gen = (dirState.gen += 1);
 
+	const idxStat = lstatSync(indexPath, { throwIfNoEntry: false });
+	if (idxStat?.isSymbolicLink()) {
+		throw symlinkError(symlinkErrorPrefix, indexPath);
+	}
+
 	// Only consult the disk index when in-memory cache is cold (or misses occur).
 	let diskIndex: DiskIndex<T> | null | undefined;
 	let diskIndexChecked = false;
 	const ensureDiskIndex = (): DiskIndex<T> | null => {
 		if (!diskIndexChecked) {
 			diskIndexChecked = true;
-			diskIndex = readDiskIndex<T>(indexPath, symlinkErrorPrefix);
+			diskIndex = idxStat ? readDiskIndex<T>(indexPath, symlinkErrorPrefix) : null;
 		}
 		return diskIndex ?? null;
 	};
@@ -205,17 +233,24 @@ export function readJsonRecordsIndexed<T extends object>(
 
 		seenCount += 1;
 		const mtimeMs = st.mtimeMs;
+		const ctimeMs = st.ctimeMs;
 		const size = st.size;
 		const ino = st.ino;
 
 		const memHit = dirState.entries.get(name);
-		if (memHit && memHit.mtimeMs === mtimeMs && memHit.size === size && memHit.ino === ino) {
+		if (
+			memHit &&
+			memHit.mtimeMs === mtimeMs &&
+			memHit.ctimeMs === ctimeMs &&
+			memHit.size === size &&
+			memHit.ino === ino
+		) {
 			memHit.gen = gen;
 			records.push(memHit.record);
 			continue;
 		}
 
-		const stamp = `${mtimeMs}:${size}:${ino}`;
+		const stamp = statStamp(st);
 		changed = true;
 		const loadedDiskIndex = ensureDiskIndex();
 		const diskHit = loadedDiskIndex?.entries[name];
@@ -229,7 +264,7 @@ export function readJsonRecordsIndexed<T extends object>(
 		) {
 			const record = diskHit.record;
 			recordStampMap.set(record, stamp);
-			dirState.entries.set(name, { mtimeMs, size, ino, stamp, record, gen });
+			dirState.entries.set(name, { mtimeMs, ctimeMs, size, ino, stamp, record, gen });
 			records.push(record);
 			continue;
 		}
@@ -243,7 +278,7 @@ export function readJsonRecordsIndexed<T extends object>(
 			continue;
 		}
 		recordStampMap.set(record, stamp);
-		dirState.entries.set(name, { mtimeMs, size, ino, stamp, record, gen });
+		dirState.entries.set(name, { mtimeMs, ctimeMs, size, ino, stamp, record, gen });
 		records.push(record);
 		indexDirty = true;
 	}

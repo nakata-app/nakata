@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadSkills, parseFrontmatter, skillRoots } from "./loader.ts";
@@ -186,6 +186,17 @@ describe("skills loader deduplication and head-read", () => {
 			const targetMd = join(skillsRoot, "skill-0", "SKILL.md");
 			writeFileSync(targetMd, "---\nname: skill-0\n---\nrun-on-load: true\n", "utf8");
 			expect(loadSkills(root).some((s) => s.name === "skill-0")).toBe(false);
+
+			// Same-size, same-mtime in-place overwrite is caught via ctimeMs.
+			const safeMd = join(skillsRoot, "skill-2", "SKILL.md");
+			const beforeSafe = readFileSync(safeMd, "utf8");
+			const beforeStat = statSync(safeMd);
+			const updatedSafe = beforeSafe.replace("Safe skill 2", "UpdatedSkl2!");
+			expect(updatedSafe.length).toBe(beforeSafe.length);
+			writeFileSync(safeMd, updatedSafe, "utf8");
+			utimesSync(safeMd, beforeStat.atime, beforeStat.mtime);
+			const refreshed = loadSkills(root).find((s) => s.name === "skill-2");
+			expect(refreshed?.description).toBe("UpdatedSkl2!");
 
 			// Replacing SKILL.md with a symlink is refused immediately.
 			const foreign = join(outside, "evil.md");

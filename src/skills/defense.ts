@@ -110,7 +110,7 @@ export function skillPinStamp(dir: string, ctx: SkillCheckContext): string {
 		const st = lstatSync(file, { throwIfNoEntry: false });
 		if (!st) return "";
 		if (!st.isFile()) return "invalid";
-		return `${st.mtimeMs}:${st.size}:${st.ino}`;
+		return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
 	} catch {
 		return "invalid";
 	}

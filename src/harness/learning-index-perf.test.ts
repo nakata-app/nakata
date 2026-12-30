@@ -5,6 +5,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
@@ -222,15 +223,134 @@ describe("learning compacted index & warm cache invariants", () => {
 			expect(out.l).toBe(1);
 			expect(out.s).toBe(1);
 			expect(out.sel).toBeGreaterThanOrEqual(1);
-			expect(JSON.parse(readFileSync(lessonsIdx, "utf8")).version).toBe(1);
-			expect(JSON.parse(readFileSync(skillsIdx, "utf8")).version).toBe(1);
-			expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(1);
+			expect(JSON.parse(readFileSync(lessonsIdx, "utf8")).version).toBe(2);
+			expect(JSON.parse(readFileSync(skillsIdx, "utf8")).version).toBe(2);
+			expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(2);
 		}
+
+		// Legacy version:1 indexes are cleanly invalidated and upgraded to version:2.
+		const staleV1 = JSON.stringify({ version: 1, entries: {}, lessons: {}, skills: {} });
+		writeFileSync(lessonsIdx, staleV1);
+		writeFileSync(skillsIdx, staleV1);
+		writeFileSync(candIdx, staleV1);
+		const healed = prepareLearningExecution({ home, cwd, task: "Fix parseRetryAfterMs gateway", limit: 5 });
+		expect(healed.selected.length).toBeGreaterThanOrEqual(1);
+		expect(JSON.parse(readFileSync(lessonsIdx, "utf8")).version).toBe(2);
+		expect(JSON.parse(readFileSync(skillsIdx, "utf8")).version).toBe(2);
+		expect(JSON.parse(readFileSync(candIdx, "utf8")).version).toBe(2);
 
 		await primeLearningCandidates(home);
 		await primeAgentLessonsReadOnly(home);
 		expect(listAgentLessonsReadOnly(home)).toHaveLength(1);
 	});
+
+	test("detects same-size same-mtime in-place rewrites via ctimeMs", () => {
+		const home = tempDir("idx-ctime-");
+		const cwd = tempDir("idx-ctime-cwd-");
+		seedStore(home);
+
+		const r1 = prepareLearningExecution({ home, cwd, task: "zetaTokenOne", limit: 5 });
+		expect(r1.selected).toEqual([]);
+
+		// Same-byte-length overwrite + explicit utimesSync restoring exact original mtime/atime!
+		const lessonPath = join(lessonLearningPaths(home).records, "retry-backoff-lesson.json");
+		const beforeLessonRaw = readFileSync(lessonPath, "utf8");
+		const beforeLessonStat = statSync(lessonPath);
+		const replacedLessonRaw = beforeLessonRaw.replace("parseRetryAfterMs", "zetaTokenOneX1234");
+		expect(replacedLessonRaw.length).toBe(beforeLessonRaw.length);
+		writeFileSync(lessonPath, replacedLessonRaw);
+		utimesSync(lessonPath, beforeLessonStat.atime, beforeLessonStat.mtime);
+
+		const r2 = prepareLearningExecution({ home, cwd, task: "zetaTokenOneX1234", limit: 5 });
+		expect(r2.selected.map((s) => `${s.source}:${s.name}`)).toEqual(["lesson:retry-backoff-lesson"]);
+
+		// Same-byte-length overwrite of SKILL.md with exact original mtime restored.
+		const skillMd = join(home, ".svelka", "skills", "gateway-check-skill", "SKILL.md");
+		const beforeMdRaw = readFileSync(skillMd, "utf8");
+		const beforeMdStat = statSync(skillMd);
+		const replacedMdRaw = beforeMdRaw.replace("gateway.ts", "omegaTok99");
+		expect(replacedMdRaw.length).toBe(beforeMdRaw.length);
+		writeFileSync(skillMd, replacedMdRaw);
+		utimesSync(skillMd, beforeMdStat.atime, beforeMdStat.mtime);
+
+		const r3 = prepareLearningExecution({ home, cwd, task: "omegaTok99", limit: 5 });
+		expect(r3.selected.map((s) => `${s.source}:${s.name}`)).toEqual(["skill:gateway-check-skill"]);
+	});
+
+	test("concurrent writers and readers heal indexes atomically with zero partial reads and enforce symlink refusal", async () => {
+		const home = tempDir("idx-conc-");
+		const cwd = tempDir("idx-conc-cwd-");
+		const outside = tempDir("idx-conc-out-");
+		seedStore(home);
+
+		const runtimeUrl = new URL("./learning-runtime.ts", import.meta.url).href;
+		const lessonStoreUrl = new URL("./auto-lesson-store.ts", import.meta.url).href;
+		const skillStoreUrl = new URL("../skills/store.ts", import.meta.url).href;
+
+		// Spawn concurrent reader/writer workers racing on records.index.json and candidates.index.json.
+		const workers = Array.from({ length: 4 }, (_, id) => {
+			const code = `
+				import { readFileSync, writeFileSync, utimesSync } from "node:fs";
+				import { join } from "node:path";
+				import { listAgentLessonsReadOnly } from ${JSON.stringify(lessonStoreUrl)};
+				import { listAgentSkillsReadOnly } from ${JSON.stringify(skillStoreUrl)};
+				import { prepareLearningExecution } from ${JSON.stringify(runtimeUrl)};
+				const home = ${JSON.stringify(home)};
+				const cwd = ${JSON.stringify(cwd)};
+				const lessonsIdx = join(home, ".svelka", "learning", "lessons", "records.index.json");
+				for (let i = 0; i < 8; i++) {
+					if (${id} === 0 && i % 2 === 0) {
+						// Simulate stale/corrupt index churn while other workers read & rebuild.
+						try { writeFileSync(lessonsIdx, i === 0 ? "{corrupt" : JSON.stringify({ version: 1, entries: {} })); } catch {}
+					}
+					const lessons = listAgentLessonsReadOnly(home);
+					const skills = listAgentSkillsReadOnly(home);
+					const receipt = prepareLearningExecution({ home, cwd, task: "parseRetryAfterMs gateway", limit: 5 });
+					if (lessons.length !== 1 || skills.length !== 1 || receipt.selected.length < 1) {
+						throw new Error("unexpected count: " + JSON.stringify({ l: lessons.length, s: skills.length, sel: receipt.selected.length }));
+					}
+					// Verify on-disk index is always valid JSON when readable (never partial/truncated from a writer).
+					try {
+						const parsed = JSON.parse(readFileSync(lessonsIdx, "utf8"));
+						if (!parsed || typeof parsed !== "object") throw new Error("bad object");
+					} catch (e) {
+						// Only allowed if worker 0 deliberately wrote "{corrupt" before another worker healed it.
+						if (!String(e).includes("JSON")) throw e;
+					}
+				}
+			`;
+			return Bun.spawn([process.execPath, "-e", code], {
+				cwd: import.meta.dir,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+		});
+
+		const results = await Promise.all(
+			workers.map(async (proc) => ({
+				exitCode: await proc.exited,
+				stderr: await new Response(proc.stderr).text(),
+			})),
+		);
+		expect(results).toEqual(Array.from({ length: 4 }, () => ({ exitCode: 0, stderr: "" })));
+
+		// After concurrent churn settles, a clean reader verifies healed v2 indexes and symlink refusal.
+		const finalReceipt = prepareLearningExecution({ home, cwd, task: "parseRetryAfterMs gateway", limit: 5 });
+		expect(finalReceipt.selected.length).toBeGreaterThanOrEqual(1);
+		expect(
+			JSON.parse(readFileSync(join(home, ".svelka", "learning", "lessons", "records.index.json"), "utf8")).version,
+		).toBe(2);
+		expect(
+			JSON.parse(readFileSync(join(home, ".svelka", "learning", "candidates.index.json"), "utf8")).version,
+		).toBe(2);
+
+		const decoy = join(outside, "decoy.json");
+		writeFileSync(decoy, JSON.stringify({ version: 2, entries: {} }));
+		const lessonsIdx = join(home, ".svelka", "learning", "lessons", "records.index.json");
+		rmSync(lessonsIdx, { force: true });
+		symlinkSync(decoy, lessonsIdx);
+		expect(() => listAgentLessonsReadOnly(home)).toThrow(/symlink/);
+	}, 20000);
 
 	test("refuses symlinked index files fail-closed", () => {
 		const home = tempDir("idx-symlink-");

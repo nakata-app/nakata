@@ -13,6 +13,7 @@ import {
   createIndexedRecordCache,
   primeJsonRecordsIndexed,
   readJsonRecordsIndexed,
+  statStamp,
 } from "../harness/record-cache.ts";
 import { join, resolve } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
@@ -134,10 +135,16 @@ function scanSkillDirs(root: string): Map<string, boolean> | null {
     throw error;
   }
   const map = new Map<string, boolean>();
+  const prefix = root.endsWith("/") ? root : `${root}/`;
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     if (entry.isSymbolicLink()) map.set(entry.name, true);
     else if (entry.isDirectory()) map.set(entry.name, false);
+    else {
+      const st = lstatSync(`${prefix}${entry.name}`, { throwIfNoEntry: false });
+      if (st?.isSymbolicLink()) map.set(entry.name, true);
+      else if (st?.isDirectory()) map.set(entry.name, false);
+    }
   }
   return map;
 }
@@ -165,7 +172,7 @@ function assertSkillEntryPathsSafe(
     throw new Error(`agent skill store refuses symlink: ${mdPath}`);
   }
   if (mdStat?.isFile()) {
-    return `${mdStat.mtimeMs}:${mdStat.size}:${mdStat.ino}`;
+    return statStamp(mdStat);
   }
   return "";
 }

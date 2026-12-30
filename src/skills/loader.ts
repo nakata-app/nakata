@@ -23,6 +23,7 @@ import type { SkillMeta, SkillSource } from "./types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { legacySvelkaStateHome, nakataStateHome } from "../compat/nakata-storage.ts";
+import { statStamp } from "../harness/record-cache.ts";
 import { atomicWriteFile } from "../utils/atomic-write.ts";
 import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
 import {
@@ -141,7 +142,7 @@ interface DiscoveryDiskIndex {
 	entries: Record<string, DiscoveryCacheEntry>;
 }
 
-const DISCOVERY_INDEX_VERSION = 1;
+const DISCOVERY_INDEX_VERSION = 2;
 const DISCOVERY_PERSIST_MIN_ENTRIES = 8;
 const discoveryMemCache = new Map<string, DiscoveryCacheEntry>();
 
@@ -265,7 +266,7 @@ function scanRoot(
 
 		const checkCtx = ctx ?? createSkillCheckContext();
 		const pinStamp = skillPinStamp(dir, checkCtx);
-		const stamp = `${dirReal}|${mdStat.mtimeMs}:${mdStat.size}:${mdStat.ino}|${pinStamp}`;
+		const stamp = `${dirReal}|${statStamp(mdStat)}|${pinStamp}`;
 
 		const memHit = discoveryMemCache.get(file);
 		if (memHit && memHit.stamp === stamp) {

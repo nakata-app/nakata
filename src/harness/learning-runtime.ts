@@ -32,7 +32,7 @@ import {
 	isLessonTrialEligible,
 	type LessonContext,
 } from "./lesson-retrieval.ts";
-import { getRecordStamp } from "./record-cache.ts";
+import { getRecordStamp, statStamp } from "./record-cache.ts";
 import {
 	activeGuardrailRecordsForInjection,
 	recordGuardrailEvidence,
@@ -81,7 +81,7 @@ interface CandidatesDiskIndex {
 	skills: Record<string, { recStamp: string; mdStamp: string; candidate: SerializedCandidate | null }>;
 }
 
-const CANDIDATES_INDEX_VERSION = 1;
+const CANDIDATES_INDEX_VERSION = 2;
 
 const GENERIC = new Set([
 	"the", "this", "that", "with", "from", "into", "then", "before", "after",
@@ -473,7 +473,7 @@ function getGuardrailSnapshot(
 		if (st?.isSymbolicLink()) {
 			throw new Error(`learning evidence refuses symlink: ${guardrailsPath}`);
 		}
-		const stamp = st?.isFile() ? `${st.mtimeMs}:${st.size}:${st.ino}` : "";
+		const stamp = st?.isFile() ? statStamp(st) : "";
 		if (previous && previous.guardrailStamp === stamp) {
 			return { stamp, candidates: previous.guardrailCandidates };
 		}
@@ -509,6 +509,12 @@ function getOrBuildCompiledTable(home: string): HomeCompiledTable {
 
 	const guardrails = getGuardrailSnapshot(home, verifiedAncestors, prev);
 	const checkedMdStamps = getCheckedSkillMdStamps(home);
+	const indexPath = candidatesIndexPath(home);
+	assertSafeAncestorsScoped(indexPath, verifiedAncestors);
+	const idxStat = lstatSync(indexPath, { throwIfNoEntry: false });
+	if (idxStat?.isSymbolicLink()) {
+		throw new Error(`learning evidence refuses symlink: ${indexPath}`);
+	}
 
 	// Fast warm path: if underlying record arrays & guardrails & skill MD stats haven't changed, reuse!
 	if (
@@ -522,7 +528,7 @@ function getOrBuildCompiledTable(home: string): HomeCompiledTable {
 			let actualMdStamp = checkedMdStamps?.get(name);
 			if (actualMdStamp === undefined) {
 				const st = regularEvidenceStat(join(skillsDir, name, "SKILL.md"), verifiedAncestors);
-				actualMdStamp = st ? `${st.mtimeMs}:${st.size}:${st.ino}` : "";
+				actualMdStamp = st ? statStamp(st) : "";
 			}
 			if (actualMdStamp !== expectedMdStamp) {
 				skillsMatch = false;
@@ -533,13 +539,12 @@ function getOrBuildCompiledTable(home: string): HomeCompiledTable {
 	}
 
 	// Cold / invalidated path: consult WeakMaps first, then candidates.index.json, then build.
-	const indexPath = candidatesIndexPath(home);
 	let diskIndex: CandidatesDiskIndex | null | undefined;
 	let diskIndexLoaded = false;
 	const ensureDiskIndex = (): CandidatesDiskIndex | null => {
 		if (!diskIndexLoaded) {
 			diskIndexLoaded = true;
-			diskIndex = readCandidatesDiskIndex(indexPath, verifiedAncestors);
+			diskIndex = idxStat ? readCandidatesDiskIndex(indexPath, verifiedAncestors) : null;
 		}
 		return diskIndex ?? null;
 	};
@@ -607,7 +612,7 @@ function getOrBuildCompiledTable(home: string): HomeCompiledTable {
 		let mdStamp = checkedMdStamps?.get(record.name);
 		if (mdStamp === undefined) {
 			const mdStat = regularEvidenceStat(join(skillsDir, record.name, "SKILL.md"), verifiedAncestors);
-			mdStamp = mdStat ? `${mdStat.mtimeMs}:${mdStat.size}:${mdStat.ino}` : "";
+			mdStamp = mdStat ? statStamp(mdStat) : "";
 		}
 		skillMdStamps.set(record.name, mdStamp);
 
