@@ -19,6 +19,7 @@ import { readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "nod
 import { join } from "node:path";
 import { homedir, platform } from "node:os";
 import { spawnSync } from "node:child_process";
+import { invalidateScheduleSummaryCache } from "./schedule-summary.ts";
 
 export const ONESHOT_PREFIX = "com.nakata.oneshot.";
 
@@ -135,6 +136,7 @@ export function createOneShot(
 		try { rmSync(plistPath, { force: true }); } catch { /* best effort */ }
 		return { ok: false, error: `launchctl load failed: ${load.stderr?.trim() || "unknown"}` };
 	}
+	invalidateScheduleSummaryCache();
 	return { ok: true, job: { label, plistPath, fireAt, task } };
 }
 
@@ -211,5 +213,6 @@ export function removeOneShot(label: string): { ok: boolean; error?: string } {
 	} catch (err) {
 		return { ok: false, error: err instanceof Error ? err.message : String(err) };
 	}
+	invalidateScheduleSummaryCache();
 	return { ok: true };
 }

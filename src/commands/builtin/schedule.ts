@@ -7,9 +7,16 @@ import {
 	parseWhen,
 } from "../../tasks/one-shot.ts";
 import {
+	cancelScheduledItem,
+	compactPromptText,
+	formatCountdown,
+	formatScheduleCadence,
+	invalidateScheduleSummaryCache,
+	listAllScheduledItems,
+} from "../../tasks/schedule-summary.ts";
+import {
 	cancelSessionSchedule,
 	formatLocalClock,
-	formatRelativeDuration,
 	listSessionSchedules,
 } from "../../tasks/session-scheduler.ts";
 
@@ -26,26 +33,79 @@ function fmt(d: Date): string {
 }
 
 export function renderScheduleList(): string {
+	invalidateScheduleSummaryCache();
+	const nowMs = Date.now();
 	const jobs = listOneShots();
 	const sessionSchedules = listSessionSchedules();
-	if (jobs.length === 0 && sessionSchedules.length === 0) return "No pending one-shot jobs.";
+	const allItems = listAllScheduledItems(nowMs);
+	const persistentCrons = allItems.filter((item) => item.source === "cron");
+	const otherActive = allItems.filter(
+		(item) => item.source === "loop" || item.source === "wakeup" || item.source === "task",
+	);
+
+	if (
+		jobs.length === 0 &&
+		sessionSchedules.length === 0 &&
+		persistentCrons.length === 0 &&
+		otherActive.length === 0
+	) {
+		return "No pending one-shot jobs.";
+	}
 	const sections: string[] = [];
 	if (jobs.length > 0) {
 		sections.push(
-			jobs
-				.map((j, i) => `${i + 1}. ${fmt(j.fireAt)}  ${j.task}\n   (${j.label})`)
-				.join("\n"),
+			"One-shot jobs:\n" +
+				jobs
+					.map((j, i) => {
+						const rem = formatCountdown(Math.max(0, j.fireAt.getTime() - nowMs));
+						return `${i + 1}. ${fmt(j.fireAt)} (in ${rem})  ${compactPromptText(j.task, 140)}\n   (${j.label})`;
+					})
+					.join("\n"),
 		);
 	}
 	if (sessionSchedules.length > 0) {
-		const nowMs = Date.now();
 		sections.push(
 			"Active session schedules:\n" +
 				sessionSchedules
 					.map((s) => {
-						const spec = s.kind === "cron" ? `cron ${s.cronExpression}` : `timer ${s.durationSeconds}s`;
-						const rem = formatRelativeDuration(Math.max(0, s.nextFireAt - nowMs));
-						return `• ${s.id} [${spec}] next in ${rem} (${formatLocalClock(s.nextFireAt)})  ${s.prompt.replace(/\s+/g, " ").slice(0, 80)}`;
+						const cadence = formatScheduleCadence({
+							cronExpression: s.cronExpression,
+							durationSeconds: s.durationSeconds,
+						});
+						const rem = formatCountdown(Math.max(0, s.nextFireAt - nowMs));
+						return `• ${s.id} [${cadence}] next in ${rem} (${formatLocalClock(s.nextFireAt)})\n    prompt: ${compactPromptText(s.prompt, 180)}`;
+					})
+					.join("\n"),
+		);
+	}
+	if (persistentCrons.length > 0) {
+		sections.push(
+			"Persistent cron jobs:\n" +
+				persistentCrons
+					.map((c) => {
+						const when =
+							c.remainingMs !== null
+								? `next in ${c.remainingText}${c.clockText ? ` (${c.clockText})` : ""}`
+								: c.remainingText;
+						const expr =
+							c.cronExpression && !c.cadence.includes(c.cronExpression)
+								? ` (${c.cronExpression})`
+								: "";
+						return `• ${c.title} [${c.cadence}${expr} · ${c.status}] ${when}\n    prompt: ${compactPromptText(c.prompt, 180)}`;
+					})
+					.join("\n"),
+		);
+	}
+	if (otherActive.length > 0) {
+		sections.push(
+			"Other active schedules:\n" +
+				otherActive
+					.map((item) => {
+						const when =
+							item.remainingMs !== null
+								? `next in ${item.remainingText}${item.clockText ? ` (${item.clockText})` : ""}`
+								: item.remainingText;
+						return `• ${item.title} [${item.source} · ${item.cadence}] ${when}\n    prompt: ${compactPromptText(item.prompt, 180)}`;
 					})
 					.join("\n"),
 		);
@@ -68,9 +128,9 @@ export function scheduleOnce(whenToken: string, task: string): { content: string
 	if (!res.ok) return { content: `Schedule failed: ${res.error}`, isError: true };
 	return {
 		content:
-			`Scheduled once at ${fmt(res.job.fireAt)}: "${task.trim()}"\n` +
+			`Scheduled once in ${formatCountdown(Math.max(0, res.job.fireAt.getTime() - now.getTime()))} (${fmt(res.job.fireAt)}): "${task.trim()}"\n` +
 			`It runs \`${bin} -p\` in the background and cleans itself up after.\n` +
-			`Cancel with /schedule rm ${res.job.label}`,
+			`Inspect with /cron or cancel with /schedule rm ${res.job.label}`,
 	};
 }
 
@@ -100,9 +160,10 @@ export const scheduleCommand: LocalCommand = {
 			const byIndex = /^\d+$/.test(target) ? jobs[parseInt(target, 10) - 1] : undefined;
 			const label = byIndex ? byIndex.label : target;
 			const res = removeOneShot(label);
-			return res.ok
-				? { content: `Cancelled ${label}.` }
-				: { content: `Cancel failed: ${res.error}`, isError: true };
+			if (res.ok) return { content: `Cancelled ${label}.` };
+			const fallback = cancelScheduledItem(target);
+			if (fallback.ok) return { content: fallback.message };
+			return { content: `Cancel failed: ${res.error}`, isError: true };
 		}
 		const whenToken = args[0]!;
 		const task = args.slice(1).join(" ");

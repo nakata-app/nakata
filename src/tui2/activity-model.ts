@@ -18,7 +18,19 @@ export type ActivityPhaseKey =
 // whole tool family on demand.
 const AUTO_COLLAPSE_GROUP_MEMBERS = 6;
 
-const STANDALONE = new Set(["Plan", "TodoWrite", "update_plan", "AskUserQuestion", "Compact"]);
+const STANDALONE = new Set([
+	"Plan",
+	"TodoWrite",
+	"update_plan",
+	"AskUserQuestion",
+	"Compact",
+	"Schedule",
+	"CronCreate",
+	"CronList",
+	"CronDelete",
+	"ScheduleTask",
+	"ScheduleWakeup",
+]);
 const INSPECT = new Set(["Read", "LS", "Grep", "Glob", "WebSearch", "WebFetch"]);
 const EDIT = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const VERIFY = /^(?:Test|Typecheck|Verify|Build|Lint)$/i;

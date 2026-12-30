@@ -138,6 +138,7 @@ export type MouseEffect =
 	| { type: "toggle-tool" }
 	| { type: "toggle-wire-panel" }
 	| { type: "close-wire-panel" }
+	| { type: "toggle-cron-panel" }
 	| { type: "wire-pick-peer"; id: string; hostname: string; target: string; fromOverlay: boolean }
 	| { type: "switch-session"; id: string }
 	| { type: "close-session-tab"; id: string }
@@ -219,6 +220,20 @@ const WIRE_FOOTER_PILL_RE =
 	/(?:[●•○⚠]\s+wire(?:\s+·\s+\d+)?(?:\s+\(\d+\))?(?:\s+[▾▴])?|wire\s+[●○⚠](?:\s+\d+)?)/;
 const WIRE_PRESENCE_BADGE_RE =
 	/[●◈]\s+peers\s+·\s+\d+\s+online(?:\s+[▾▴])?(?:\s+Alt\+P(?:\s+(?:open|widen))?(?:\s+·\s+\/wire\s+peers)?)?/;
+const SCHEDULE_STRIP_RE = /^\s*▎?\s*[⏱·]\s+(?:cron|sched|loop|wakeup|once|task)\s+·\s+/;
+const SCHEDULE_FOOTER_BADGE_RE = /[⏱]\s+(?:\d+\s+scheds?\b|every\s+\d+|in\s+\d+[smhd]|cron\b|loop\b|wakeup\b|once\b|task\b)/;
+
+/** True when a click lands on the live schedule/cron strip or footer schedule badge. */
+export function isScheduleTriggerClick(line: string, col: number): boolean {
+	if (SCHEDULE_STRIP_RE.test(line)) return true;
+	const footerMatch = SCHEDULE_FOOTER_BADGE_RE.exec(line);
+	if (footerMatch) {
+		const start = footerMatch.index + 1;
+		const end = Math.min(line.length, footerMatch.index + 44);
+		if (col >= start - 1 && col <= end + 1) return true;
+	}
+	return false;
+}
 
 /** True when a click at 1-based column `col` lands on the footer `• wire` pill
  *  or on the top `● peers · N online  Alt+P open` presence badge. */
@@ -321,7 +336,7 @@ export function handleMouseEvent(
 			if (wireMap.closeRow === row || wireMap.rows.some((entry) => entry.row === row)) return true;
 		}
 		const line = deps.plainLines[row - 1] ?? "";
-		return isWireTriggerClick(line, col);
+		return isWireTriggerClick(line, col) || isScheduleTriggerClick(line, col);
 	};
 	const isX10ButtonRelease =
 		mouse.x10 === true &&
@@ -477,6 +492,10 @@ export function handleMouseEvent(
 	}
 	if (isWireTriggerClick(plainLine, mouse.col)) {
 		effects.push({ type: "toggle-wire-panel" });
+		return { state: next, effects };
+	}
+	if (isScheduleTriggerClick(plainLine, mouse.col)) {
+		effects.push({ type: "toggle-cron-panel" });
 		return { state: next, effects };
 	}
 	const tabMap = deps.sessionTabsHitMap;

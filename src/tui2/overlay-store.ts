@@ -57,6 +57,8 @@ export interface OverlayAccessors {
 	setSkillPicker: (next: SkillPickerView | null) => void;
 	getHelpPanel: () => HelpPanelView | null;
 	setHelpPanel: (next: HelpPanelView | null) => void;
+	getCronPanel?: () => CronPanelState | null;
+	setCronPanel?: (next: CronPanelState | null) => void;
 	getSessionConflict: () => SessionConflictView | null;
 	setSessionConflict: (next: SessionConflictView | null) => void;
 	getSessionPicker: () => SessionPickerView | null;
@@ -87,6 +89,12 @@ export interface OverlayAccessors {
 	clearPendingCothinkModel: () => void;
 }
 
+export interface CronPanelState {
+	selected: number;
+	confirmCancel: string | null;
+	statusNote: string | null;
+}
+
 export interface TuiOverlayStore {
 	permission: PermissionPrompt | null;
 	permissionIndex: number;
@@ -98,6 +106,7 @@ export interface TuiOverlayStore {
 	skillPicker: SkillPickerView | null;
 	themePicker: ThemePickerView | null;
 	helpPanel: HelpPanelView | null;
+	cronPanel: CronPanelState | null;
 	sessionPicker: SessionPickerView | null;
 	sessionConflict: SessionConflictView | null;
 	diffViewer: DiffViewerView | null;
@@ -135,6 +144,7 @@ export function createOverlayStore(deps: OverlayStoreDeps): TuiOverlayStore {
 		skillPicker: null,
 		themePicker: null,
 		helpPanel: null,
+		cronPanel: null,
 		sessionPicker: null,
 		sessionConflict: null,
 		diffViewer: null,
@@ -160,6 +170,7 @@ export function createOverlayStore(deps: OverlayStoreDeps): TuiOverlayStore {
 				store.skillPicker !== null ||
 				store.themePicker !== null ||
 				store.helpPanel !== null ||
+				store.cronPanel !== null ||
 				store.sessionConflict !== null ||
 				store.sessionPicker !== null ||
 				store.sessionPanel !== null ||
@@ -278,6 +289,10 @@ export function createOverlayStore(deps: OverlayStoreDeps): TuiOverlayStore {
 		getHelpPanel: () => store.helpPanel,
 		setHelpPanel: (next) => {
 			store.helpPanel = next;
+		},
+		getCronPanel: () => store.cronPanel,
+		setCronPanel: (next) => {
+			store.cronPanel = next;
 		},
 		getSessionConflict: () => store.sessionConflict,
 		setSessionConflict: (next) => {

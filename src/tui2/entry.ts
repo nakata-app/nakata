@@ -64,7 +64,15 @@ import {
 	setSessionClosedAt,
 } from "../session/store.ts";
 import { loadUsage } from "../session/usage.ts";
-import { buildScheduleBadge, scheduleGlyphBlinkPhase } from "../tasks/schedule-badge.ts";
+import {
+	buildScheduleBadge,
+	hasLiveSchedule,
+	scheduleGlyphBlinkPhase,
+} from "../tasks/schedule-badge.ts";
+import {
+	invalidateScheduleSummaryCache,
+	listAllScheduledItems,
+} from "../tasks/schedule-summary.ts";
 import {
 	clearAllSchedules,
 	formatScheduleFireReminder,
@@ -789,6 +797,21 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			skillPicker: overlays.skillPicker,
 			themePicker: overlays.themePicker,
 			helpPanel: overlays.helpPanel,
+			cronPanel: overlays.cronPanel
+				? (() => {
+						const liveItems = listAllScheduledItems();
+						const sel = Math.min(
+							overlays.cronPanel.selected,
+							Math.max(0, liveItems.length - 1),
+						);
+						return {
+							items: liveItems,
+							selected: sel,
+							confirmCancel: overlays.cronPanel.confirmCancel,
+							statusNote: overlays.cronPanel.statusNote,
+						};
+					})()
+				: null,
 			sessionConflict: overlays.sessionConflict,
 			sessionPicker: overlays.sessionPicker,
 			sessionPanel: overlays.sessionPanel,
@@ -822,7 +845,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			hoveredSessionTabId,
 			bgShells,
 			activeScheduleBadge: buildScheduleBadge(),
-			scheduleGlyphBlink: scheduleGlyphBlinkPhase() === 1,
+			activeSchedules: listAllScheduledItems(),
+			scheduleGlyphBlink: hasLiveSchedule() && scheduleGlyphBlinkPhase() === 1,
 			customStatus: customStatusText,
 			wireStatus: (() => {
 				const w = wireListenerStatus();
@@ -1055,6 +1079,15 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 				getWireDockOpen: () => wireDockOpen,
 				setWireDockOpen: (open) => {
 					wireDockOpen = open;
+				},
+				toggleCronPanel: () => {
+					if (overlays.cronPanel) {
+						overlays.cronPanel = null;
+					} else {
+						invalidateScheduleSummaryCache();
+						overlays.cronPanel = { selected: 0, confirmCancel: null, statusNote: null };
+					}
+					requestRender();
 				},
 				refreshWirePresence: () => wirePresencePoller.refresh(),
 				getWireAgents: () => wireAgents,

@@ -161,6 +161,18 @@ function toolGlyph(name: string | undefined, status: TranscriptRow["status"]): {
 			return { glyph: "◎", verb: "Monitor" };
 		case "Task":
 			return { glyph: "◉", verb: "Agent" };
+		case "Schedule":
+			return { glyph: "⏱", verb: "Schedule" };
+		case "CronCreate":
+			return { glyph: "⏱", verb: "Cron" };
+		case "CronList":
+			return { glyph: "⏱", verb: "Crons" };
+		case "CronDelete":
+			return { glyph: "⏱", verb: "Remove cron" };
+		case "ScheduleTask":
+			return { glyph: "⏱", verb: "Scheduled task" };
+		case "ScheduleWakeup":
+			return { glyph: "⏱", verb: "Wakeup" };
 		default:
 			return { glyph: "⚙", verb: name ?? "Tool" };
 	}

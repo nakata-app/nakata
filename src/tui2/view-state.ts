@@ -347,6 +347,10 @@ export interface ViewState {
 	bgShells?: number;
 	/** Active in-session Schedule timers/crons summary badge (e.g. "1 sched @03:15"). */
 	activeScheduleBadge?: string;
+	/** Detailed snapshots for all active crons, timers, loops, and tasks (live status strip). */
+	activeSchedules?: ActiveScheduleItem[];
+	/** Interactive /cron inspector overlay state. */
+	cronPanel?: CronPanelView | null;
 	/** True on the dim half of the schedule-glyph blink cycle (footer pulse). */
 	scheduleGlyphBlink?: boolean;
 	/** Durable control-loop items that require explicit human action. */
@@ -562,6 +566,35 @@ export interface WelcomeSessionCard {
 	id: string;
 	seq?: number;
 	title: string;
+}
+
+/** Normalized snapshot of an active cron, timer, loop, wakeup, or scheduled task. */
+export interface ActiveScheduleItem {
+	uid: string;
+	id: string;
+	source: "session" | "loop" | "wakeup" | "cron" | "oneshot" | "task";
+	title: string;
+	cadence: string;
+	cronExpression?: string;
+	nextFireAt: number | null;
+	remainingMs: number | null;
+	remainingText: string;
+	clockText?: string;
+	urgent: boolean;
+	prompt: string;
+	status: string;
+	fireCount?: number;
+	maxIterations?: number;
+	logPath?: string;
+	liveInSession: boolean;
+}
+
+/** Interactive /cron overlay view snapshot (live items hydrated per frame). */
+export interface CronPanelView {
+	items: ActiveScheduleItem[];
+	selected: number;
+	confirmCancel?: string | null;
+	statusNote?: string | null;
 }
 
 /** Live tool-execution overlay state. One entry per tool call of the

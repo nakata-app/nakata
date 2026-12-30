@@ -28,6 +28,7 @@ import {
 	readSession,
 	readSessionWindow,
 } from "../session/store.ts";
+import { setActiveLoopSnapshot } from "../tasks/schedule-summary.ts";
 import { clearWakeup, consumeWakeup } from "../tasks/wakeup-store.ts";
 import {
 	installWatchdogCron,
@@ -43,6 +44,8 @@ type LoopState = {
 	timer: ReturnType<typeof setInterval> | null;
 	autonomous: boolean;
 	iterations: number;
+	startedAt: number;
+	nextFireAt: number | null;
 };
 
 export interface LoopControllerDeps {
@@ -148,6 +151,26 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 		}
 	}
 
+	const syncLoopSnapshot = (): void => {
+		const active = loopState;
+		if (!active) {
+			setActiveLoopSnapshot(null, stopLoop);
+			return;
+		}
+		setActiveLoopSnapshot(
+			{
+				prompt: active.prompt,
+				intervalMs: active.intervalMs,
+				nextFireAt: active.nextFireAt,
+				startedAt: active.startedAt,
+				iterations: active.iterations,
+				checkpoint: active.checkpoint,
+				autonomous: active.autonomous,
+			},
+			stopLoop,
+		);
+	};
+
 	const stopLoop = (): boolean => {
 		const active = loopState;
 		if (active?.timer) clearInterval(active.timer);
@@ -158,6 +181,7 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 		clearWakeup();
 		loopState = null;
 		autonomousContinuationArmed = false;
+		setActiveLoopSnapshot(null, stopLoop);
 		if (active?.autonomous) {
 			if (watchdogHeartbeatTimer) {
 				clearInterval(watchdogHeartbeatTimer);
@@ -227,6 +251,7 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 		const active = loopState;
 		if (!active || isBusy()) return;
 		active.iterations += 1;
+		syncLoopSnapshot();
 		if (active.autonomous) {
 			// Completion was already decided by the single continuation authority
 			// from the durable Act. This helper only advances loop policy state;
@@ -401,6 +426,7 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 			return;
 		}
 		stopLoop();
+		const now = Date.now();
 		const active: LoopState = {
 			prompt: parsed.prompt,
 			intervalMs: parsed.intervalMs,
@@ -409,13 +435,19 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 			timer: null,
 			autonomous: false,
 			iterations: 0,
+			startedAt: now,
+			nextFireAt: parsed.intervalMs !== null ? now + parsed.intervalMs : null,
 		};
 		loopState = active;
 		if (parsed.intervalMs !== null) {
 			active.timer = setInterval(() => {
-				if (loopState === active && !isBusy() && active.phase === "main") submit(active.prompt);
+				if (loopState !== active) return;
+				active.nextFireAt = Date.now() + parsed.intervalMs!;
+				syncLoopSnapshot();
+				if (!isBusy() && active.phase === "main") submit(active.prompt);
 			}, parsed.intervalMs);
 		}
+		syncLoopSnapshot();
 		turnState.apply({
 			type: "system",
 			content: `Looping ${parsed.intervalMs === null ? "when idle" : `every ${parsed.intervalMs / 1000}s`}: "${parsed.prompt}"${parsed.checkpoint ? " [checkpoint]" : ""}.`,
@@ -435,8 +467,11 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 			timer: null,
 			autonomous: true,
 			iterations: 0,
+			startedAt: Date.now(),
+			nextFireAt: null,
 		};
 		loopState = active;
+		syncLoopSnapshot();
 		installWatchdogCron(goal.trim(), runtime.ctx.cwd);
 		writeHeartbeat(process.pid, runtime.ctx.cwd, Date.now());
 		// Persist the minimal loop-policy record so the iteration cap + owner survive

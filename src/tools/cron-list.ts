@@ -12,10 +12,18 @@
 //
 // No npm dependencies. Pure node:fs + node:child_process.
 
-import { readdirSync, readFileSync, existsSync } from "node:fs";
+import { readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, platform } from "node:os";
 import { spawnSync } from "node:child_process";
+import {
+	compactPromptText,
+	extractPlistPrompt,
+	formatCountdown,
+	nextPlistRunDate,
+	plistEnvString,
+} from "../tasks/schedule-summary.ts";
+import { formatLocalClock } from "../tasks/session-scheduler.ts";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 
 const CRON_PREFIX = "com.nakata.cron.";
@@ -162,22 +170,38 @@ export const cronListTool: Tool = {
 			const loaded = spawnSync("launchctl", ["list"], { encoding: "utf8" });
 			const loadedText = loaded.status === 0 ? (loaded.stdout ?? "") : "";
 
+			const now = new Date();
 			const lines = files.map((f) => {
 				const label = f.replace(/\.plist$/, "");
 				const prefix = label.startsWith(CRON_PREFIX) ? CRON_PREFIX : LEGACY_CRON_PREFIX;
 				const shortLabel = label.slice(prefix.length);
 				let schedule = "(schedule unknown)";
+				let cronExpr: string | null = null;
+				let nextLine = "";
 				let prompt = "(prompt unknown)";
 				try {
-					const xml = readFileSync(join(dir, f), "utf8");
+					const fullPath = join(dir, f);
+					const xml = readFileSync(fullPath, "utf8");
 					schedule = describePlistSchedule(xml);
-					prompt = plistPrompt(xml) ?? prompt;
+					cronExpr = plistEnvString(xml, "NAKATA_CRON_EXPR");
+					prompt = extractPlistPrompt(xml) ?? plistPrompt(xml) ?? prompt;
+					let anchorMs: number | undefined;
+					try {
+						anchorMs = statSync(fullPath).mtimeMs;
+					} catch {
+						anchorMs = undefined;
+					}
+					const nextRun = nextPlistRunDate(xml, now, anchorMs);
+					if (nextRun) {
+						nextLine = ` · next in ${formatCountdown(nextRun.getTime() - now.getTime())} (${formatLocalClock(nextRun.getTime())})`;
+					}
 				} catch {
 					// keep the unknowns; a malformed/foreign plist must not abort the list
 				}
 				const state = launchctlJobState(loadedText, label);
-				const promptPreview = prompt.length > 60 ? prompt.slice(0, 57) + "..." : prompt;
-				return `• ${shortLabel}  [${state}]  ${schedule}\n    prompt: ${promptPreview}`;
+				const exprSuffix = cronExpr && !schedule.includes(cronExpr) ? ` (${cronExpr})` : "";
+				const promptPreview = compactPromptText(prompt, 240);
+				return `• ${shortLabel}  [${state}]  ${schedule}${exprSuffix}${nextLine}\n    prompt: ${promptPreview}`;
 			});
 			return {
 				content:

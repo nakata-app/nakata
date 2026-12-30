@@ -6,6 +6,7 @@
 
 import type { TranscriptRow } from "../interactive-core/turn-state.ts";
 import { buildActivityStream } from "./activity-model.ts";
+import { renderCronPanel, renderScheduleStrip } from "./cron-panel.ts";
 import { renderInsightsPanel } from "./insights-panel.ts";
 import { ansiVisibleWidth, inlineMarkdown as mdInline } from "./markdown.ts";
 import { renderModelPanel } from "./models-panel.ts";
@@ -83,6 +84,7 @@ import {
 	WIRE_DOCK_WIDTH,
 } from "./view-wire-dock.ts";
 
+export { renderCronPanel, renderScheduleStrip } from "./cron-panel.ts";
 export type { InsightsPanelView, InsightsRange, InsightsTab } from "./insights-panel.ts";
 export { renderInsightsPanel } from "./insights-panel.ts";
 export { renderModelPanel } from "./models-panel.ts";
@@ -240,6 +242,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		state.effortPicker ||
 		state.skillPicker ||
 		state.helpPanel ||
+		state.cronPanel ||
 		state.sessionConflict ||
 		state.sessionPicker ||
 		state.wirePicker ||
@@ -278,6 +281,9 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		: renderPttIndicator(state.pttActive ?? false, width, theme, state.pttTranscribing, state.voiceInputEnabled);
 	const sessionDiffLines = renderSessionDiff(state.sessionDiff, width, theme);
 	const goalLines = renderGoalStatus(state.goal, width, theme);
+	const scheduleStripLines = overlayOwnsInput
+		? []
+		: renderScheduleStrip(state.activeSchedules, width, theme, state.scheduleGlyphBlink);
 	const compactRunning = state.rows.some(
 		(row) => row.kind === "tool" && row.name === "Compact" && row.status === "live",
 	);
@@ -324,7 +330,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 						wrapLine(paint(`  … ${fleetAllLines.length - fleetTrayCap + 1} more lines`, theme.system), width)[0]!,
 					];
 	const planBudget = overlayOwnsInput ? 0 : Math.max(0,
-		height - fleetLines.length - inputLines.length - exitHintLines.length - sessionDiffLines.length - goalLines.length - statusLines.length - tipLines.length - attachmentLines.length - pttLines.length - 3,
+		height - fleetLines.length - inputLines.length - exitHintLines.length - sessionDiffLines.length - goalLines.length - scheduleStripLines.length - statusLines.length - tipLines.length - attachmentLines.length - pttLines.length - 3,
 	);
 	const fullPlanLines = state.pinnedPlan?.planItems?.length
 		? renderTranscriptRow(state.pinnedPlan, width, theme)
@@ -341,6 +347,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		...exitHintLines,
 		...sessionDiffLines,
 		...goalLines,
+		...scheduleStripLines,
 		"",
 		...statusLines,
 		...tipLines,
@@ -447,6 +454,16 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 				theme,
 			),
 			theme.system,
+		);
+	} else if (state.cronPanel) {
+		addPanel(
+			renderCronPanel(
+				state.cronPanel,
+				panelContentWidth,
+				panelContentHeight,
+				theme,
+			),
+			theme.header,
 		);
 	} else if (state.sessionConflict) {
 		addPanel(renderSessionConflict(state.sessionConflict, panelContentWidth, theme), theme.permission);

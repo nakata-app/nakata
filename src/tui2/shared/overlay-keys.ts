@@ -5,9 +5,15 @@
 // here; after the handler returns, the caller still runs its shared post-action work
 // (attachComposerPaths / reconcileAttachments / requestRender) unchanged.
 
+import {
+	cancelScheduledItem,
+	invalidateScheduleSummaryCache,
+	listAllScheduledItems,
+} from "../../tasks/schedule-summary.ts";
 import { INSIGHTS_RANGE_ORDER, INSIGHTS_TABS } from "../insights-panel.ts";
 import type { CoreAction } from "../keymap.ts";
 import { MODEL_PANEL_TABS, type ModelPanelView, modelPanelFilteredList } from "../models-panel.ts";
+import type { CronPanelState } from "../overlay-store.ts";
 import type { QuestionAction } from "../question-state.ts";
 import { hydrateSessionPreviews } from "../session-browser.ts";
 import {
@@ -60,6 +66,8 @@ export type OverlayKeyDeps = {
 	refreshPanelOllama: (p: ModelPanelView) => void;
 	getEffortPicker: () => EffortPickerView | null;
 	getHelpPanel: () => HelpPanelView | null;
+	getCronPanel?: () => CronPanelState | null;
+	setCronPanel?: (v: CronPanelState | null) => void;
 	getSessionConflict?: () => SessionConflictView | null;
 	resolveSessionConflict?: (choice: "fork" | "attach" | "cancel") => void;
 	getSessionPicker?: () => SessionPickerView | null;
@@ -284,6 +292,46 @@ export function createOverlayKeyHandler(deps: OverlayKeyDeps) {
 				helpPanel.tab = (helpPanel.tab - 1 + tabCount) % tabCount;
 				helpPanel.selected = 0;
 			}
+			return;
+		}
+		const cronPanel = deps.getCronPanel?.() ?? null;
+		if (cronPanel) {
+			const items = listAllScheduledItems();
+			const maxIdx = Math.max(0, items.length - 1);
+			if (cronPanel.selected > maxIdx) cronPanel.selected = maxIdx;
+			if (cronPanel.confirmCancel) {
+				if (action.key === "y" || action.key === "Y") {
+					const targetUid = cronPanel.confirmCancel;
+					cronPanel.confirmCancel = null;
+					const res = cancelScheduledItem(targetUid);
+					cronPanel.statusNote = res.message;
+					const after = listAllScheduledItems();
+					cronPanel.selected = Math.min(cronPanel.selected, Math.max(0, after.length - 1));
+				} else if (action.key === "n" || action.key === "N" || action.key === "\x1b") {
+					cronPanel.confirmCancel = null;
+				}
+				deps.requestRender();
+				return;
+			}
+			if (action.key === "\x1b" || action.key === "q" || action.key === "Q") {
+				deps.setCronPanel?.(null);
+			} else if (action.key === "j" || action.key === "\x1b[B") {
+				cronPanel.selected = Math.min(maxIdx, cronPanel.selected + 1);
+				cronPanel.statusNote = null;
+			} else if (action.key === "k" || action.key === "\x1b[A") {
+				cronPanel.selected = Math.max(0, cronPanel.selected - 1);
+				cronPanel.statusNote = null;
+			} else if (action.key === "r" || action.key === "R") {
+				invalidateScheduleSummaryCache();
+				cronPanel.statusNote = "Refreshed";
+			} else if (action.key === "d" || action.key === "D" || action.key === "x" || action.key === "X") {
+				const sel = items[cronPanel.selected];
+				if (sel) {
+					cronPanel.confirmCancel = sel.uid;
+					cronPanel.statusNote = null;
+				}
+			}
+			deps.requestRender();
 			return;
 		}
 		const sessionConflict = deps.getSessionConflict?.() ?? null;

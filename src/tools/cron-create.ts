@@ -9,7 +9,16 @@ import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { nakataStateHome } from "../compat/nakata-storage.ts";
 import { invalidatePersistentCronCache } from "../tasks/schedule-badge.ts";
-import { parseCronExpression } from "../tasks/session-scheduler.ts";
+import {
+	compactPromptText,
+	formatCountdown,
+	formatScheduleCadence,
+} from "../tasks/schedule-summary.ts";
+import {
+	formatLocalClock,
+	nextCronDate,
+	parseCronExpression,
+} from "../tasks/session-scheduler.ts";
 
 const LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_PROMPT_CHARS = 100_000;
@@ -367,6 +376,15 @@ export const cronCreateTool: Tool = {
 			return { content: "NAKATA_BIN/SVELKA_BIN is invalid", isError: true };
 		}
 
+		const now = new Date();
+		const parsedExpr = parseCronExpression(cronExpr);
+		const nextRun = parsedExpr ? nextCronDate(parsedExpr, now) : null;
+		const scheduleSummary = formatScheduleCadence({ cronExpression: cronExpr });
+		const nextRunLine = nextRun
+			? `Next run: in ${formatCountdown(nextRun.getTime() - now.getTime())} (${formatLocalClock(nextRun.getTime())})`
+			: "Next run: scheduled";
+		const promptSummary = compactPromptText(prompt, 400);
+
 		if (platform() === "darwin") {
 			const launchdSchedule = cronToLaunchdSchedule(cronExpr);
 			if (!launchdSchedule) {
@@ -389,7 +407,7 @@ export const cronCreateTool: Tool = {
 						agentLabel,
 						[nakataBin, ...cronHeadlessArgs(prompt)],
 						launchdSchedule,
-						{ NAKATA_CRON: "1" },
+						{ NAKATA_CRON: "1", NAKATA_CRON_EXPR: cronExpr },
 					),
 					{ encoding: "utf8", mode: 0o600 },
 				);
@@ -420,8 +438,13 @@ export const cronCreateTool: Tool = {
 			invalidatePersistentCronCache();
 			return {
 				content:
-					`Cron job installed and loaded.\nLabel: ${agentLabel}\nSchedule: ${cronExpr}\n` +
-					`Plist: ${plistPath}\nLogs: ~/.nakata/cron-${agentLabel}.log`,
+					`Cron job installed and loaded.\n` +
+					`Label: ${label} (${agentLabel})\n` +
+					`Schedule: ${scheduleSummary}\n` +
+					`${nextRunLine}\n` +
+					`Prompt: ${promptSummary}\n` +
+					`Plist: ${plistPath}\n` +
+					`Logs: ~/.nakata/cron-${agentLabel}.log`,
 			};
 		}
 
@@ -447,8 +470,13 @@ export const cronCreateTool: Tool = {
 		invalidatePersistentCronCache();
 		return {
 			content:
-				`Cron job installed via crontab.\nSchedule: ${cronExpr}\n` +
-				`Command: ${command}\nLogs: ${logPath}`,
+				`Cron job installed via crontab.\n` +
+				`Label: ${label}\n` +
+				`Schedule: ${scheduleSummary}\n` +
+				`${nextRunLine}\n` +
+				`Prompt: ${promptSummary}\n` +
+				`Command: ${command}\n` +
+				`Logs: ${logPath}`,
 		};
 	},
 };

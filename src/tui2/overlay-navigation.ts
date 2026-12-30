@@ -8,8 +8,10 @@ import {
 } from "../director/session-list.ts";
 import type { TurnState } from "../interactive-core/turn-state.ts";
 import { modelCatalogDisplayName } from "../provider/index.ts";
+import { listAllScheduledItems } from "../tasks/schedule-summary.ts";
 import { type ModelPanelView, modelPanelFilteredList } from "./models-panel.ts";
 import type { WirePickerState } from "./mouse-effects.ts";
+import type { CronPanelState } from "./overlay-store.ts";
 import type { QuestionAction } from "./question-state.ts";
 import type { SwarmInspectorNavState } from "./session-ops-controller.ts";
 import { handleSessionPickerKey } from "./session-panel-model.ts";
@@ -63,6 +65,7 @@ export interface OverlayHistoryNavDeps {
 	getSessionPicker: () => SessionPickerView | null;
 	loadSessionPickerDetail: (sp: SessionPickerView) => void;
 	getHelpPanel: () => HelpPanelView | null;
+	getCronPanel?: () => CronPanelState | null;
 	getSwarmInspector: () => SwarmInspectorNavState | null;
 	inspectorRowCount: () => number;
 	getSessionPanel: () => SessionPanelView | null;
@@ -182,6 +185,17 @@ export function handleOverlayHistoryNav(
 				: Math.min(maxIdx, helpPanel.selected + 1);
 		return true;
 	}
+	const cronPanel = deps.getCronPanel?.() ?? null;
+	if (cronPanel) {
+		const count = listAllScheduledItems().length;
+		const maxIdx = Math.max(0, count - 1);
+		cronPanel.confirmCancel = null;
+		cronPanel.selected =
+			dir === "prev"
+				? Math.min(maxIdx, Math.max(0, cronPanel.selected - 1))
+				: Math.min(maxIdx, cronPanel.selected + 1);
+		return true;
+	}
 	const swarmInspector = deps.getSwarmInspector();
 	if (swarmInspector) {
 		// Inspector owns up/down: move selection on list/session
@@ -274,6 +288,8 @@ export interface OverlayInterruptDeps {
 	loadSessionPickerDetail: (sp: SessionPickerView) => void;
 	getHelpPanel: () => HelpPanelView | null;
 	setHelpPanel: (next: HelpPanelView | null) => void;
+	getCronPanel?: () => CronPanelState | null;
+	setCronPanel?: (next: CronPanelState | null) => void;
 	getSessionPanel: () => SessionPanelView | null;
 	setSessionPanel: (next: SessionPanelView | null) => void;
 	getSwarmInspector: () => SwarmInspectorNavState | null;
@@ -353,6 +369,15 @@ export function handleOverlayInterrupt(deps: OverlayInterruptDeps): boolean {
 	}
 	if (deps.getHelpPanel()) {
 		deps.setHelpPanel(null);
+		return true;
+	}
+	const cronPanel = deps.getCronPanel?.() ?? null;
+	if (cronPanel) {
+		if (cronPanel.confirmCancel) {
+			cronPanel.confirmCancel = null;
+		} else {
+			deps.setCronPanel?.(null);
+		}
 		return true;
 	}
 	const sessionPanel = deps.getSessionPanel();

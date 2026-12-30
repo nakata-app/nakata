@@ -8,6 +8,7 @@
 
 import { modelCatalogDisplayName } from "../../provider/index.ts";
 import { type ModelPanelView, modelPanelFilteredList } from "../models-panel.ts";
+import type { CronPanelState } from "../overlay-store.ts";
 import { hydrateSessionPreviews } from "../session-browser.ts";
 import {
 	activeSessionPickerTab,
@@ -53,6 +54,7 @@ export type SubmitDeps = {
 	setSessionPicker: (v: SessionPickerView | null) => void;
 	getSessionPanel: () => SessionPanelView | null;
 	setSessionPanel: (v: SessionPanelView | null) => void;
+	getCronPanel?: () => CronPanelState | null;
 	getPermission: () => PermissionPrompt | null;
 	getQuestion: () => QuestionPrompt | null;
 
@@ -118,6 +120,8 @@ export function createSubmitHandler(deps: SubmitDeps) {
 			if (btw && btw.status !== "loading") deps.setBtwOverlay(null);
 		} else if (deps.getAnswerOverlay()) {
 			deps.setAnswerOverlay(null);
+		} else if (deps.getCronPanel?.()) {
+			return;
 		} else if (deps.getModelPicker()) {
 			const mp = deps.getModelPicker()!;
 			const q = mp.query.trim().toLowerCase();

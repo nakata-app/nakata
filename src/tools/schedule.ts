@@ -5,11 +5,15 @@
 // End your turn after scheduling to wait reactively; never poll with shell `sleep`.
 
 import {
+	compactPromptText,
+	formatCountdown,
+	formatScheduleCadence,
+} from "../tasks/schedule-summary.ts";
+import {
 	cancelSessionSchedule,
 	clearAllSchedules,
 	createSessionSchedule,
 	formatLocalClock,
-	formatRelativeDuration,
 	hasScheduleFireListener,
 	listSessionSchedules,
 	type SessionScheduleSnapshot,
@@ -19,14 +23,17 @@ import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 const MAX_PROMPT_CHARS = 20_000;
 
 function describeSchedule(s: SessionScheduleSnapshot, nowMs = Date.now()): string {
-	const remaining = formatRelativeDuration(Math.max(0, s.nextFireAt - nowMs));
+	const remaining = formatCountdown(Math.max(0, s.nextFireAt - nowMs));
 	const at = formatLocalClock(s.nextFireAt);
+	const cadence = formatScheduleCadence({
+		cronExpression: s.cronExpression,
+		durationSeconds: s.durationSeconds,
+	});
 	const spec =
 		s.kind === "cron"
-			? `cron "${s.cronExpression}"${s.maxIterations ? ` (max ${s.maxIterations}, fired ${s.fireCount})` : ` (fired ${s.fireCount})`}`
-			: `timer ${s.durationSeconds}s${s.cancelOnActivity ? " [cancel-on-activity]" : ""}`;
-	const preview = s.prompt.replace(/\s+/g, " ").trim();
-	const shortPrompt = preview.length > 90 ? `${preview.slice(0, 87)}...` : preview;
+			? `${cadence}${s.maxIterations ? ` · max ${s.maxIterations}, fired ${s.fireCount}` : ` · fired ${s.fireCount}`}`
+			: `${cadence}${s.cancelOnActivity ? " · cancel-on-activity" : ""}`;
+	const shortPrompt = compactPromptText(s.prompt, 240);
 	return `• ${s.id}  [${spec}]  next in ${remaining} (${at})\n    prompt: ${shortPrompt}`;
 }
 
@@ -156,11 +163,16 @@ export const scheduleTool: Tool = {
 		}
 
 		const s = res.schedule;
+		const rem = formatCountdown(Math.max(0, s.nextFireAt - Date.now()));
+		const cadence = formatScheduleCadence({
+			cronExpression: s.cronExpression,
+			durationSeconds: s.durationSeconds,
+		});
 		return {
 			content:
-				`Scheduled ${s.kind} "${s.id}" (next in ${formatRelativeDuration(Math.max(0, s.nextFireAt - Date.now()))}, at ${formatLocalClock(s.nextFireAt)}).\n` +
+				`Scheduled ${s.kind} "${s.id}" (${cadence}) — next in ${rem} (${formatLocalClock(s.nextFireAt)}).\n` +
 				`${describeSchedule(s)}\n` +
-				`End your turn to wait for the wakeup; cancel with Schedule({ action: "cancel", id: "${s.id}" }).`,
+				`End your turn to wait for the wakeup; inspect with /cron or cancel with Schedule({ action: "cancel", id: "${s.id}" }).`,
 		};
 	},
 };

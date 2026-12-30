@@ -1,4 +1,5 @@
 import { buildActivityStream } from "../tui2/activity-model.ts";
+import { renderCronPanel, renderTui3ScheduleStrip } from "../tui2/cron-panel.ts";
 import { clampSelectionRows, highlightSelection } from "../tui2/mouse-selection.ts";
 import { sliceTranscriptLines } from "../tui2/transcript-layout.ts";
 import {
@@ -136,6 +137,7 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 			state.effortPicker ||
 			state.skillPicker ||
 			state.helpPanel ||
+			state.cronPanel ||
 			state.sessionConflict ||
 			state.sessionPicker ||
 			state.wirePicker ||
@@ -179,6 +181,9 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 			.map((l) => paintSurfaceBand(l, width, theme.canvasBg));
 	const goalLines = renderGoalStatus(state.goal, width, legacyTheme)
 		.map((l) => paintSurfaceBand(l, width, theme.panelBg));
+	const scheduleStripLines = overlayOwnsInput
+		? []
+		: renderTui3ScheduleStrip(state.activeSchedules, width, theme, state.scheduleGlyphBlink);
 
 	const compactRunning = state.rows.some(
 		(row) => row.kind === "tool" && row.name === "Compact" && row.status === "live",
@@ -272,6 +277,7 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		fleetLines.length +
 		exitHintLines.length +
 		goalLines.length +
+		scheduleStripLines.length +
 		footerLines.length +
 		attachmentLines.length +
 		pttLines.length +
@@ -314,6 +320,8 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		pushOverlay(renderTui3ThemePicker(state.themePicker, panelW, theme), theme.accentPrimary);
 	} else if (state.helpPanel) {
 		pushOverlay(renderHelpPanel(state.helpPanel, panelW, panelH, legacyTheme), theme.accentSecondary);
+	} else if (state.cronPanel) {
+		pushOverlay(renderCronPanel(state.cronPanel, panelW, panelH, legacyTheme), theme.accentSecondary);
 	} else if (state.sessionConflict) {
 		overlayLines.push(
 			...renderTui3SessionConflict(state.sessionConflict, width, theme, panelH + 2),
@@ -674,6 +682,7 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 		...promptHintLines,
 		...exitHintLines,
 		...goalLines,
+		...scheduleStripLines,
 		...footerLines,
 	];
 

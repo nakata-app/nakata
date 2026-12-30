@@ -6,6 +6,11 @@ import { diffLines } from "diff";
 import { sentenceIsComplete } from "../../agent/activity.ts";
 import type { EngineEvent } from "../../agent/engine.ts";
 import { userRequestText } from "../../agent/user-request.ts";
+import {
+	compactPromptText,
+	formatCountdown,
+	shortScheduleCadence,
+} from "../../tasks/schedule-summary.ts";
 import type { ConversationMessage } from "../../types/core.ts";
 import type { DisplayMessage, TurnTool } from "./types.ts";
 
@@ -358,22 +363,55 @@ export function toolPreview(name: string, input: unknown): string {
 			return str("skill") ?? "";
 		case "SlashCommand":
 			return str("command") ?? "";
-		case "CronCreate":
+		case "CronCreate": {
+			const label = str("label")?.trim() ?? "";
+			const expr = str("cron_expr")?.trim();
+			const prompt = str("prompt")?.trim();
+			const cadence = expr ? shortScheduleCadence({ cronExpression: expr }) : "";
+			const summary = prompt ? `"${compactPromptText(prompt, 44)}"` : "";
+			return [label, cadence, summary].filter(Boolean).join(" · ");
+		}
 		case "CronDelete":
 			return str("label") ?? "";
 		case "Schedule": {
 			const action = str("action") ?? "create";
 			if (action === "list") return "list";
 			if (action === "cancel") return `cancel ${str("id") ?? ""}`.trim();
-			const cron = str("cronExpression");
-			if (cron) return `cron ${cron}`;
+			const id = str("id")?.trim();
+			const cron = str("cronExpression")?.trim();
 			const rawDur = (input as Record<string, unknown> | null | undefined)?.durationSeconds;
-			const dur = typeof rawDur === "number" ? `${Math.round(rawDur)}s` : "";
-			const id = str("id");
-			return [id, dur ? `in ${dur}` : ""].filter(Boolean).join(" ") || "timer";
+			const cadence = cron
+				? shortScheduleCadence({ cronExpression: cron })
+				: typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0
+					? `in ${formatCountdown(rawDur * 1000)}`
+					: "timer";
+			const prompt = str("prompt")?.trim();
+			const summary = prompt ? `"${compactPromptText(prompt, 44)}"` : "";
+			return [id, cadence, summary].filter(Boolean).join(" · ");
 		}
-		case "ScheduleWakeup":
-			return str("reason") ?? "";
+		case "ScheduleWakeup": {
+			const rawDelay = (input as Record<string, unknown> | null | undefined)?.delaySeconds;
+			const delay =
+				typeof rawDelay === "number" && Number.isFinite(rawDelay) && rawDelay > 0
+					? `in ${formatCountdown(rawDelay * 1000)}`
+					: "";
+			const reason = str("reason")?.trim();
+			const prompt = str("prompt")?.trim();
+			const detail = reason || (prompt ? `"${compactPromptText(prompt, 40)}"` : "");
+			return [delay, detail].filter(Boolean).join(" · ");
+		}
+		case "ScheduleTask": {
+			const action = str("action")?.trim() ?? "";
+			if (action === "list") return "list";
+			const name = str("name")?.trim();
+			if (action === "cancel") return name ? `cancel ${name}` : "cancel";
+			const repeat = str("repeat")?.trim();
+			const time = str("time")?.trim();
+			const when = [repeat, time].filter(Boolean).join(" ");
+			const instr = str("instructions")?.trim();
+			const summary = instr ? `"${compactPromptText(instr, 40)}"` : "";
+			return [name, when, summary].filter(Boolean).join(" · ");
+		}
 		case "Workflow": {
 			const script = str("script") ?? "";
 			const match = script.match(/name:\s*['"]([^'"]+)['"]/);

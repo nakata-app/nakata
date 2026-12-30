@@ -338,6 +338,11 @@ export function liveVerbFor(
 		return { verb: "Running", kind: "command" };
 	}
 	if (n === "Compact") return { verb: "Compacting", kind: "command" };
+	if (n === "Schedule" || n === "CronCreate" || n === "ScheduleTask" || n === "ScheduleWakeup") {
+		return { verb: "Scheduling", kind: "command" };
+	}
+	if (n === "CronList") return { verb: "Listing crons", kind: "command" };
+	if (n === "CronDelete") return { verb: "Removing cron", kind: "command" };
 	return { verb: n || "Working", kind: "command" };
 }
 

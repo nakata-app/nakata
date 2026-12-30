@@ -29,15 +29,15 @@ test("badge reflects session schedules and pending loop wakeups, then clears", (
 	if (cronCount === 0) expect(base).toBeUndefined();
 	else expect(base).toContain(cronCount === 1 ? "1 cron" : `${cronCount} crons`);
 
-	createSessionSchedule({ id: "badge-test", durationSeconds: 300, prompt: "check" });
+	createSessionSchedule({ id: "badge-test", durationSeconds: 300, prompt: "check build status" });
 	const withSched = scheduleBadgeParts();
-	expect(withSched.session).toMatch(/^1 sched @\d{2}:\d{2}$/);
-	expect(buildScheduleBadge()).toContain(withSched.session);
+	expect(withSched.session).toMatch(/^in \d+m(?:\s\d{2}s)? @\d{2}:\d{2} · check build status$/);
+	expect(buildScheduleBadge()).toContain("check build status");
 
 	scheduleWakeup({ delayMs: 120_000, prompt: "continue", reason: "watching CI" });
 	const withWakeup = scheduleBadgeParts();
-	expect(withWakeup.wakeup).toMatch(/^wakeup /);
-	expect(buildScheduleBadge()).toContain("wakeup");
+	expect(withWakeup.wakeup).toMatch(/^wakeup in \d+m(?:\s\d{2}s)? · watching CI$/);
+	expect(buildScheduleBadge()).toContain("in ");
 
 	clearWakeup();
 	clearAllSchedules();

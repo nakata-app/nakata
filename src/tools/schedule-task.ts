@@ -1,5 +1,11 @@
 import { homedir } from "node:os";
 import type { Bot } from "../bots/bot.ts";
+import {
+	compactPromptText,
+	formatCountdown,
+	invalidateScheduleSummaryCache,
+} from "../tasks/schedule-summary.ts";
+import { formatLocalClock, nextCronDate, parseCronExpression } from "../tasks/session-scheduler.ts";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 
 const TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
@@ -20,7 +26,22 @@ function whenText(bot: Bot): string {
 
 function describe(bot: Bot, lastText?: string): string {
 	const when = whenText(bot);
-	return `${bot.name.replace(TASK_PREFIX, "")}: ${when}${lastText ? ` (last: ${lastText.slice(0, 80)})` : ""}`;
+	let nextSuffix = "";
+	const now = new Date();
+	if (bot.at) {
+		const ts = Date.parse(bot.at);
+		if (Number.isFinite(ts) && ts > now.getTime()) {
+			nextSuffix = ` · next in ${formatCountdown(ts - now.getTime())}`;
+		}
+	} else if (bot.schedule) {
+		const parsed = parseCronExpression(bot.schedule);
+		const next = parsed ? nextCronDate(parsed, now) : null;
+		if (next) {
+			nextSuffix = ` · next in ${formatCountdown(next.getTime() - now.getTime())} (${formatLocalClock(next.getTime())})`;
+		}
+	}
+	const taskLine = bot.task ? `\n    prompt: ${compactPromptText(bot.task, 200)}` : "";
+	return `${bot.name.replace(TASK_PREFIX, "")}: ${when}${nextSuffix}${lastText ? ` (last: ${lastText.slice(0, 80)})` : ""}${taskLine}`;
 }
 
 export const scheduleTaskTool: Tool = {
@@ -69,7 +90,9 @@ export const scheduleTaskTool: Tool = {
 		if (!/^[A-Za-z0-9_-]{1,30}$/.test(slug)) return fail("name must be 1-30 letters, digits, - or _");
 		const name = `${TASK_PREFIX}${slug}`;
 		if (action === "cancel") {
-			return removeBot(name, homedir()) ? { content: `Cancelled ${slug}.` } : fail(`No scheduled task named ${slug}.`);
+			const removed = removeBot(name, homedir());
+			if (removed) invalidateScheduleSummaryCache();
+			return removed ? { content: `Cancelled ${slug}.` } : fail(`No scheduled task named ${slug}.`);
 		}
 		if (action !== "create") return fail("action must be create, list or cancel");
 		const instructions = typeof input.instructions === "string" ? input.instructions.trim() : "";
@@ -101,6 +124,7 @@ export const scheduleTaskTool: Tool = {
 			removeBot(name);
 			return fail(problem);
 		}
+		invalidateScheduleSummaryCache();
 		return { content: `Scheduled ${describe(loadBot(name)!, loadLastRun(name)?.text)}. It runs while this computer is on and you get a desktop notification with the result.` };
 	},
 };

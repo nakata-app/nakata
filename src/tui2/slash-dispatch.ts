@@ -22,6 +22,7 @@ import { sourceFromArg } from "../session/external-import.ts";
 import { loadSessionMeta } from "../session/meta.ts";
 import { appendMessage, listSessions, readSession } from "../session/store.ts";
 import { loadSkills } from "../skills/index.ts";
+import { invalidateScheduleSummaryCache } from "../tasks/schedule-summary.ts";
 import { type LoraResult, startLoraBridge } from "../voice/lora.ts";
 import { normalizeVoiceAlias, type VoicePersonaId } from "../voice/speak.ts";
 import { copyToClipboard } from "./clipboard.ts";
@@ -29,6 +30,7 @@ import type { createLoopController } from "./loop-controller.ts";
 import type { ModelController } from "./model-controller.ts";
 import type { ModelPanelView } from "./models-panel.ts";
 import type { MouseMode } from "./mouse-mode.ts";
+import type { CronPanelState } from "./overlay-store.ts";
 import { createQuestionState, type QuestionState } from "./question-state.ts";
 import {
 	hydrateSessionPreviews,
@@ -124,6 +126,7 @@ export interface SlashDispatchDeps {
 	setEffortPicker: (picker: EffortPickerView | null) => void;
 	setSkillPicker: (picker: SkillPickerView | null) => void;
 	setHelpPanel: (panel: HelpPanelView | null) => void;
+	setCronPanel?: (panel: CronPanelState | null) => void;
 	setDiffViewer: (viewer: DiffViewerView | null) => void;
 	getSessionPicker: () => SessionPickerView | null;
 	getSessionPanel: () => SessionPanelView | null;
@@ -539,6 +542,13 @@ export function dispatchTuiSlashCommand(text: string, deps: SlashDispatchDeps): 
 			current,
 			selected: Math.max(0, levels.indexOf(current)),
 		});
+		requestRender();
+		return true;
+	}
+
+	if ((name === "cron" || name === "crons") && args.length === 0 && deps.setCronPanel) {
+		invalidateScheduleSummaryCache();
+		deps.setCronPanel({ selected: 0, confirmCancel: null, statusNote: null });
 		requestRender();
 		return true;
 	}

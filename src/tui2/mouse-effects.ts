@@ -37,6 +37,7 @@ export interface MouseEffectsDeps {
 	setWirePicker: (next: WirePickerState | null) => void;
 	getWireDockOpen: () => boolean;
 	setWireDockOpen: (open: boolean) => void;
+	toggleCronPanel?: () => void;
 	refreshWirePresence: () => void;
 	getWireAgents: () => readonly WireAgent[];
 	getInput: () => { text: string; cursor: number };
@@ -141,6 +142,10 @@ export function applyMouseEffects(
 				deps.setWirePicker(null);
 				deps.setHoveredWirePeerId(null);
 				deps.requestRender();
+				break;
+			}
+			case "toggle-cron-panel": {
+				deps.toggleCronPanel?.();
 				break;
 			}
 			case "wire-pick-peer": {
