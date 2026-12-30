@@ -502,6 +502,7 @@ export async function* runQuery(
 		? null
 		: resolveExecutionGuardBinary(guardConfig?.binaryPath);
 	let guardSession: ExecutionGuardSession | null = null;
+	let guardStartPromise: Promise<ExecutionGuardSession> | null = null;
 	if (!guardDisabled && guardWorkspace && guardWorkspace !== process.env.HOME) {
 		if (!guardBinary && guardRequired) {
 			yield {
@@ -515,29 +516,51 @@ export async function* runQuery(
 		if (!guardBinary) guardUnavailableNotice();
 	}
 	if (guardBinary && guardWorkspace && guardWorkspace !== process.env.HOME) {
-		try {
-			const goalText =
-				lastUserForGoal?.type === "user" && typeof lastUserForGoal.content === "string"
-					? userRequestText(lastUserForGoal.content)
-					: "";
-			guardSession = await ExecutionGuardSession.start({
-				binaryPath: guardBinary,
-				workspaceRoot: guardWorkspace,
-				guardHome: guardConfig?.guardHome,
-				goal: goalText,
-				policy: guardConfig?.policy,
-				enforce: guardConfig?.enforce,
-			});
-		} catch (error) {
-			yield {
-				type: "error",
-				outcome: "FAILED",
-				error: `Execution Guard initialization failed (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
-				messages: opts.messages,
-			};
-			return;
-		}
+		const goalText =
+			lastUserForGoal?.type === "user" && typeof lastUserForGoal.content === "string"
+				? userRequestText(lastUserForGoal.content)
+				: "";
+		guardStartPromise = ExecutionGuardSession.start({
+			binaryPath: guardBinary,
+			workspaceRoot: guardWorkspace,
+			guardHome: guardConfig?.guardHome,
+			goal: goalText,
+			policy: guardConfig?.policy,
+			enforce: guardConfig?.enforce,
+		});
 	}
+
+	// ── Step 4a (pre-run): input guard, memory, corrections, strategy & dynamic tail ──
+	// Overlap Go Execution Guard subprocess startup + initial snapshot with context enrichment
+	// and git baseline inspection so turn-1 latency pays max(guard, enrich) instead of sum.
+	const evolutionEnabled = isEvolutionEnabled(opts.evolution);
+	const enrichPromise = enrichQueryContext(opts, messages, originalUserText, evolutionEnabled);
+	const gitBaselinePromise = opts.session ? readGitDiffStat(opts.session.cwd) : Promise.resolve(null);
+
+	const [guardOutcome, enrichOutcome, gitOutcome] = await Promise.allSettled([
+		guardStartPromise ?? Promise.resolve(null),
+		enrichPromise,
+		gitBaselinePromise,
+	]);
+	if (guardOutcome.status === "fulfilled" && guardOutcome.value) {
+		guardSession = guardOutcome.value;
+	}
+	if (guardOutcome.status === "rejected") {
+		await guardSession?.dispose();
+		yield {
+			type: "error",
+			outcome: "FAILED",
+			error: `Execution Guard initialization failed (fail-closed): ${guardOutcome.reason instanceof Error ? guardOutcome.reason.message : String(guardOutcome.reason)}`,
+			messages: opts.messages,
+		};
+		return;
+	}
+	if (enrichOutcome.status === "rejected") {
+		await guardSession?.dispose();
+		throw enrichOutcome.reason;
+	}
+	const enriched = enrichOutcome.value;
+	const gitBaseline: string | null = gitOutcome.status === "fulfilled" ? gitOutcome.value : null;
 
 	// Always use the runner: even without permission/hooks it enforces tool-output
 	// trust boundaries and secret redaction before results return to the model.
@@ -596,9 +619,6 @@ export async function* runQuery(
 		? trackVerificationRunner(opts.verificationScope, baseToolRunner)
 		: baseToolRunner;
 
-	// ── Step 4a (pre-run): input guard, memory, corrections, strategy & dynamic tail ──
-	const evolutionEnabled = isEvolutionEnabled(opts.evolution);
-	const enriched = await enrichQueryContext(opts, messages, originalUserText, evolutionEnabled);
 	messages = enriched.messages;
 	const {
 		effectiveSystemPrompt,
@@ -664,10 +684,6 @@ export async function* runQuery(
 	};
 
 	const turnStart = performance.now();
-	let gitBaseline: string | null = null;
-	if (opts.session) {
-		gitBaseline = await readGitDiffStat(opts.session.cwd);
-	}
 
 	if (process.env.SVELKA_DEBUG_PROMPT_FILE) {
 		try {

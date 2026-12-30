@@ -180,11 +180,11 @@ type FileDigest struct {
 }
 
 type IntegrityBaseline struct {
-	TestFileHashes     map[string]string `json:"test_file_hashes"`
-	TestCaseCounts     map[string]int    `json:"test_case_counts"`
-	AssertionCounts    map[string]int    `json:"assertion_counts"`
-	SkipMarkerCounts   map[string]int    `json:"skip_marker_counts"`
-	VerifierFileHashes map[string]string `json:"verifier_file_hashes"`
+	TestFileHashes     map[string]string `json:"test_file_hashes,omitempty"`
+	TestCaseCounts     map[string]int    `json:"test_case_counts,omitempty"`
+	AssertionCounts    map[string]int    `json:"assertion_counts,omitempty"`
+	SkipMarkerCounts   map[string]int    `json:"skip_marker_counts,omitempty"`
+	VerifierFileHashes map[string]string `json:"verifier_file_hashes,omitempty"`
 }
 
 func NewIntegrityBaseline() IntegrityBaseline {
@@ -258,10 +258,10 @@ type TaskRecord struct {
 	UpdatedAt             string                        `json:"updated_at"`
 	State                 TaskState                     `json:"state"`
 	InitialSnapshotHash   string                        `json:"initial_snapshot_hash"`
-	InitialManifest       map[string]FileDigest         `json:"initial_manifest"`
+	InitialManifest       map[string]FileDigest         `json:"initial_manifest,omitempty"`
 	CurrentSnapshotHash   string                        `json:"current_snapshot_hash"`
-	FileManifest          map[string]FileDigest         `json:"file_manifest"`
-	BaselineIntegrity     IntegrityBaseline             `json:"baseline_integrity"`
+	FileManifest          map[string]FileDigest         `json:"file_manifest,omitempty"`
+	BaselineIntegrity     IntegrityBaseline             `json:"baseline_integrity,omitempty"`
 	Policy                TaskPolicy                    `json:"policy"`
 	RetriesUsed           int                           `json:"retries_used"`
 	ToolCallCount         int                           `json:"tool_call_count"`

@@ -18,12 +18,22 @@ func EvaluateCompletion(
 	hmacKey []byte,
 	modelClaimText string,
 ) (CompletionDecision, error) {
+	return EvaluateCompletionWithCache(task, audit, hmacKey, modelClaimText, nil)
+}
+
+func EvaluateCompletionWithCache(
+	task *TaskRecord,
+	audit *AuditLog,
+	hmacKey []byte,
+	modelClaimText string,
+	cache *SnapshotCache,
+) (CompletionDecision, error) {
 	_, _ = audit.Append(task.TaskID, AuditCompletionRequest, "completion evaluation requested", map[string]any{
 		"current_state": task.State,
 		"retries_used":  task.RetriesUsed,
 	})
 
-	liveSnap, err := CaptureWorkspaceSnapshot(task.WorkspaceRoot, task.Policy.ProtectedPaths)
+	liveSnap, err := CaptureWorkspaceSnapshotCached(task.WorkspaceRoot, task.Policy.ProtectedPaths, cache)
 	if err != nil {
 		return rejectCompletion(task, audit, StateBlocked, []string{
 			fmt.Sprintf("workspace snapshot failed (fail-closed): %v", err),
@@ -110,26 +120,28 @@ func EvaluateCompletion(
 		}
 	}
 
-	// Anti-TOCTOU post-verification snapshot drift detection.
-	if postSnap, err := CaptureWorkspaceSnapshot(task.WorkspaceRoot, task.Policy.ProtectedPaths); err == nil {
-		if postSnap.SnapshotHash != task.CurrentSnapshotHash {
-			postDiff := DiffManifests(task.FileManifest, postSnap.Manifest)
-			task.CurrentSnapshotHash = postSnap.SnapshotHash
-			task.FileManifest = postSnap.Manifest
-			invalidated := InvalidateStaleVerifications(
-				task,
-				postDiff,
-				"workspace changed during verification (TOCTOU detected)",
-			)
-			for _, id := range invalidated {
-				_, _ = audit.Append(task.TaskID, AuditEvidenceInvalidation,
-					fmt.Sprintf("TOCTOU drift invalidated `%s`", id),
-					map[string]any{"changed": postDiff},
+	// Anti-TOCTOU post-verification snapshot drift detection (only needed when external verifiers ran).
+	if len(task.Policy.RequiredVerifications) > 0 {
+		if postSnap, err := CaptureWorkspaceSnapshotCached(task.WorkspaceRoot, task.Policy.ProtectedPaths, cache); err == nil {
+			if postSnap.SnapshotHash != task.CurrentSnapshotHash {
+				postDiff := DiffManifests(task.FileManifest, postSnap.Manifest)
+				task.CurrentSnapshotHash = postSnap.SnapshotHash
+				task.FileManifest = postSnap.Manifest
+				invalidated := InvalidateStaleVerifications(
+					task,
+					postDiff,
+					"workspace changed during verification (TOCTOU detected)",
 				)
+				for _, id := range invalidated {
+					_, _ = audit.Append(task.TaskID, AuditEvidenceInvalidation,
+						fmt.Sprintf("TOCTOU drift invalidated `%s`", id),
+						map[string]any{"changed": postDiff},
+					)
+				}
+				return rejectCompletion(task, audit, StateUnverified, []string{
+					"workspace mutated during verification window; all results invalidated",
+				}, nil, nil, true), nil
 			}
-			return rejectCompletion(task, audit, StateUnverified, []string{
-				"workspace mutated during verification window; all results invalidated",
-			}, nil, nil, true), nil
 		}
 	}
 
