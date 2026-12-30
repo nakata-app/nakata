@@ -25,9 +25,9 @@
 // ledger, same discipline as the taint ledger). Console output only under
 // SVELKA_DEBUG so the TUI render is never polluted.
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFile, appendFileSync, mkdir, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // ── Tunables ────────────────────────────────────────────────────────────────
 
@@ -44,13 +44,181 @@ const MAX_TRACKED = 16;
 export const CACHE_BREAK_LEDGER = join(homedir(), ".nakata", "cache-breaks.jsonl");
 export const CACHE_TELEMETRY_LEDGER = join(homedir(), ".nakata", "cache-telemetry.jsonl");
 
-// ── Hashing (djb2 over JSON; no deps, stable across Bun/Node) ──────────────
+// ── Hashing (djb2 + WeakMap object cache with in-place mutation validation) ─
+
+const HASH_SEED = 5381;
+const MAX_CACHE_VERIFY_NODES = 512;
+const MAX_CACHE_DEPTH = 8;
+
+const longStringHashCache = new Map<string, number>();
+
+function hashStr(s: string, seed = HASH_SEED): number {
+	if (seed === HASH_SEED && s.length >= 256 && s.length <= 262_144) {
+		const cached = longStringHashCache.get(s);
+		if (cached !== undefined) return cached;
+	}
+	let h = seed;
+	for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+	if (seed === HASH_SEED && s.length >= 256 && s.length <= 262_144) {
+		if (longStringHashCache.size >= 16) {
+			const oldest = longStringHashCache.keys().next().value;
+			if (oldest !== undefined) longStringHashCache.delete(oldest);
+		}
+		longStringHashCache.set(s, h);
+	}
+	return h;
+}
+
+function mixHash(h: number, v: number): number {
+	h = ((h << 5) + h + (v & 0xff)) >>> 0;
+	h = ((h << 5) + h + ((v >>> 8) & 0xff)) >>> 0;
+	h = ((h << 5) + h + ((v >>> 16) & 0xff)) >>> 0;
+	h = ((h << 5) + h + ((v >>> 24) & 0xff)) >>> 0;
+	return h;
+}
 
 function hashOf(data: unknown): number {
 	const s = typeof data === "string" ? data : JSON.stringify(data) ?? "";
-	let h = 5381;
-	for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
-	return h;
+	return hashStr(s);
+}
+
+interface HashResult {
+	hash: number;
+	chars: number;
+}
+
+interface CachedObjectHash {
+	hash: number;
+	chars: number;
+	isArray: boolean;
+	keys: string[];
+	vals: unknown[];
+}
+
+const objectHashCache = new WeakMap<object, CachedObjectHash>();
+
+function isCacheValid(obj: object, budget: { rem: number }): CachedObjectHash | null {
+	if (budget.rem <= 0) return null;
+	const cached = objectHashCache.get(obj);
+	if (!cached) return null;
+	budget.rem--;
+	if (cached.isArray) {
+		if (!Array.isArray(obj) || obj.length !== cached.vals.length) return null;
+		for (let i = 0; i < obj.length; i++) {
+			const v = obj[i];
+			if (!Object.is(v, cached.vals[i])) return null;
+			if (typeof v === "object" && v !== null) {
+				if (!isCacheValid(v, budget)) return null;
+			}
+		}
+		return cached;
+	}
+	if (Array.isArray(obj)) return null;
+	const rec = obj as Record<string, unknown>;
+	let idx = 0;
+	for (const k in rec) {
+		if (!Object.hasOwn(rec, k)) continue;
+		if (idx >= cached.keys.length || k !== cached.keys[idx]) return null;
+		const v = rec[k];
+		if (!Object.is(v, cached.vals[idx])) return null;
+		if (typeof v === "object" && v !== null) {
+			if (!isCacheValid(v, budget)) return null;
+		}
+		idx++;
+	}
+	if (idx !== cached.keys.length) return null;
+	return cached;
+}
+
+function hashJsonValue(data: unknown, depth = 0): HashResult {
+	if (data === null) return { hash: 0x04000001, chars: 4 };
+	const t = typeof data;
+	if (t === "string") {
+		const s = data as string;
+		return { hash: mixHash(0x01000003, hashStr(s)), chars: s.length + 2 };
+	}
+	if (t === "number") {
+		const n = data as number;
+		const s = Number.isFinite(n) ? String(n) : "null";
+		return { hash: mixHash(0x02000005, hashStr(s)), chars: s.length };
+	}
+	if (t === "boolean") {
+		return data ? { hash: 0x03000007, chars: 4 } : { hash: 0x03000009, chars: 5 };
+	}
+	if (t !== "object") {
+		return { hash: 0x04000001, chars: 4 };
+	}
+
+	const obj = data as object;
+	if (typeof (obj as { toJSON?: unknown }).toJSON === "function") {
+		const s = JSON.stringify(obj) ?? "null";
+		return { hash: mixHash(0x0500000b, hashStr(s)), chars: s.length };
+	}
+
+	const cached = isCacheValid(obj, { rem: MAX_CACHE_VERIFY_NODES });
+	if (cached) return { hash: cached.hash, chars: cached.chars };
+
+	if (depth >= MAX_CACHE_DEPTH) {
+		const s = JSON.stringify(obj) ?? "null";
+		return { hash: mixHash(0x0500000b, hashStr(s)), chars: s.length };
+	}
+
+	if (Array.isArray(obj)) {
+		let h = mixHash(0x0600000d, obj.length);
+		let chars = 2;
+		const vals: unknown[] = new Array(obj.length);
+		for (let i = 0; i < obj.length; i++) {
+			const v = obj[i];
+			vals[i] = v;
+			const vt = typeof v;
+			const r =
+				v === undefined || vt === "function" || vt === "symbol"
+					? { hash: 0x04000001, chars: 4 }
+					: hashJsonValue(v, depth + 1);
+			h = mixHash(h, r.hash);
+			chars += r.chars + (i > 0 ? 1 : 0);
+		}
+		objectHashCache.set(obj, { hash: h, chars, isArray: true, keys: [], vals });
+		return { hash: h, chars };
+	}
+
+	const rec = obj as Record<string, unknown>;
+	let h = 0x0700000f;
+	let chars = 2;
+	let emitted = 0;
+	const keys: string[] = [];
+	const vals: unknown[] = [];
+	for (const k in rec) {
+		if (!Object.hasOwn(rec, k)) continue;
+		const v = rec[k];
+		keys.push(k);
+		vals.push(v);
+		const vt = typeof v;
+		if (v === undefined || vt === "function" || vt === "symbol") continue;
+		const r = hashJsonValue(v, depth + 1);
+		h = mixHash(h, hashStr(k));
+		h = mixHash(h, r.hash);
+		chars += k.length + 3 + r.chars + (emitted > 0 ? 1 : 0);
+		emitted++;
+	}
+	objectHashCache.set(obj, { hash: h, chars, isArray: false, keys, vals });
+	return { hash: h, chars };
+}
+
+function hashMessagesWithPrefix(
+	messages: unknown[],
+	prevCount: number,
+): { fullHash: number; chars: number; prefixHashAtPrev: number | null } {
+	let h = HASH_SEED;
+	let chars = 2;
+	let prefixHashAtPrev: number | null = prevCount === 0 ? HASH_SEED : null;
+	for (let i = 0; i < messages.length; i++) {
+		const r = hashJsonValue(messages[i]);
+		h = mixHash(h, r.hash);
+		chars += r.chars + (i > 0 ? 1 : 0);
+		if (i + 1 === prevCount) prefixHashAtPrev = h;
+	}
+	return { fullHash: h, chars, prefixHashAtPrev };
 }
 
 // ── State ───────────────────────────────────────────────────────────────────
@@ -111,24 +279,24 @@ function trackingKey(model: string, firstMessage: unknown, sessionId?: string): 
 /** Record the outgoing prompt state; returns the tracking key for phase 2. */
 export function recordPromptState(snap: PromptSnapshot): string {
 	const key = trackingKey(snap.model, snap.firstMessage, snap.sessionId);
-	const systemHash = hashOf(snap.system);
+	const systemHash = hashJsonValue(snap.system).hash;
 	const tools = snap.tools ?? [];
-	const toolsHash = hashOf(tools);
+	const toolsHash = hashJsonValue(tools).hash;
 	const toolNames = tools.map((t, i) => snapshotToolName(t, i));
 	const knobsHash = hashOf([snap.model, snap.thinking ?? null, snap.temperature ?? null]);
 	const systemChars = snap.systemChars ?? 0;
 	const messages = snap.messages ?? [];
 	const messageCount = messages.length;
-	const serializedMessages = JSON.stringify(messages);
-	const messageChars = serializedMessages.length;
-	const messageFullHash = hashOf(serializedMessages);
+
+	const prev = tracked.get(key);
+	const { fullHash: messageFullHash, chars: messageChars, prefixHashAtPrev } =
+		hashMessagesWithPrefix(messages, prev ? prev.messageCount : 0);
 
 	appendTelemetry({
 		ts: new Date().toISOString(), phase: "prompt", requestId: snap.requestId, key, model: snap.model,
 		systemHash, toolsHash, knobsHash, systemChars, messageCount, messageChars, messageFullHash,
 	});
 
-	const prev = tracked.get(key);
 	if (snap.isKeepalive && prev) {
 		// Keepalive: refreshes lastCallAt to prevent 5-min TTL expiry, but does not
 		// advance base conversation message sequence or trigger break analysis.
@@ -185,8 +353,7 @@ export function recordPromptState(snap: PromptSnapshot): string {
 	}
 	const preservedPrefix = messageCount === prev.messageCount
 		? messageFullHash === prev.messageFullHash
-		: messageCount > prev.messageCount &&
-			hashOf(messages.slice(0, prev.messageCount)) === prev.messageFullHash;
+		: messageCount > prev.messageCount && prefixHashAtPrev === prev.messageFullHash;
 	if (!preservedPrefix) {
 		causes.push(`message prefix rewritten (${prev.messageCount}→${messageCount} messages, ${messageChars - prev.messageChars >= 0 ? "+" : ""}${messageChars - prev.messageChars} chars)`);
 	}
@@ -213,7 +380,7 @@ export function recordPromptState(snap: PromptSnapshot): string {
 
 function perToolMap(tools: SnapshotTool[], names: string[]): Map<string, number> {
 	const m = new Map<string, number>();
-	for (let i = 0; i < tools.length; i++) m.set(names[i] as string, hashOf(tools[i]));
+	for (let i = 0; i < tools.length; i++) m.set(names[i] as string, hashJsonValue(tools[i]).hash);
 	return m;
 }
 
@@ -339,20 +506,109 @@ export function startRequestTiming(requestId: string, provider: string, model: s
 	};
 }
 
-function appendTelemetry(entry: Record<string, unknown>): void {
+const ensuredDirs = new Set<string>();
+const pendingLogLines = new Map<string, string[]>();
+let logFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let exitHookRegistered = false;
+let activeFlushPromise: Promise<void> = Promise.resolve();
+
+function ensureDirAsync(dir: string): Promise<void> {
+	if (ensuredDirs.has(dir)) return Promise.resolve();
+	return new Promise((resolve) => {
+		mkdir(dir, { recursive: true }, (err) => {
+			if (!err) ensuredDirs.add(dir);
+			resolve();
+		});
+	});
+}
+
+function appendFileAsync(filePath: string, payload: string): Promise<void> {
+	return new Promise((resolve) => {
+		appendFile(filePath, payload, (err) => {
+			if (err && (err as NodeJS.ErrnoException).code === "ENOENT") {
+				const dir = dirname(filePath);
+				ensuredDirs.delete(dir);
+				mkdir(dir, { recursive: true }, (mkErr) => {
+					if (!mkErr) ensuredDirs.add(dir);
+					appendFile(filePath, payload, () => resolve());
+				});
+				return;
+			}
+			resolve();
+		});
+	});
+}
+
+function flushBufferedLogsSync(): void {
+	if (logFlushTimer !== null) {
+		clearTimeout(logFlushTimer);
+		logFlushTimer = null;
+	}
+	for (const [filePath, lines] of pendingLogLines) {
+		if (lines.length === 0) continue;
+		const payload = lines.join("");
+		lines.length = 0;
+		try {
+			const dir = dirname(filePath);
+			if (!ensuredDirs.has(dir)) {
+				mkdirSync(dir, { recursive: true });
+				ensuredDirs.add(dir);
+			}
+			appendFileSync(filePath, payload);
+		} catch {}
+	}
+}
+
+export function flushCacheTelemetry(): Promise<void> {
+	if (logFlushTimer !== null) {
+		clearTimeout(logFlushTimer);
+		logFlushTimer = null;
+	}
+	const batches: Array<[string, string]> = [];
+	for (const [filePath, lines] of pendingLogLines) {
+		if (lines.length === 0) continue;
+		batches.push([filePath, lines.join("")]);
+		lines.length = 0;
+	}
+	if (batches.length === 0) return activeFlushPromise;
+	activeFlushPromise = activeFlushPromise.then(async () => {
+		for (const [filePath, payload] of batches) {
+			try {
+				await ensureDirAsync(dirname(filePath));
+				await appendFileAsync(filePath, payload);
+			} catch {}
+		}
+	});
+	return activeFlushPromise;
+}
+
+function enqueueLogLine(filePath: string, entry: Record<string, unknown>): void {
 	try {
 		if (process.env.NODE_ENV === "test") return;
-		mkdirSync(join(homedir(), ".nakata"), { recursive: true });
-		appendFileSync(CACHE_TELEMETRY_LEDGER, `${JSON.stringify(entry)}\n`);
+		let lines = pendingLogLines.get(filePath);
+		if (!lines) {
+			lines = [];
+			pendingLogLines.set(filePath, lines);
+		}
+		lines.push(`${JSON.stringify(entry)}\n`);
+		if (!exitHookRegistered) {
+			exitHookRegistered = true;
+			process.once("exit", flushBufferedLogsSync);
+		}
+		if (logFlushTimer === null) {
+			logFlushTimer = setTimeout(() => {
+				logFlushTimer = null;
+				void flushCacheTelemetry();
+			}, 0);
+			logFlushTimer.unref?.();
+		}
 	} catch {}
 }
 
+function appendTelemetry(entry: Record<string, unknown>): void {
+	enqueueLogLine(CACHE_TELEMETRY_LEDGER, entry);
+}
+
 function appendLedger(entry: Record<string, unknown>): void {
-	try {
-		if (process.env.NODE_ENV === "test") return; // keep test runs out of the real ledger
-		mkdirSync(join(homedir(), ".nakata"), { recursive: true });
-		appendFileSync(CACHE_BREAK_LEDGER, `${JSON.stringify(entry)}\n`);
-	} catch {
-		// Ledger is best-effort; a full disk must never break the agent loop.
-	}
+	enqueueLogLine(CACHE_BREAK_LEDGER, entry);
 }

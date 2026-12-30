@@ -17,7 +17,7 @@
 // SVELKA_MAX_CONCURRENT_REQUESTS (default 4).
 
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CompletionEvent, CompletionRequest } from "../types/core.ts";
 import { runtimeHome } from "../profile/runtime.ts";
@@ -87,20 +87,44 @@ function staleGlobalLock(path: string): boolean {
 	}
 }
 
-function sleepForSlot(signal?: AbortSignal, ms = CROSS_PROCESS_POLL_MS): Promise<void> {
+function sleepForSlot(signal?: AbortSignal, ms = CROSS_PROCESS_POLL_MS, watchDir?: string): Promise<void> {
 	if (signal?.aborted) return Promise.reject(abortError(signal));
 	return new Promise((resolve, reject) => {
-		const timer = setTimeout(done, ms);
-		function done() {
+		let settled = false;
+		let watcher: ReturnType<typeof watch> | undefined;
+		const cleanup = () => {
+			clearTimeout(timer);
+			if (watcher) {
+				try { watcher.close(); } catch {}
+				watcher = undefined;
+			}
 			signal?.removeEventListener("abort", aborted);
+		};
+		function done() {
+			if (settled) return;
+			settled = true;
+			cleanup();
 			resolve();
 		}
 		function aborted() {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", aborted);
+			if (settled) return;
+			settled = true;
+			cleanup();
 			reject(abortError(signal!));
 		}
+		const timer = setTimeout(done, ms);
 		signal?.addEventListener("abort", aborted, { once: true });
+		if (watchDir) {
+			try {
+				watcher = watch(watchDir, (eventType) => {
+					if (eventType === "rename") done();
+				});
+				watcher.on("error", () => {});
+				watcher.unref?.();
+			} catch {
+				watcher = undefined;
+			}
+		}
 	});
 }
 
@@ -154,11 +178,12 @@ function tryAcquireGlobal(key: string): Slot | null {
 }
 
 async function acquireGlobal(key: string, signal?: AbortSignal): Promise<Slot> {
+	const dir = globalSlotDir(key);
 	while (true) {
 		if (signal?.aborted) throw abortError(signal);
 		const slot = tryAcquireGlobal(key);
 		if (slot) return slot;
-		await sleepForSlot(signal);
+		await sleepForSlot(signal, CROSS_PROCESS_POLL_MS, dir);
 	}
 }
 
@@ -254,19 +279,25 @@ class ConcurrencyLimitedProvider implements LLMProvider {
 		const slot = await acquire(this.key, request.signal);
 		let globalSlot: Slot | undefined;
 		try {
+			let lastHeartbeatAt = 0;
+			const slotDir = globalSlotDir(this.key);
 			while (!globalSlot) {
 				request.signal?.throwIfAborted();
 				globalSlot = tryAcquireGlobal(this.key) ?? undefined;
 				if (globalSlot) break;
 				// Cross-process queueing is healthy backpressure, not a silent provider
-				// stall. Surface a wait heartbeat so provider-attempt suspends its
-				// first-event watchdog while another peer owns the shared endpoint.
-				yield {
-					type: "retry_wait",
-					retryAfterMs: GLOBAL_SLOT_HEARTBEAT_MS,
-					waitReason: "provider_slot",
-				};
-				await sleepForSlot(request.signal, GLOBAL_SLOT_HEARTBEAT_MS);
+				// stall. Surface a wait heartbeat (throttled to 1s) so provider-attempt
+				// suspends its first-event watchdog while polling at 25ms (+ fs.watch).
+				const now = Date.now();
+				if (now - lastHeartbeatAt >= GLOBAL_SLOT_HEARTBEAT_MS) {
+					lastHeartbeatAt = now;
+					yield {
+						type: "retry_wait",
+						retryAfterMs: GLOBAL_SLOT_HEARTBEAT_MS,
+						waitReason: "provider_slot",
+					};
+				}
+				await sleepForSlot(request.signal, CROSS_PROCESS_POLL_MS, slotDir);
 			}
 		} catch (error) {
 			slot.release();

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createServer } from "node:http";
 import { OpenAICompatClient, OpenAICompatError } from "./openai-http.ts";
 import { OpenAIProvider } from "./openai.ts";
+import { createIdleTimedReader } from "./stream-idle-timeout.ts";
 import type { CompletionEvent } from "../types/core.ts";
 
 let activeServer: ReturnType<typeof Bun.serve> | null = null;
@@ -330,4 +332,139 @@ test("preserves reported misses, zero hits and absent cache counters", async () 
 		}
 	}
 	expect(seen).toEqual([[8, 2], [0, 12], [undefined, undefined]]);
+});
+
+test("frames 1MB single-line SSE split into 1KB chunks without truncation", async () => {
+	const payload = "q".repeat(1024 * 1024);
+	const rawBytes = new TextEncoder().encode(
+		`data: {"choices":[{"delta":{"content":"${payload}"}}]}\n\n` +
+			`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n` +
+			"data: [DONE]\n\n",
+	);
+	const baseURL = startServer(() => {
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (let i = 0; i < rawBytes.length; i += 1024) {
+					controller.enqueue(rawBytes.subarray(i, i + 1024));
+				}
+				controller.close();
+			},
+		});
+		return new Response(stream, {
+			status: 200,
+			headers: { "content-type": "text/event-stream" },
+		});
+	});
+	const provider = new OpenAIProvider({ type: "openai", apiKey: "k", baseUrl: baseURL, model: "gpt-4o" });
+	let received = "";
+	for await (const ev of provider.complete({
+		model: "gpt-4o",
+		systemPrompt: "",
+		messages: [{ type: "user", content: "big" }],
+		tools: [],
+		maxTokens: 16,
+	})) {
+		if (ev.type === "text" && ev.content) received += ev.content;
+	}
+	expect(received.length).toBe(payload.length);
+	expect(received).toBe(payload);
+});
+
+test("createIdleTimedReader allows slow active chunks and errors on true stall", async () => {
+	const stream = new ReadableStream<string>({
+		async start(controller) {
+			controller.enqueue("chunk-1");
+			await new Promise((r) => setTimeout(r, 45));
+			controller.enqueue("chunk-2");
+			// stall indefinitely after chunk-2
+		},
+	});
+	const timed = createIdleTimedReader(stream.getReader(), 80);
+	try {
+		expect((await timed.read()).value).toBe("chunk-1");
+		expect((await timed.read()).value).toBe("chunk-2");
+		let caught: unknown;
+		try {
+			await timed.read();
+		} catch (err) {
+			caught = err;
+		}
+		expect((caught as Error)?.name).toBe("StreamIdleTimeoutError");
+	} finally {
+		timed.dispose();
+	}
+});
+
+test("surfaces mid-stream ECONNRESET socket drop cleanly without hanging", async () => {
+	const httpServer = createServer((_req, res) => {
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+		setTimeout(() => {
+			res.socket?.destroy(new Error("ECONNRESET"));
+		}, 15);
+	});
+	await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+	const addr = httpServer.address() as { port: number };
+	try {
+		const provider = new OpenAIProvider({
+			type: "openai",
+			apiKey: "k",
+			baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+			model: "gpt-4o",
+		});
+		const events: CompletionEvent[] = [];
+		for await (const ev of provider.complete({
+			model: "gpt-4o",
+			systemPrompt: "",
+			messages: [{ type: "user", content: "drop" }],
+			tools: [],
+			maxTokens: 16,
+		})) {
+			events.push(ev);
+		}
+		expect(events.some((e) => e.type === "text" && e.content === "partial")).toBe(true);
+		expect(events.some((e) => e.type === "error")).toBe(true);
+	} finally {
+		httpServer.close();
+	}
+});
+
+test("OpenAIProvider flushes coalesced second-batch text within ~50ms during provider pause", async () => {
+	const encoder = new TextEncoder();
+	const baseURL = startServer(() => {
+		const stream = new ReadableStream<Uint8Array>({
+			async start(controller) {
+				controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"first-"}}]}\n\n'));
+				await new Promise((r) => setTimeout(r, 5));
+				controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"buffered"}}]}\n\n'));
+				await new Promise((r) => setTimeout(r, 600));
+				controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'));
+				controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+				controller.close();
+			},
+		});
+		return new Response(stream, {
+			status: 200,
+			headers: { "content-type": "text/event-stream" },
+		});
+	});
+	const provider = new OpenAIProvider({ type: "openai", apiKey: "k", baseUrl: baseURL, model: "gpt-4o" });
+	const it = provider.complete({
+		model: "gpt-4o",
+		systemPrompt: "",
+		messages: [{ type: "user", content: "pause" }],
+		tools: [],
+		maxTokens: 16,
+	});
+	try {
+		const first = await it.next();
+		expect(first.value).toEqual({ type: "text", content: "first-" });
+		const t0 = performance.now();
+		const second = await it.next();
+		const elapsed = performance.now() - t0;
+		expect(second.value).toEqual({ type: "text", content: "buffered" });
+		expect(elapsed).toBeLessThan(350);
+	} finally {
+		await it.return(undefined);
+	}
 });

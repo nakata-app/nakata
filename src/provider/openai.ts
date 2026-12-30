@@ -213,51 +213,145 @@ export class OpenAIProvider implements LLMProvider {
 			const streamIdleMs = resolveStreamIdleMs();
 			const streamIterator = stream[Symbol.asyncIterator]();
 			let streamEnded = false;
-			let nextChunk: ReturnType<typeof streamIterator.next> | null = null;
 			let lastChunkAt = performance.now();
+
+			type StreamWaitResult =
+				| { kind: "chunk"; value: IteratorResult<ChatCompletionChunk> }
+				| { kind: "error"; error: unknown }
+				| { kind: "flush" }
+				| { kind: "idle" };
+
+			let nextInFlight = false;
+			let readyChunk:
+				| { kind: "chunk"; value: IteratorResult<ChatCompletionChunk> }
+				| { kind: "error"; error: unknown }
+				| null = null;
+			let waiter: ((res: StreamWaitResult) => void) | null = null;
+			let idleAlarmFired = false;
+			let flushAlarmDue = false;
+			let disposed = false;
+			let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+			const onIdleTimer = (): void => {
+				idleTimer = undefined;
+				if (disposed) return;
+				const remaining = streamIdleMs - (performance.now() - lastChunkAt);
+				if (remaining > 0) {
+					idleTimer = setTimeout(onIdleTimer, Math.max(1, remaining));
+					return;
+				}
+				if (waiter) {
+					const w = waiter;
+					waiter = null;
+					w({ kind: "idle" });
+				} else {
+					idleAlarmFired = true;
+				}
+			};
+			let idleTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(onIdleTimer, streamIdleMs);
+
+			const onFlushTimer = (): void => {
+				flushTimer = undefined;
+				if (disposed || !coalescer.hasPending()) return;
+				const remaining = coalescer.flushRemainingWaitMs();
+				if (remaining > 1) {
+					flushTimer = setTimeout(onFlushTimer, Math.max(1, remaining));
+					return;
+				}
+				if (waiter) {
+					const w = waiter;
+					waiter = null;
+					w({ kind: "flush" });
+				} else {
+					flushAlarmDue = true;
+				}
+			};
+
+			const onChunk = (value: IteratorResult<ChatCompletionChunk>): void => {
+				nextInFlight = false;
+				const res: StreamWaitResult = { kind: "chunk", value };
+				if (waiter) {
+					const w = waiter;
+					waiter = null;
+					w(res);
+				} else {
+					readyChunk = res;
+				}
+			};
+			const onError = (error: unknown): void => {
+				nextInFlight = false;
+				const res: StreamWaitResult = { kind: "error", error };
+				if (waiter) {
+					const w = waiter;
+					waiter = null;
+					w(res);
+				} else {
+					readyChunk = res;
+				}
+			};
 
 			try {
 				while (true) {
-					nextChunk ??= streamIterator.next();
-					const idleRemaining = streamIdleMs - (performance.now() - lastChunkAt);
-					if (idleRemaining <= 0) {
+					if (idleAlarmFired || performance.now() - lastChunkAt >= streamIdleMs) {
 						throw new Error(
 							`provider stream stalled: no data for ${Math.round(streamIdleMs / 1000)}s (provider may be overloaded)`,
 						);
 					}
-					const flushRemaining = coalescer.flushRemainingWaitMs();
-					const waitMs = Math.min(idleRemaining, flushRemaining);
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					let raced:
-						| { kind: "chunk"; value: IteratorResult<ChatCompletionChunk> }
-						| { kind: "timer" };
-					try {
-						raced = await Promise.race([
-							nextChunk.then((value) => ({ kind: "chunk" as const, value })),
-							new Promise<{ kind: "timer" }>((resolve) => {
-								timer = setTimeout(() => resolve({ kind: "timer" }), waitMs);
-							}),
-						]);
-					} finally {
-						if (timer) clearTimeout(timer);
-					}
-					if (raced.kind === "timer") {
-						if (flushRemaining <= idleRemaining && coalescer.hasPending()) {
+					if (coalescer.hasPending()) {
+						if (flushAlarmDue) {
+							flushAlarmDue = false;
 							const pending = coalescer.takePending();
 							if (pending) yield pending;
 							continue;
 						}
+						if (flushTimer === undefined) {
+							const flushRemaining = coalescer.flushRemainingWaitMs();
+							if (flushRemaining <= 0) {
+								const pending = coalescer.takePending();
+								if (pending) yield pending;
+								continue;
+							}
+							flushTimer = setTimeout(onFlushTimer, Math.max(1, flushRemaining));
+						}
+					} else {
+						flushAlarmDue = false;
+					}
+
+					let ev: StreamWaitResult;
+					if (readyChunk) {
+						ev = readyChunk;
+						readyChunk = null;
+					} else {
+						if (!nextInFlight) {
+							nextInFlight = true;
+							streamIterator.next().then(onChunk, onError);
+						}
+						ev = await new Promise<StreamWaitResult>((resolve) => {
+							waiter = resolve;
+						});
+					}
+
+					if (ev.kind === "idle") {
 						throw new Error(
 							`provider stream stalled: no data for ${Math.round(streamIdleMs / 1000)}s (provider may be overloaded)`,
 						);
 					}
-					const next = raced.value;
+					if (ev.kind === "flush") {
+						if (coalescer.hasPending()) {
+							const pending = coalescer.takePending();
+							if (pending) yield pending;
+						}
+						continue;
+					}
+					if (ev.kind === "error") {
+						throw ev.error;
+					}
+					const next = ev.value;
 					if (next.done) {
 						streamEnded = true;
 						break;
 					}
 					const chunk = next.value;
-					nextChunk = null;
 					lastChunkAt = performance.now();
 					if (!ttftFirstEvent) {
 						ttftFirstEvent = true;
@@ -363,6 +457,9 @@ export class OpenAIProvider implements LLMProvider {
 					}
 				}
 			} finally {
+				disposed = true;
+				if (idleTimer !== undefined) clearTimeout(idleTimer);
+				if (flushTimer !== undefined) clearTimeout(flushTimer);
 				if (!streamEnded && typeof streamIterator.return === "function") {
 					try {
 						await streamIterator.return();
