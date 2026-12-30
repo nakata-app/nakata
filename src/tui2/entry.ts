@@ -2009,7 +2009,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		const truncNote = info.outputTruncated
 			? `\n(Output truncated; call BashOutput with bash_id="${info.id}" only if you need earlier lines.)`
 			: "";
-		submit(`<system-reminder>Background process ${info.id} ${status} after ${duration}s. Command: ${info.command.slice(0, 200)}.${body}${truncNote}</system-reminder>`, undefined, true);
+		submit(`<system-reminder>Background process ${info.id}${info.label ? ` (${info.label})` : ""} ${status} after ${duration}s. Command: ${info.command.slice(0, 200)}.${body}${truncNote}</system-reminder>`, undefined, true);
 	});
 	runtime.bgSubagentCompleteRef.current = (info) => {
 		notifySessionActivity("background");

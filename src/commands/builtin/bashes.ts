@@ -27,8 +27,7 @@ export const bashesCommand: LocalCommand = {
 				: p.exitCode === null
 					? "exited (signal/spawn error)"
 					: `exited (code ${p.exitCode})`;
-			const cmd =
-				p.command.length > 60 ? `${p.command.slice(0, 57)}...` : p.command;
+			const cmd = p.label || p.command;
 			lines.push(`  ${p.id}  [${status}]  ${cmd}`);
 		}
 		lines.push("", "Poll with BashOutput(bash_id) or stop with KillBash(bash_id).");

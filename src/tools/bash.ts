@@ -11,7 +11,7 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { SandboxSpec } from "../sandbox/index.ts";
-import { adoptBackground, spawnBackground } from "./bg-process.ts";
+import { adoptBackground, backgroundLabelFor, spawnBackground } from "./bg-process.ts";
 import {
 	formatBackgroundHandleResult,
 	formatRunOutcome,
@@ -441,6 +441,7 @@ export const bashTool: Tool = {
 				autoBackground
 					? "Long command auto-detached as background process"
 					: "Started background process",
+				backgroundLabelFor(id),
 			);
 		}
 

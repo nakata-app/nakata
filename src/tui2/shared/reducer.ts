@@ -6,6 +6,7 @@ import { diffLines } from "diff";
 import { sentenceIsComplete } from "../../agent/activity.ts";
 import type { EngineEvent } from "../../agent/engine.ts";
 import { userRequestText } from "../../agent/user-request.ts";
+import { backgroundLabelFor } from "../../tools/bg-process.ts";
 import {
 	compactPromptText,
 	formatCountdown,
@@ -422,8 +423,11 @@ export function toolPreview(name: string, input: unknown): string {
 		case "ToolSearch":
 			return str("query") ?? "";
 		case "KillBash":
-		case "BashOutput":
-			return str("bash_id") ?? "";
+		case "BashOutput": {
+			const id = str("bash_id") ?? "";
+			const label = id ? backgroundLabelFor(id) : undefined;
+			return label ? `${id} (${label})` : id;
+		}
 		case "Monitor":
 			return str("command") ?? "";
 		case "Fleet":

@@ -151,9 +151,9 @@ function extractMemberSummary(row: TranscriptRow): string | undefined {
 		if (row.status === "live") return "running";
 		const content = row.content ?? "";
 		const bgMatch = content.match(
-			/^(?:Started|Detached to|Long command auto-detached as) background process (bg_[a-z0-9]+)/i,
+			/^(?:Started|Detached to|Long command auto-detached as) background process (bg_[a-z0-9]+)(?: \(([^)\n]+)\))?/i,
 		);
-		if (bgMatch) return `bg ${bgMatch[1]}`;
+		if (bgMatch) return `bg ${bgMatch[2] ?? bgMatch[1]}`;
 		if (row.status === "error") {
 			const exitMatch = content.match(/^Exit code (\S+)/i);
 			if (exitMatch) return `exit ${exitMatch[1]}`;

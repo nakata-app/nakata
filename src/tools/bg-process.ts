@@ -35,6 +35,8 @@ const KILL_GRACE_MS = 2_000;
 interface BgEntry {
 	id: string;
 	command: string;
+	/** Short human-readable command label shown beside the bg_XXXX id. */
+	label: string;
 	startedAt: number;
 	endedAt: number | null;
 	running: boolean;
@@ -66,6 +68,21 @@ interface BgEntry {
 // ── Singleton registry ─────────────────────────────────────────────────────
 
 const registry = new Map<string, BgEntry>();
+
+/**
+ * Short human-readable label for a background command, e.g. "bun test" or
+ * "sleep 20". Shown beside the opaque bg_XXXX id so the operator can tell
+ * processes apart at a glance.
+ */
+export function backgroundLabel(command: string): string {
+	const flat = command.replace(/\s+/g, " ").trim();
+	return flat.length > 42 ? `${flat.slice(0, 41)}…` : flat;
+}
+
+/** Label of a registered background process, or undefined when unknown. */
+export function backgroundLabelFor(id: string): string | undefined {
+	return registry.get(id)?.label || undefined;
+}
 
 let _counter = 0;
 function nextId(): string {
@@ -114,6 +131,7 @@ const EXIT_INLINE_STREAM_CAP = 2_000;
 export interface BgExitInfo {
 	id: string;
 	command: string;
+	label?: string;
 	exitCode: number | null;
 	exitSignal: NodeJS.Signals | null;
 	durationMs: number;
@@ -177,6 +195,7 @@ function notifyExit(entry: BgEntry): void {
 		exitListener({
 			id: entry.id,
 			command: entry.command,
+			label: entry.label,
 			exitCode: entry.exitCode,
 			exitSignal: entry.exitSignal,
 			durationMs: (entry.endedAt ?? Date.now()) - entry.startedAt,
@@ -211,6 +230,7 @@ export interface GetOutputResult {
 export interface ListEntry {
 	id: string;
 	command: string;
+	label: string;
 	running: boolean;
 	exitCode: number | null;
 }
@@ -227,6 +247,7 @@ function createEntry(command: string): BgEntry {
 	const entry: BgEntry = {
 		id,
 		command,
+		label: backgroundLabel(command),
 		startedAt: Date.now(),
 		endedAt: null,
 		running: true,
@@ -476,6 +497,7 @@ export function listBackground(): ListEntry[] {
 	return Array.from(registry.values()).map((e) => ({
 		id: e.id,
 		command: e.command,
+		label: e.label,
 		running: e.running,
 		exitCode: e.exitCode,
 	}));

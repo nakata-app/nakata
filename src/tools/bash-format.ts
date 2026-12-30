@@ -1,4 +1,5 @@
 // Budget limits, output normalization, and exit-code interpretation for the Bash tool.
+import { backgroundLabelFor } from "./bg-process.ts";
 import { cleanTerminalOutput } from "./terminal-clean.ts";
 import type { ToolResultData } from "./types.ts";
 
@@ -105,10 +106,11 @@ export function interpretCommandResult(
 	return semantic(exitCode);
 }
 
-export function formatBackgroundHandleResult(id: string, heading: string): ToolResultData {
+export function formatBackgroundHandleResult(id: string, heading: string, label?: string): ToolResultData {
+	const named = label ? `${id} (${label})` : id;
 	return {
 		content:
-			`${heading} ${id}\n` +
+			`${heading} ${named}\n` +
 			`Use BashOutput with bash_id="${id}" to poll output, ` +
 			`or KillBash with bash_id="${id}" to terminate it. Continue independent work instead of waiting.`,
 	};
@@ -131,7 +133,7 @@ export function formatRunOutcome(
 	timeoutMs: number,
 ): ToolResultData {
 	if (res.detachedId) {
-		return formatBackgroundHandleResult(res.detachedId, "Detached to background process");
+		return formatBackgroundHandleResult(res.detachedId, "Detached to background process", backgroundLabelFor(res.detachedId));
 	}
 	if (res.spawnError) {
 		return {

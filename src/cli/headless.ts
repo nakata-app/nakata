@@ -847,7 +847,7 @@ async function main(): Promise<void> {
 		const outText = info.stdout ? info.stdout.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim() : "";
 		const errText = info.stderr ? info.stderr.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim() : "";
 		const body = [outText ? `stdout:\n${outText}` : "", errText ? `stderr:\n${errText}` : ""].filter(Boolean).join("\n\n") || "(no output)";
-		pendingBgSystem.push(`<system-reminder>Background process ${info.id} ${status} after ${duration}s. Command: ${info.command.slice(0, 200)}.\n${body}</system-reminder>`);
+		pendingBgSystem.push(`<system-reminder>Background process ${info.id}${info.label ? ` (${info.label})` : ""} ${status} after ${duration}s. Command: ${info.command.slice(0, 200)}.\n${body}</system-reminder>`);
 	});
 	streamInput?.setRunning(true);
 	const events = superAgentEnabled

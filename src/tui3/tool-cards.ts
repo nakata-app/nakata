@@ -194,11 +194,11 @@ function formatToolTarget(preview: string | undefined): string {
 	if (!line) return "";
 	if (line.startsWith("{") || line.startsWith("[")) return humanArgHint(line);
 	const target = extractDiffFilePath(preview) ?? line;
-	return target.replace(/\bbg_\d+\b/gi, "background");
+	return target.replace(/\bbg_[0-9a-z]+\b/gi, "background");
 }
 
 function sanitizeActivityTitle(raw: string): string {
-	const cleaned = raw.replace(/\bbg_\d+\b/gi, "background").trim();
+	const cleaned = raw.replace(/\bbg_[0-9a-z]+\b/gi, "background").trim();
 	const match = cleaned.match(/^(.*?\s)(\{.*|\[.*)$/);
 	if (!match) return cleaned;
 	const prefix = match[1]!.trimEnd();
