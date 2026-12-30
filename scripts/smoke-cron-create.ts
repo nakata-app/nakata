@@ -3,11 +3,37 @@
 // Smoke test: CronCreate tool, validation, cron expression checks, plist/crontab
 // generation. Hermetic except for filesystem writes to a temp dir.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cronCreateTool } from "../src/tools/cron-create.ts";
 import type { ToolContext } from "../src/tools/types.ts";
+
+// On Linux CronCreate appends a REAL user crontab line via `crontab -`. A smoke
+// run would leave those entries on the host — the CI runner accumulated four
+// "t" crons, which then broke schedule-badge.test.ts ("4 crons" vs the
+// multi-item summary). Point child `crontab` calls at a temp-file shim so the
+// suite stays hermetic; the shim mimics `crontab -l` / `crontab -`.
+const CRONTAB_SHIM_DIR = mkdtempSync(join(tmpdir(), "nakata-crontab-shim-"));
+const CRONTAB_SHIM_FILE = join(CRONTAB_SHIM_DIR, "fake-crontab.txt");
+writeFileSync(CRONTAB_SHIM_FILE, "");
+const CRONTAB_SHIM = join(CRONTAB_SHIM_DIR, "crontab");
+writeFileSync(
+	CRONTAB_SHIM,
+	`#!/bin/sh
+if [ "$1" = "-l" ]; then
+  if [ -s "${CRONTAB_SHIM_FILE}" ]; then cat "${CRONTAB_SHIM_FILE}"; exit 0; fi
+  echo "no crontab for $(id -un)" >&2
+  exit 1
+fi
+if [ "$1" = "-" ]; then cat > "${CRONTAB_SHIM_FILE}"; exit 0; fi
+exit 0
+`,
+);
+chmodSync(CRONTAB_SHIM, 0o755);
+if (process.platform !== "darwin") {
+	process.env.PATH = `${CRONTAB_SHIM_DIR}:${process.env.PATH ?? ""}`;
+}
 
 let pass = 0;
 let fail = 0;
@@ -107,6 +133,7 @@ async function main(): Promise<void> {
 main().finally(() => {
 	try {
 		rmSync(tmpDir, { recursive: true, force: true });
+		rmSync(CRONTAB_SHIM_DIR, { recursive: true, force: true });
 	} catch {
 		// ignore cleanup errors in tests
 	}
