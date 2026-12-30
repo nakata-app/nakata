@@ -164,3 +164,48 @@ test("provider keeps the previous user boundary across 24 parallel file reads", 
 	expect(second.messages[2].content[23].cache_control.type).toBe("ephemeral");
 	expect(bodies[1]!.match(/"cache_control":/g)).toHaveLength(4);
 });
+
+describe("SSE EOF flush", () => {
+	test("emits a final event whose trailing newline is missing at EOF", async () => {
+		// A proxy that closes right after `message_stop` (no trailing "\n").
+		const stream =
+			`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10 } } })}\n\n` +
+			`data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "HELLO" } })}\n\n` +
+			`data: ${JSON.stringify({ type: "message_stop" })}`;
+		const { events } = await run("medium", 8192, stream);
+		expect(events.map((e) => e.type)).toEqual(["text", "done"]);
+		expect(events[0]).toMatchObject({ type: "text", content: "HELLO" });
+		expect(events[1]).toMatchObject({ type: "done", usage: { input: 10 } });
+	});
+
+	test("flushes a multibyte character split across the final chunk boundary", async () => {
+		const bytes = new TextEncoder().encode(
+			`data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ş" } })}\n\n` +
+				`data: ${JSON.stringify({ type: "message_stop" })}`,
+		);
+		// Cut the stream right after the first byte of the two-byte "ş".
+		const cut = bytes.indexOf(0xc5) + 1;
+		const chunks = [bytes.slice(0, cut), bytes.slice(cut)];
+		let i = 0;
+		globalThis.fetch = (async () =>
+			new Response(
+				new ReadableStream({
+					pull(controller) {
+						if (i < chunks.length) controller.enqueue(chunks[i++]);
+						else controller.close();
+					},
+				}),
+				{ status: 200 },
+			)) as typeof fetch;
+		const provider = new AnthropicProvider({
+			type: "anthropic", model: LEGACY_MODEL, apiKey: "test-placeholder-not-real",
+			baseUrl: "https://api.anthropic.com", reasoningEffort: "medium",
+		});
+		const events: CompletionEvent[] = [];
+		for await (const event of provider.complete({
+			model: LEGACY_MODEL, systemPrompt: "s", messages: [{ type: "user", content: "hi" }], tools: [], maxTokens: 8192,
+		})) events.push(event);
+		expect(events[0]).toMatchObject({ type: "text", content: "ş" });
+		expect(events.some((e) => e.type === "done")).toBe(true);
+	});
+});

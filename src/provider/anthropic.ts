@@ -415,11 +415,25 @@ export class AnthropicProvider implements LLMProvider {
 			let sawDone = false;
 
 			try {
-				while (true) {
-					const { done, value } = await readChunkWithIdleTimeout(reader, undefined, request.signal);
-					if (done) break;
-					const chunk = decoder.decode(value, { stream: true });
-					for (const line of drainLines(buffer, chunk)) {
+				// Stream lines, then flush at EOF: the decoder may hold a partial
+				// multi-byte sequence and `buffer` a trailing line without "\n"
+				// (e.g. a final message_stop/error frame). Without this flush the
+				// last event and its usage are silently dropped.
+				const lines = (async function* () {
+					while (true) {
+						const { done, value } = await readChunkWithIdleTimeout(reader, undefined, request.signal);
+						if (done) break;
+						yield* drainLines(buffer, decoder.decode(value, { stream: true }));
+					}
+					const tail = decoder.decode();
+					if (tail) buffer.value += tail;
+					if (buffer.value) {
+						const rest = buffer.value.split("\n");
+						buffer.value = "";
+						for (const line of rest) yield line;
+					}
+				})();
+				for await (const line of lines) {
 						const trimmed = line.trim();
 						if (!trimmed.startsWith("data:")) continue;
 						const payload = trimmed.slice(5).trim();
@@ -577,7 +591,6 @@ export class AnthropicProvider implements LLMProvider {
 							}
 						}
 					}
-				}
 			} catch (err: unknown) {
 				timing.finish(request.signal?.aborted ? "cancelled" : "error");
 				yield {
