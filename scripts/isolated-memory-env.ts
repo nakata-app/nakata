@@ -12,6 +12,10 @@ const ISOLATED_OPERATOR_TUNING_KEYS = [
 	"SHADOW_MODEL",
 	"PROVIDER",
 	"EFFORT",
+	// Operator shells often export SVELKA_LEAN=1; lean mode strips the
+	// "Using your tools" guidance section, failing the task/todo prompt tests
+	// (system-todo-guidance.test.ts) on an otherwise clean tree.
+	"LEAN",
 	"PROVIDER_HEALTH_LOG",
 	"PROVIDER_HEALTH_STORE",
 ] as const;

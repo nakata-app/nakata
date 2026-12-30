@@ -508,7 +508,27 @@ async function runUnitLane(
 		allOk = allOk && result.ok;
 		outputs.push(result.output);
 		const tag = batches.length > 1 ? `[batch ${idx + 1}/${batches.length}] ` : "";
-		process.stdout.write(`${tag}${result.output.split("\n").slice(-8).join("\n")}\n`);
+		if (result.ok) {
+			process.stdout.write(`${tag}${result.output.split("\n").slice(-8).join("\n")}\n`);
+			continue;
+		}
+		// Red batch: surface the assertion detail in the CI log itself. The old
+		// tail-only print showed "(fail) case name" with no diff, forcing local
+		// reproduction just to learn which expect() failed.
+		const lines = result.output.split("\n");
+		const failIdx = lines.findIndex((l) => l.startsWith("(fail)"));
+		if (failIdx < 0) {
+			process.stdout.write(`${tag}${lines.slice(-8).join("\n")}\n`);
+			continue;
+		}
+		let detailStart = Math.max(0, failIdx - 40);
+		// Expand back to the failing test's own header when bun printed it.
+		for (let i = failIdx - 1; i >= detailStart; i--) {
+			if (lines[i]!.startsWith("(pass)")) break;
+			if (lines[i]!.includes(".test.ts:")) { detailStart = i; break; }
+		}
+		const detailEnd = Math.min(lines.length, failIdx + 15);
+		process.stdout.write(`${tag}(failing batch detail)\n${lines.slice(detailStart, detailEnd).join("\n")}\n`);
 	}
 	return { ok: allOk, output: outputs.join("\n") };
 }
