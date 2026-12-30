@@ -1,9 +1,10 @@
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { appendMessage, createSession, deleteSession, listSessions, projectDir, readSession } from "./store.ts";
 import { observeCorrectionPrompt } from "../corrections/observer.ts";
 import type { ConversationMessage } from "../types/core.ts";
+import { atomicWriteFile } from "../utils/atomic-write.ts";
 import { withDirLock } from "../utils/dir-lock.ts";
 import { externalTranscriptPathSafe } from "./external-path-safety.ts";
 
@@ -280,22 +281,155 @@ export function listExternalSessions(source: ExternalSource, home: string = home
   return sessions;
 }
 
+const EXTERNAL_IMPORTS_INDEX_FILE = ".external-imports.json";
+
+interface ExternalImportsIndex {
+  version: 1;
+  imports: Record<string, string>;
+  scannedIds: string[];
+}
+
+function importIndexKey(source: ExternalSource, externalId: string): string {
+  return `${source}\0${externalId}`;
+}
+
+function readExternalImportsIndex(dir: string): ExternalImportsIndex {
+  const indexPath = join(dir, EXTERNAL_IMPORTS_INDEX_FILE);
+  const st = lstatSync(indexPath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    return { version: 1, imports: {}, scannedIds: [] };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(indexPath, "utf8")) as Partial<ExternalImportsIndex>;
+    if (parsed?.version !== 1 || typeof parsed.imports !== "object" || parsed.imports === null || !Array.isArray(parsed.scannedIds)) {
+      return { version: 1, imports: {}, scannedIds: [] };
+    }
+    const imports: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.imports)) {
+      if (typeof v === "string") imports[k] = v;
+    }
+    const scannedIds = parsed.scannedIds.filter((id): id is string => typeof id === "string");
+    return { version: 1, imports, scannedIds };
+  } catch {
+    return { version: 1, imports: {}, scannedIds: [] };
+  }
+}
+
+function writeExternalImportsIndex(dir: string, index: ExternalImportsIndex): void {
+  try {
+    atomicWriteFile(join(dir, EXTERNAL_IMPORTS_INDEX_FILE), JSON.stringify(index));
+  } catch {
+    // Best-effort sidecar: legacy scan remains authoritative fallback.
+  }
+}
+
+function sessionMayContainImport(dir: string, sessionId: string): boolean {
+  const jsonlPath = join(dir, `${sessionId}.jsonl`);
+  const st = lstatSync(jsonlPath, { throwIfNoEntry: false });
+  if (!st) return true; // Non-JSONL backend (e.g. SQLite): fall back to readSession().
+  if (st.isSymbolicLink() || !st.isFile()) return false;
+  try {
+    return readFileSync(jsonlPath).includes("importedFrom");
+  } catch {
+    return true;
+  }
+}
+
 function alreadyImported(source: ExternalSource, externalId: string, cwd: string): boolean {
   // Archived local sessions still prove this foreign transcript was imported.
   // Ignoring them lets archive→resume re-import the same external session and
   // creates duplicate local history/provenance records.
-  return listSessions(cwd, undefined, {
-    includeArchived: true,
-    includeFirstUserLine: false,
-  }).some((entry) => {
+  const dir = projectDir(cwd);
+  const index = readExternalImportsIndex(dir);
+  const targetKey = importIndexKey(source, externalId);
+
+  // O(1) fast path: check the recorded local session directly before scanning
+  // the full project session directory. Archived sessions remain readable via
+  // readSession(), while deleted sessions return [] and fall through to prune.
+  const recordedLocalId = index.imports[targetKey];
+  if (recordedLocalId) {
     try {
-      return readSession(entry.id, cwd).some(
+      const confirmed = readSession(recordedLocalId, cwd).some(
         (message) => message.metadata?.importedFrom === source && message.metadata.externalSessionId === externalId,
       );
+      if (confirmed) return true;
     } catch {
-      return false;
+      // Fall through to full check and prune stale index entries.
     }
+  }
+
+  const sessions = listSessions(cwd, undefined, {
+    includeArchived: true,
+    includeFirstUserLine: false,
   });
+  if (sessions.length === 0) return false;
+
+  const liveIds = new Set(sessions.map((entry) => entry.id));
+  const scannedSet = new Set(index.scannedIds);
+  let indexDirty = false;
+
+  // Prune deleted sessions so delete -> re-import remains allowed.
+  for (const [key, localId] of Object.entries(index.imports)) {
+    if (!liveIds.has(localId)) {
+      delete index.imports[key];
+      indexDirty = true;
+    }
+  }
+  for (const id of scannedSet) {
+    if (!liveIds.has(id)) {
+      scannedSet.delete(id);
+      indexDirty = true;
+    }
+  }
+
+  if (recordedLocalId && (!liveIds.has(recordedLocalId) || index.imports[targetKey] === recordedLocalId)) {
+    delete index.imports[targetKey];
+    scannedSet.delete(recordedLocalId);
+    indexDirty = true;
+  }
+
+  // Scan only legacy/unindexed sessions once; skip JSONL transcripts lacking "importedFrom".
+  let matched = false;
+  for (const entry of sessions) {
+    if (scannedSet.has(entry.id)) continue;
+    indexDirty = true;
+    if (sessionMayContainImport(dir, entry.id)) {
+      try {
+        for (const message of readSession(entry.id, cwd)) {
+          const msgSource = message.metadata?.importedFrom;
+          const msgExtId = message.metadata?.externalSessionId;
+          if (
+            (msgSource === "claude" || msgSource === "codex" || msgSource === "hermes") &&
+            typeof msgExtId === "string" &&
+            msgExtId.length > 0
+          ) {
+            const foundKey = importIndexKey(msgSource, msgExtId);
+            index.imports[foundKey] = entry.id;
+            if (foundKey === targetKey) matched = true;
+          }
+        }
+      } catch {
+        // Ignore unreadable legacy session.
+      }
+    }
+    scannedSet.add(entry.id);
+  }
+
+  if (indexDirty) {
+    index.scannedIds = [...scannedSet];
+    writeExternalImportsIndex(dir, index);
+  }
+  return matched || Boolean(index.imports[targetKey] && liveIds.has(index.imports[targetKey]));
+}
+
+function recordExternalImportIndex(source: ExternalSource, externalId: string, localId: string, cwd: string): void {
+  const dir = projectDir(cwd);
+  const index = readExternalImportsIndex(dir);
+  index.imports[importIndexKey(source, externalId)] = localId;
+  if (!index.scannedIds.includes(localId)) {
+    index.scannedIds.push(localId);
+  }
+  writeExternalImportsIndex(dir, index);
 }
 
 function selectExternalSession(sessions: ExternalSession[], source: ExternalSource, selector?: string): ExternalSession {
@@ -346,6 +480,7 @@ export function importExternalSession(
       try { deleteSession(handle.id, cwd); } catch { /* preserve the original append failure */ }
       throw error;
     }
+    recordExternalImportIndex(source, selected.id, handle.id, cwd);
     return { handle, session: selected, alreadyImported: false };
   });
 }

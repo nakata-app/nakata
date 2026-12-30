@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,7 +8,7 @@ import {
 	listExternalSessions,
 	sourceFromArg,
 } from "./external-import.ts";
-import { readSession } from "./store.ts";
+import { deleteSession, projectDir, readSession } from "./store.ts";
 
 // The correction store refuses a symlinked ancestor (macOS /tmp is one), and
 // createSession/readSession key off SVELKA_RUNTIME_HOME (os.homedir() is
@@ -239,6 +239,26 @@ describe("importExternalSession", () => {
 		importExternalSession("codex", cwd, undefined, extHome);
 		const second = importExternalSession("codex", otherCwd, undefined, extHome);
 		expect(second.alreadyImported).toBe(false);
+	});
+
+	test("deleting an imported session allows re-import and ignores symlinked index sidecar", () => {
+		writeCodexSession("rollout-del", [
+			{ type: "response_item", payload: { type: "message", role: "user", content: "reimport me" } },
+		]);
+		const first = importExternalSession("codex", cwd, "rollout-del", extHome);
+		expect(() => importExternalSession("codex", cwd, "rollout-del", extHome)).toThrow(/already imported/);
+		expect(deleteSession(first.handle.id, cwd)).toBe(true);
+		const second = importExternalSession("codex", cwd, "rollout-del", extHome);
+		expect(second.handle.id).not.toBe(first.handle.id);
+
+		// Symlinked sidecar must not redirect reads or writes; fallback still detects duplicate
+		const dir = projectDir(cwd);
+		const sidecar = join(dir, ".external-imports.json");
+		const outside = join(root, "outside-sidecar.json");
+		writeFileSync(outside, "{}", "utf8");
+		rmSync(sidecar, { force: true });
+		symlinkSync(outside, sidecar);
+		expect(() => importExternalSession("codex", cwd, "rollout-del", extHome)).toThrow(/already imported/);
 	});
 });
 

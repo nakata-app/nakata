@@ -333,4 +333,28 @@ describe("ActStore — optimistic concurrency (expectedCursor CAS, V1 M2)", () =
 			expect((e as ActStaleError).actual).toBe(2);
 		}
 	});
+
+	test("cached commit + latestForSession recover accurately across snapshot/log divergence", () => {
+		const { store, home, cwd } = freshStore();
+		const other = store.open({ sessionId: "s-other", goal: "noise" });
+		store.record(other.id, { n: 1 });
+		const a = store.open({ sessionId: "s-target", goal: "main" });
+		let cur = a.cursor;
+		for (let i = 0; i < 20; i++) {
+			cur = store.record(a.id, { i }, cur).cursor;
+		}
+		expect(cur).toBe(21);
+
+		// Simulate crash between append and snapshot on the target act
+		appendFileSync(
+			logFile(home, cwd, a.id),
+			`${JSON.stringify({ actId: a.id, seq: 22, type: "record", at: Date.now(), payload: { crash: true } })}\n`,
+		);
+		const latest = new ActStore(cwd, home).latestForSession("s-target");
+		expect(latest?.id).toBe(a.id);
+		expect(latest?.cursor).toBe(22);
+		// Subsequent CAS commit from stale cursor 21 must fail against healed cursor 22
+		expect(() => store.record(a.id, { stale: true }, 21)).toThrow(ActStaleError);
+		expect(store.record(a.id, { ok: true }, 22).cursor).toBe(23);
+	});
 });
