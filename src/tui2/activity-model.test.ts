@@ -422,4 +422,34 @@ describe("bg poll wait groups", () => {
 		expect(group.status).toBe("complete");
 		expect(group.activityTitle).toContain("Waited");
 	});
+
+	test("incremental cache hits on identical prefix and updates when tail or fold mutates", () => {
+		const rows = [
+			row({ id: "u1", kind: "user", content: "inspect" }),
+			row({ id: "t1", kind: "tool", name: "Read", preview: "a.ts", content: "ok" }),
+			row({ id: "t2", kind: "tool", name: "Read", preview: "b.ts", content: "ok" }),
+			row({ id: "a0", kind: "assistant", content: "done reading", status: "complete", revision: 1 }),
+			row({ id: "a1", kind: "assistant", content: "initial", status: "live", revision: 1 }),
+		];
+		const first = buildActivityStream(rows, { includeThinking: true });
+		const second = buildActivityStream(rows, { includeThinking: true });
+		expect(second).toBe(first);
+
+		// Append/update live tail -> settled prefix object is preserved
+		const updatedRows = [
+			rows[0]!,
+			rows[1]!,
+			rows[2]!,
+			rows[3]!,
+			row({ id: "a1", kind: "assistant", content: "updated", status: "complete", revision: 2 }),
+		];
+		const third = buildActivityStream(updatedRows, { includeThinking: true });
+		expect(third[1]).toBe(first[1]);
+		expect(third[3]!.content).toBe("updated");
+
+		// In-place fold toggle invalidates cleanly
+		rows[1]!.collapsed = false;
+		const fourth = buildActivityStream(rows, { includeThinking: true });
+		expect(fourth[1]!.collapsed).toBe(false);
+	});
 });

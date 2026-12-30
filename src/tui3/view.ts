@@ -383,104 +383,239 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 	);
 
 	const rowCache = resolveRowCache(view);
-	rowCache.beginFrame();
-
+	const timestampStage = state.timestampStage ?? 0;
 	const hoveredRow = state.hoveredOutputRow ?? null;
 	const needsFullHeight = manualScroll > 0 || view.onLayout != null;
-	let rowsLeft = needsFullHeight ? Number.POSITIVE_INFINITY : transcriptHeight;
+	const useIncrementalLayout = needsFullHeight && !welcomeShown && displayRows.length > 0;
 
-	const chunks: string[][] = [];
+	let orderedChunks: string[][] = [];
+	let fullTranscriptLines = 0;
+	let reportedMax = 0;
+	let budget = 0;
+	let windowStart = 0;
+	let transcript: string[] = [];
+
+	// Fast metadata for visible rows (used for hover tracking & assistant line callbacks).
+	const visibleRowsMeta: Array<{
+		rowIdx: number;
+		row: (typeof displayRows)[number];
+		rawLines: string[];
+		rowAbsStart: number;
+		spaced: boolean;
+		sliceFrom: number;
+		sliceTo: number;
+	}> = [];
+	const revHoverKind: Array<"tool" | "thinking" | "user" | "assistant" | null> = [];
+	const revGroupSize: number[] = [];
+	const revHasSpacer: boolean[] = [];
 	const assistantRows = new Map<string[], { content: string; lines: string[] }>();
-	const chunkHoverKind: Array<"tool" | "thinking" | "user" | "assistant" | null> = [];
-	const chunkGroupSize: number[] = [];
-	const chunkHasSpacer: boolean[] = [];
-	const geometry: { id: string; start: number; height: number }[] = [];
-	let totalLines = 0;
 
-	for (let idx = displayRows.length - 1; idx >= 0 && rowsLeft > 0; idx -= 1) {
-		const row = displayRows[idx]!;
-		const prev = idx > 0 ? displayRows[idx - 1] : undefined;
-		let lines = rowCache.render(
-			row,
-			width,
-			theme,
-			state.timestampStage ?? 0,
-			animationTimeMs,
-			false,
-		);
-		const spaced = needsSpacingBeforeRow(prev, row);
-		if (spaced) {
-			lines = [paintSurfaceBand("", width, theme.canvasBg), ...lines];
+	if (useIncrementalLayout) {
+		const layout = rowCache.layout(displayRows, width, theme, timestampStage, animationTimeMs);
+		const prefixLines = welcomeLines.length + welcomeSpacer.length;
+		fullTranscriptLines = prefixLines + layout.total;
+		reportedMax = Math.max(0, fullTranscriptLines - Math.max(1, transcriptHeight - 1));
+
+		let lazyGeometry: { id: string; start: number; height: number }[] | undefined;
+		const getRows = () => {
+			if (!lazyGeometry) {
+				lazyGeometry = new Array(displayRows.length);
+				for (let i = 0; i < displayRows.length; i += 1) {
+					lazyGeometry[i] = {
+						id: layout.ids[i]!,
+						start: prefixLines + layout.starts[i]!,
+						height: layout.heights[i]!,
+					};
+				}
+			}
+			return lazyGeometry;
+		};
+
+		let cachedContentPlainLines: string[] | null = null;
+		const getContentPlainLines = (): readonly string[] => {
+			if (cachedContentPlainLines) return cachedContentPlainLines;
+			const plain: string[] = [];
+			for (const line of welcomeLines) plain.push(line.replace(/\x1b\[[0-9;:]*m/g, ""));
+			for (const line of welcomeSpacer) plain.push(line.replace(/\x1b\[[0-9;:]*m/g, ""));
+			for (let i = 0; i < displayRows.length; i += 1) {
+				if (layout.spaced[i]) plain.push("");
+				const lines = rowCache.render(displayRows[i]!, width, theme, timestampStage, animationTimeMs, false);
+				for (const line of lines) plain.push(line.replace(/\x1b\[[0-9;:]*m/g, ""));
+			}
+			cachedContentPlainLines = plain;
+			return plain;
+		};
+
+		const anchoredScroll = view.onLayout?.({
+			maxScroll: reportedMax,
+			get rows() {
+				return getRows();
+			},
+			contentBias: headerHeight + wirePresenceLines.length + 2,
+			scrolledBannerRows: 1,
+			getContentPlainLines,
+		});
+		if (anchoredScroll !== undefined) {
+			manualScroll = Math.max(0, Math.min(anchoredScroll, reportedMax));
 		}
-		const visible = !Number.isFinite(rowsLeft) ? lines : lines.slice(-rowsLeft);
-		chunks.push(visible);
-		if (row.kind === "assistant") assistantRows.set(visible, { content: row.content, lines });
-		chunkHoverKind.push(
-			row.kind === "tool"
-				? "tool"
-				: row.kind === "thinking"
-					? "thinking"
-					: row.kind === "user"
-						? "user"
-						: row.kind === "assistant"
-							? "assistant"
-							: null,
-		);
-		chunkGroupSize.push(row.group?.length ?? 0);
-		chunkHasSpacer.push(spaced);
-		if (view.onLayout) geometry.push({ id: row.id, start: 0, height: visible.length });
-		totalLines += visible.length;
-		rowsLeft -= visible.length;
-	}
-	rowCache.endFrame();
 
-	const orderedChunks = [
-		welcomeLines,
-		welcomeSpacer,
-		...chunks.reverse(),
-	];
-	const fullTranscriptLines = totalLines + welcomeLines.length + welcomeSpacer.length;
-	const reportedMax = Math.max(0, fullTranscriptLines - Math.max(1, transcriptHeight - 1));
+		budget = Math.max(0, transcriptHeight - (manualScroll > 0 ? 1 : 0));
+		windowStart =
+			manualScroll > 0
+				? Math.max(0, fullTranscriptLines - Math.min(manualScroll, reportedMax) - budget)
+				: Math.max(0, fullTranscriptLines - budget);
+		const windowEnd = windowStart + budget;
 
-	let rowOffset = welcomeLines.length + welcomeSpacer.length;
-	for (const g of geometry.reverse()) {
-		g.start = rowOffset;
-		rowOffset += g.height;
-	}
+		if (windowStart < prefixLines) {
+			transcript.push(...sliceTranscriptLines([welcomeLines, welcomeSpacer], windowStart, Math.min(windowEnd, prefixLines)));
+		}
 
-	let cachedContentPlainLines: string[] | null = null;
-	const getContentPlainLines = (): readonly string[] => {
-		if (cachedContentPlainLines) return cachedContentPlainLines;
-		const plain: string[] = [];
-		for (const chunk of orderedChunks) {
-			for (const line of chunk) {
-				plain.push(line.replace(/\x1b\[[0-9;:]*m/g, ""));
+		const firstLine = Math.max(0, windowStart - prefixLines);
+		const lastLine = Math.max(0, windowEnd - prefixLines);
+		if (lastLine > firstLine) {
+			let lo = 0;
+			let hi = displayRows.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (layout.starts[mid]! + layout.heights[mid]! <= firstLine) lo = mid + 1;
+				else hi = mid;
+			}
+			const firstIdx = lo;
+			lo = firstIdx;
+			hi = displayRows.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (layout.starts[mid]! < lastLine) lo = mid + 1;
+				else hi = mid;
+			}
+			const lastIdx = lo;
+
+			let spacerLine: string | undefined;
+			for (let idx = firstIdx; idx < lastIdx; idx += 1) {
+				const row = displayRows[idx]!;
+				const rowAbsStart = prefixLines + layout.starts[idx]!;
+				const rowH = layout.heights[idx]!;
+				const from = Math.max(0, windowStart - rowAbsStart);
+				const to = Math.min(rowH, windowEnd - rowAbsStart);
+				if (to <= from) continue;
+				const rawLines = rowCache.render(row, width, theme, timestampStage, animationTimeMs, false);
+				const spaced = layout.spaced[idx] === 1;
+				if (spaced) {
+					if (from === 0) {
+						spacerLine ??= paintSurfaceBand("", width, theme.canvasBg);
+						transcript.push(spacerLine);
+					}
+					const lineStart = Math.max(0, from - 1);
+					const lineEnd = to - 1;
+					for (let k = lineStart; k < lineEnd; k += 1) {
+						transcript.push(rawLines[k]!);
+					}
+				} else {
+					for (let k = from; k < to; k += 1) {
+						transcript.push(rawLines[k]!);
+					}
+				}
+				visibleRowsMeta.push({
+					rowIdx: idx,
+					row,
+					rawLines,
+					rowAbsStart,
+					spaced,
+					sliceFrom: from,
+					sliceTo: to,
+				});
 			}
 		}
-		cachedContentPlainLines = plain;
-		return plain;
-	};
+	} else {
+		rowCache.beginFrame();
+		let rowsLeft = needsFullHeight ? Number.POSITIVE_INFINITY : transcriptHeight;
+		const chunks: string[][] = [];
+		const chunkHoverKind: Array<"tool" | "thinking" | "user" | "assistant" | null> = [];
+		const chunkGroupSize: number[] = [];
+		const chunkHasSpacer: boolean[] = [];
+		const geometry: { id: string; start: number; height: number }[] = [];
+		let totalLines = 0;
+		let spacerLine: string | undefined;
 
-	const anchoredScroll = view.onLayout?.({
-		maxScroll: reportedMax,
-		rows: geometry,
-		contentBias: headerHeight + wirePresenceLines.length + 2,
-		scrolledBannerRows: 1,
-		getContentPlainLines,
-	});
-	if (anchoredScroll !== undefined) {
-		manualScroll = Math.max(0, Math.min(anchoredScroll, reportedMax));
+		for (let idx = displayRows.length - 1; idx >= 0 && rowsLeft > 0; idx -= 1) {
+			const row = displayRows[idx]!;
+			const prev = idx > 0 ? displayRows[idx - 1] : undefined;
+			let lines = rowCache.render(row, width, theme, timestampStage, animationTimeMs, false);
+			const spaced = needsSpacingBeforeRow(prev, row);
+			if (spaced) {
+				spacerLine ??= paintSurfaceBand("", width, theme.canvasBg);
+				lines = [spacerLine, ...lines];
+			}
+			const visible = !Number.isFinite(rowsLeft) ? lines : lines.slice(-rowsLeft);
+			chunks.push(visible);
+			if (row.kind === "assistant") assistantRows.set(visible, { content: row.content, lines });
+			chunkHoverKind.push(
+				row.kind === "tool"
+					? "tool"
+					: row.kind === "thinking"
+						? "thinking"
+						: row.kind === "user"
+							? "user"
+							: row.kind === "assistant"
+								? "assistant"
+								: null,
+			);
+			chunkGroupSize.push(row.group?.length ?? 0);
+			chunkHasSpacer.push(spaced);
+			if (view.onLayout) geometry.push({ id: row.id, start: 0, height: visible.length });
+			totalLines += visible.length;
+			rowsLeft -= visible.length;
+		}
+		rowCache.endFrame();
+
+		orderedChunks = [welcomeLines, welcomeSpacer, ...chunks.reverse()];
+		fullTranscriptLines = totalLines + welcomeLines.length + welcomeSpacer.length;
+		reportedMax = Math.max(0, fullTranscriptLines - Math.max(1, transcriptHeight - 1));
+
+		let rowOffset = welcomeLines.length + welcomeSpacer.length;
+		for (const g of geometry.reverse()) {
+			g.start = rowOffset;
+			rowOffset += g.height;
+		}
+
+		let cachedContentPlainLines: string[] | null = null;
+		const getContentPlainLines = (): readonly string[] => {
+			if (cachedContentPlainLines) return cachedContentPlainLines;
+			const plain: string[] = [];
+			for (const chunk of orderedChunks) {
+				for (const line of chunk) {
+					plain.push(line.replace(/\x1b\[[0-9;:]*m/g, ""));
+				}
+			}
+			cachedContentPlainLines = plain;
+			return plain;
+		};
+
+		const anchoredScroll = view.onLayout?.({
+			maxScroll: reportedMax,
+			rows: geometry,
+			contentBias: headerHeight + wirePresenceLines.length + 2,
+			scrolledBannerRows: 1,
+			getContentPlainLines,
+		});
+		if (anchoredScroll !== undefined) {
+			manualScroll = Math.max(0, Math.min(anchoredScroll, reportedMax));
+		}
+
+		budget = Math.max(0, transcriptHeight - (manualScroll > 0 ? 1 : 0));
+		windowStart =
+			manualScroll > 0
+				? Math.max(0, fullTranscriptLines - Math.min(manualScroll, reportedMax) - budget)
+				: welcomeShown && transcriptRows.length === 0
+					? 0
+					: Math.max(0, fullTranscriptLines - budget);
+
+		transcript = sliceTranscriptLines(orderedChunks, windowStart, windowStart + budget);
+		revHoverKind.push(...chunkHoverKind.reverse());
+		revGroupSize.push(...chunkGroupSize.reverse());
+		revHasSpacer.push(...chunkHasSpacer.reverse());
 	}
 
-	const budget = Math.max(0, transcriptHeight - (manualScroll > 0 ? 1 : 0));
-	const windowStart =
-		manualScroll > 0
-			? Math.max(0, fullTranscriptLines - Math.min(manualScroll, reportedMax) - budget)
-			: welcomeShown && transcriptRows.length === 0
-				? 0
-				: Math.max(0, fullTranscriptLines - budget);
-
-	let transcript = sliceTranscriptLines(orderedChunks, windowStart, windowStart + budget);
 	if (manualScroll > 0) {
 		const unseen = state.unseenMessages ?? 0;
 		const banner = unseen > 0
@@ -549,54 +684,116 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 
 	// Precise per-block hover tracking: highlight ONLY the hovered card/inline row.
 	const bannerRows = manualScroll > 0 ? 1 : 0;
-	const revHoverKind = [...chunkHoverKind].reverse();
-	const revGroupSize = [...chunkGroupSize].reverse();
-	const revHasSpacer = [...chunkHasSpacer].reverse();
 	const blockOfClipped: number[] = [];
 	const blockIsSpacerRow: boolean[] = [];
-	let chunkIndex = 0;
-	let chunkStart = 0;
-	let chunkEnd = orderedChunks[0]?.length ?? 0;
-	let memberStart = -1;
-	let memberChunk = -1;
 
-	for (let i = 0; i < clipped.length; i++) {
-		const t = i + frameStart - wirePresenceLines.length;
-		if (t < 0 || t >= transcript.length - bannerRows) {
-			blockOfClipped.push(-1);
+	if (useIncrementalLayout) {
+		let metaIdx = 0;
+		let memberStart = -1;
+		let memberChunk = -1;
+
+		for (let i = 0; i < clipped.length; i += 1) {
+			const t = i + frameStart - wirePresenceLines.length;
+			if (t < 0 || t >= transcript.length - bannerRows) {
+				blockOfClipped.push(-1);
+				blockIsSpacerRow.push(false);
+				continue;
+			}
+			const target = windowStart + t;
+			while (
+				metaIdx < visibleRowsMeta.length &&
+				visibleRowsMeta[metaIdx]!.rowAbsStart + visibleRowsMeta[metaIdx]!.sliceTo <= target
+			) {
+				metaIdx += 1;
+			}
+			const meta = visibleRowsMeta[metaIdx];
+			if (!meta || target < meta.rowAbsStart + meta.sliceFrom) {
+				blockOfClipped.push(-1);
+				blockIsSpacerRow.push(false);
+				continue;
+			}
+			const chunkIndex = meta.rowIdx + 2;
+			const row = meta.row;
+			const kind =
+				row.kind === "tool"
+					? "tool"
+					: row.kind === "thinking"
+						? "thinking"
+						: row.kind === "user"
+							? "user"
+							: row.kind === "assistant"
+								? "assistant"
+								: null;
+			if (kind === "assistant" && view.onAssistantLine) {
+				const rawIdx = meta.spaced ? target - meta.rowAbsStart - 1 : target - meta.rowAbsStart;
+				if (rawIdx >= 0 && rawIdx < meta.rawLines.length) {
+					view.onAssistantLine(topPad + i + 1, row.content, {
+						lines: meta.rawLines,
+						index: rawIdx,
+					});
+				}
+			}
+			const isSpacer = meta.spaced && target === meta.rowAbsStart;
+			if (!kind || isSpacer) {
+				blockOfClipped.push(-1);
+				blockIsSpacerRow.push(isSpacer);
+				continue;
+			}
+			if (memberChunk !== chunkIndex) {
+				memberChunk = chunkIndex;
+				memberStart = -1;
+			}
+			if ((row.group?.length ?? 0) > 1 && /[├└]─ /.test(clipped[i]!.replace(/\x1b\[[0-9;]*m/g, ""))) {
+				memberStart = i;
+			}
+			blockOfClipped.push(chunkIndex * 100_000 + memberStart + 1);
 			blockIsSpacerRow.push(false);
-			continue;
 		}
-		const target = windowStart + t;
-		while (chunkIndex < orderedChunks.length && chunkEnd <= target) {
-			chunkStart = chunkEnd;
-			chunkIndex += 1;
-			chunkEnd += orderedChunks[chunkIndex]?.length ?? 0;
+	} else {
+		let chunkIndex = 0;
+		let chunkStart = 0;
+		let chunkEnd = orderedChunks[0]?.length ?? 0;
+		let memberStart = -1;
+		let memberChunk = -1;
+
+		for (let i = 0; i < clipped.length; i++) {
+			const t = i + frameStart - wirePresenceLines.length;
+			if (t < 0 || t >= transcript.length - bannerRows) {
+				blockOfClipped.push(-1);
+				blockIsSpacerRow.push(false);
+				continue;
+			}
+			const target = windowStart + t;
+			while (chunkIndex < orderedChunks.length && chunkEnd <= target) {
+				chunkStart = chunkEnd;
+				chunkIndex += 1;
+				chunkEnd += orderedChunks[chunkIndex]?.length ?? 0;
+			}
+			const rowIdx = chunkIndex - 2;
+			const kind = rowIdx >= 0 ? revHoverKind[rowIdx] : null;
+			if (kind === "assistant" && view.onAssistantLine) {
+				const visible = orderedChunks[chunkIndex]!;
+				const row = assistantRows.get(visible);
+				if (row) view.onAssistantLine(topPad + i + 1, row.content, {
+					lines: row.lines, index: row.lines.length - visible.length + target - chunkStart,
+				});
+			}
+			const isSpacer = rowIdx >= 0 && revHasSpacer[rowIdx] && target === chunkStart;
+			if (chunkIndex < 2 || rowIdx < 0 || !kind || isSpacer) {
+				blockOfClipped.push(-1);
+				blockIsSpacerRow.push(isSpacer);
+				continue;
+			}
+			if (memberChunk !== chunkIndex) {
+				memberChunk = chunkIndex;
+				memberStart = -1;
+			}
+			if ((revGroupSize[rowIdx] ?? 0) > 1 && /[├└]─ /.test(clipped[i]!.replace(/\x1b\[[0-9;]*m/g, ""))) {
+				memberStart = i;
+			}
+			blockOfClipped.push(chunkIndex * 100_000 + memberStart + 1);
+			blockIsSpacerRow.push(false);
 		}
-		const rowIdx = chunkIndex - 2;
-		const kind = rowIdx >= 0 ? revHoverKind[rowIdx] : null;
-		if (kind === "assistant" && view.onAssistantLine) {
-			const visible = orderedChunks[chunkIndex]!;
-			const row = assistantRows.get(visible);
-			if (row) view.onAssistantLine(topPad + i + 1, row.content, {
-				lines: row.lines, index: row.lines.length - visible.length + target - chunkStart,
-			});
-		}
-		const isSpacer = rowIdx >= 0 && revHasSpacer[rowIdx] && target === chunkStart;
-		if (chunkIndex < 2 || rowIdx < 0 || !kind || isSpacer) {
-			blockOfClipped.push(-1);
-			blockIsSpacerRow.push(isSpacer);
-			continue;
-		}
-		if (memberChunk !== chunkIndex) {
-			memberChunk = chunkIndex;
-			memberStart = -1;
-		}
-		if ((revGroupSize[rowIdx] ?? 0) > 1 && /[├└]─ /.test(clipped[i]!.replace(/\x1b\[[0-9;]*m/g, ""))) {
-			memberStart = i;
-		}
-		blockOfClipped.push(chunkIndex * 100_000 + memberStart + 1);
-		blockIsSpacerRow.push(false);
 	}
 	blockOfClipped.forEach((b, i) => {
 		tui3HoverBlockByScreenRow[i + 1 + topPad] = b;
@@ -616,7 +813,14 @@ export function renderTui3View(state: ViewState, view: Viewport): string[] {
 			if (b < 0 || blockIsSpacerRow[i]) continue;
 			if (wholeChunk ? chunkOf(b) !== chunkOf(hoveredBlock) : b !== hoveredBlock) continue;
 			const targetRowIdx = chunkOf(b) - 2;
-			const kind = revHoverKind[targetRowIdx];
+			const kind = useIncrementalLayout
+				? (() => {
+						const r = displayRows[targetRowIdx];
+						return r?.kind === "tool" || r?.kind === "thinking" || r?.kind === "user" || r?.kind === "assistant"
+							? r.kind
+							: null;
+					})()
+				: revHoverKind[targetRowIdx];
 			if (!kind) continue;
 			const line = clipped[i]!;
 			const plain = line.replace(/\x1b\[[0-9;]*m/g, "");

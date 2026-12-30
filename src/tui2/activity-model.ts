@@ -237,6 +237,55 @@ function projectTools(rows: TranscriptRow[], phase: ActivityPhaseKey, close = fa
 	};
 }
 
+interface ActivityCheckpoint {
+	inIdx: number;
+	outLen: number;
+}
+
+interface ActivityStreamCacheEntry {
+	toolCollapseExplicit: boolean;
+	includeThinking: boolean;
+	inRows: TranscriptRow[];
+	inRevs: Int32Array;
+	inCollapsed: Int8Array;
+	inStatuses: string[];
+	inContents: string[];
+	inDiffs: (string | undefined)[];
+	inNames: (string | undefined)[];
+	inPreviews: (string | undefined)[];
+	inActors: (string | undefined)[];
+	inPhases: (string | undefined)[];
+	inDurations: (number | undefined)[];
+	inImportances: (string | undefined)[];
+	inPlanItems: (TranscriptRow["planItems"])[];
+	inAttachments: (TranscriptRow["attachments"])[];
+	out: TranscriptRow[];
+	checkpoints: ActivityCheckpoint[];
+}
+
+const activityStreamCache: ActivityStreamCacheEntry[] = [];
+const ACTIVITY_CACHE_MAX = 4;
+
+function rowMatchesCache(cache: ActivityStreamCacheEntry, i: number, row: TranscriptRow): boolean {
+	const fold = row.collapsed === undefined ? -1 : row.collapsed ? 1 : 0;
+	return (
+		row === cache.inRows[i] &&
+		row.revision === cache.inRevs[i] &&
+		fold === cache.inCollapsed[i] &&
+		row.status === cache.inStatuses[i] &&
+		row.content === cache.inContents[i] &&
+		row.diff === cache.inDiffs[i] &&
+		row.name === cache.inNames[i] &&
+		row.preview === cache.inPreviews[i] &&
+		row.actor === cache.inActors[i] &&
+		row.phase === cache.inPhases[i] &&
+		row.durationMs === cache.inDurations[i] &&
+		row.importance === cache.inImportances[i] &&
+		row.planItems === cache.inPlanItems[i] &&
+		row.attachments === cache.inAttachments[i]
+	);
+}
+
 /**
  * Project low-level transcript events into a semantic live activity timeline.
  *
@@ -268,7 +317,47 @@ export function buildActivityStream(
 		}
 	}
 	if (!projects) return rows as TranscriptRow[];
-	const out: TranscriptRow[] = [];
+
+	let cacheIdx = -1;
+	for (let c = 0; c < activityStreamCache.length; c += 1) {
+		const entry = activityStreamCache[c]!;
+		if (entry.toolCollapseExplicit === toolCollapseExplicit && entry.includeThinking === includeThinking) {
+			cacheIdx = c;
+			break;
+		}
+	}
+	const prevCache = cacheIdx >= 0 ? activityStreamCache[cacheIdx] : undefined;
+	let startInIdx = 0;
+	let out: TranscriptRow[] = [];
+	let checkpoints: ActivityCheckpoint[] = [];
+
+	if (prevCache) {
+		const minLen = Math.min(rows.length, prevCache.inRows.length);
+		let firstDiff = 0;
+		while (firstDiff < minLen && rowMatchesCache(prevCache, firstDiff, rows[firstDiff]!)) {
+			firstDiff += 1;
+		}
+		if (firstDiff === rows.length && rows.length === prevCache.inRows.length) {
+			return prevCache.out;
+		}
+		// Find latest clean boundary checkpoint strictly at or before firstDiff.
+		let bestCp: ActivityCheckpoint | undefined;
+		const cps = prevCache.checkpoints;
+		let lo = 0;
+		let hi = cps.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (cps[mid]!.inIdx <= firstDiff) lo = mid + 1;
+			else hi = mid;
+		}
+		if (lo > 0) bestCp = cps[lo - 1];
+		if (bestCp && bestCp.inIdx > 0) {
+			startInIdx = bestCp.inIdx;
+			out = prevCache.out.slice(0, bestCp.outLen);
+			checkpoints = cps.slice(0, lo);
+		}
+	}
+
 	let tools: TranscriptRow[] = [];
 	let phase: ActivityPhaseKey | null = null;
 	let pendingThinking: TranscriptRow[] = [];
@@ -346,7 +435,8 @@ export function buildActivityStream(
 		}
 	};
 
-	for (const row of rows) {
+	for (let i = startInIdx; i < rows.length; i += 1) {
+		const row = rows[i]!;
 		if (row.kind === "thinking") {
 			if (!includeThinking) {
 				continue;
@@ -369,6 +459,7 @@ export function buildActivityStream(
 				activityPhase: activityPhaseForTool(row.name, row.preview),
 			});
 			narration = null;
+			checkpoints.push({ inIdx: i + 1, outLen: out.length });
 			continue;
 		}
 		if (row.kind === "tool" && !STANDALONE.has(row.name ?? "")) {
@@ -381,7 +472,10 @@ export function buildActivityStream(
 			phase = nextPhase;
 			tools.push(row);
 			// Failures stay prominent and end the phase; a retry becomes a new item.
-			if (row.status === "error") flushTools();
+			if (row.status === "error") {
+				flushTools();
+				checkpoints.push({ inIdx: i + 1, outLen: out.length });
+			}
 			continue;
 		}
 		// A same-phase NARRATION row is part of the work it describes, not a
@@ -402,10 +496,74 @@ export function buildActivityStream(
 		out.push(row);
 		const boundaryPhase = row.kind === "activity" ? activityPhaseForNarration(row.phase) : undefined;
 		narration = boundaryPhase ? { index: out.length - 1, phase: boundaryPhase } : null;
+		if (!narration) {
+			checkpoints.push({ inIdx: i + 1, outLen: out.length });
+		}
 	}
 	// End of stream: keep a still-running trailing phase live so the active row
 	// reflects in-progress work instead of prematurely reading as complete.
 	flushBoundary(false);
+
+	const n = rows.length;
+	const inRows = new Array<TranscriptRow>(n);
+	const inRevs = new Int32Array(n);
+	const inCollapsed = new Int8Array(n);
+	const inStatuses = new Array<string>(n);
+	const inContents = new Array<string>(n);
+	const inDiffs = new Array<string | undefined>(n);
+	const inNames = new Array<string | undefined>(n);
+	const inPreviews = new Array<string | undefined>(n);
+	const inActors = new Array<string | undefined>(n);
+	const inPhases = new Array<string | undefined>(n);
+	const inDurations = new Array<number | undefined>(n);
+	const inImportances = new Array<string | undefined>(n);
+	const inPlanItems = new Array<TranscriptRow["planItems"]>(n);
+	const inAttachments = new Array<TranscriptRow["attachments"]>(n);
+
+	for (let i = 0; i < n; i += 1) {
+		const r = rows[i]!;
+		inRows[i] = r;
+		inRevs[i] = r.revision;
+		inCollapsed[i] = r.collapsed === undefined ? -1 : r.collapsed ? 1 : 0;
+		inStatuses[i] = r.status;
+		inContents[i] = r.content;
+		inDiffs[i] = r.diff;
+		inNames[i] = r.name;
+		inPreviews[i] = r.preview;
+		inActors[i] = r.actor;
+		inPhases[i] = r.phase;
+		inDurations[i] = r.durationMs;
+		inImportances[i] = r.importance;
+		inPlanItems[i] = r.planItems;
+		inAttachments[i] = r.attachments;
+	}
+
+	const nextEntry: ActivityStreamCacheEntry = {
+		toolCollapseExplicit,
+		includeThinking,
+		inRows,
+		inRevs,
+		inCollapsed,
+		inStatuses,
+		inContents,
+		inDiffs,
+		inNames,
+		inPreviews,
+		inActors,
+		inPhases,
+		inDurations,
+		inImportances,
+		inPlanItems,
+		inAttachments,
+		out,
+		checkpoints,
+	};
+	if (cacheIdx >= 0) {
+		activityStreamCache[cacheIdx] = nextEntry;
+	} else {
+		if (activityStreamCache.length >= ACTIVITY_CACHE_MAX) activityStreamCache.shift();
+		activityStreamCache.push(nextEntry);
+	}
 
 	return out;
 }

@@ -56,4 +56,14 @@ describe("chatLines", () => {
 		const out = chatLines(state([long], { width: 50 }));
 		for (const line of out) expect(ansiVisibleWidth(line)).toBeLessThanOrEqual(50);
 	});
+
+	test("large histories render only the newest visible tail accurately", () => {
+		const msgs: WorkbenchChatMessage[] = Array.from({ length: 2000 }, (_, i) => ({
+			role: i % 2 === 0 ? "user" : "assistant",
+			text: `message_${i}`,
+		}));
+		const out = chatLines(state(msgs, { height: 16 })).map(strip).join("\n");
+		expect(out).toContain("message_1999");
+		expect(out).not.toContain("message_0\n");
+	});
 });

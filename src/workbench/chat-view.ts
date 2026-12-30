@@ -31,18 +31,45 @@ const C = {
 	focus: "#f2f3f5",
 } as const;
 
+function isPrintableAscii(text: string): boolean {
+	for (let i = 0; i < text.length; i += 1) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c >= 0x7f) return false;
+	}
+	return true;
+}
+
 /** Word-wrap a plain string to `width` cells (no ANSI inside the input). */
 function wrap(text: string, width: number): string[] {
 	if (width <= 0) return [text];
 	const out: string[] = [];
+	const threshold = width * 0.5;
 	for (const rawLine of text.split("\n")) {
+		if (rawLine.length <= width) {
+			out.push(rawLine);
+			continue;
+		}
+		if (isPrintableAscii(rawLine)) {
+			let pos = 0;
+			const len = rawLine.length;
+			while (len - pos > width) {
+				let cut = width;
+				const lastSpace = rawLine.lastIndexOf(" ", pos + width - 1);
+				if (lastSpace > pos && lastSpace - pos > threshold) cut = lastSpace - pos;
+				out.push(rawLine.slice(pos, pos + cut));
+				pos += cut;
+				if (rawLine.charCodeAt(pos) === 0x20) pos += 1;
+			}
+			out.push(rawLine.slice(pos));
+			continue;
+		}
 		let line = rawLine;
 		while (ansiVisibleWidth(line) > width) {
 			// Prefer breaking at the last space within width.
 			let cut = width;
 			const slice = line.slice(0, width);
 			const lastSpace = slice.lastIndexOf(" ");
-			if (lastSpace > width * 0.5) cut = lastSpace;
+			if (lastSpace > threshold) cut = lastSpace;
 			out.push(line.slice(0, cut));
 			line = line.slice(cut).replace(/^ /, "");
 		}
@@ -70,28 +97,47 @@ export function chatLines(state: ChatViewState): string[] {
 	);
 	lines.push(paint("─".repeat(inner), C.rule));
 
-	// Body: render messages newest-fitting, so the latest turn is always visible.
+	// Body: walk messages backwards so huge histories never wrap offscreen messages.
 	// Reserve 2 rows for the footer/input line.
-	const bodyHeight = height - 4;
-	const rendered: string[] = [];
-	for (const m of state.messages) {
-		const { label, color } =
+	const bodyHeight = Math.max(0, height - 4);
+	const tailChunks: string[][] = [];
+	let collected = 0;
+	for (let i = state.messages.length - 1; i >= 0 && collected < bodyHeight; i -= 1) {
+		const m = state.messages[i]!;
+		const color =
 			m.role === "user"
-				? { label: "you", color: C.user }
+				? C.user
 				: m.role === "assistant"
-					? { label: "svelka", color: C.assistant }
-					: { label: "", color: m.text.startsWith("✗") ? C.toolErr : C.tool };
+					? C.assistant
+					: m.text.startsWith("✗")
+						? C.toolErr
+						: C.tool;
 		if (m.role === "tool") {
-			// Tool lines are compact, single-line, dim.
-			rendered.push(paint(`   ${truncatePlain(m.text, inner - 3)}`, color));
+			const line = paint(`   ${truncatePlain(m.text, inner - 3)}`, color);
+			tailChunks.push([line]);
+			collected += 1;
 			continue;
 		}
-		rendered.push(paintBold(` ${label}`, color));
-		for (const w of wrap(m.text, inner - 1)) rendered.push(paint(` ${w}`, C.focus));
-		rendered.push("");
+		const label = m.role === "user" ? "you" : "svelka";
+		const chunk: string[] = [paintBold(` ${label}`, color)];
+		for (const w of wrap(m.text, inner - 1)) chunk.push(paint(` ${w}`, C.focus));
+		chunk.push("");
+		tailChunks.push(chunk);
+		collected += chunk.length;
 	}
-	// Keep only the tail that fits.
-	const visible = rendered.length > bodyHeight ? rendered.slice(-bodyHeight) : rendered;
+	const visible: string[] = [];
+	let skip = Math.max(0, collected - bodyHeight);
+	for (let c = tailChunks.length - 1; c >= 0; c -= 1) {
+		const chunk = tailChunks[c]!;
+		if (skip >= chunk.length) {
+			skip -= chunk.length;
+			continue;
+		}
+		for (let k = skip; k < chunk.length; k += 1) {
+			visible.push(chunk[k]!);
+		}
+		skip = 0;
+	}
 	if (visible.length === 0) lines.push(paint("  (no messages yet — press (i) to write)", C.muted));
 	else for (const l of visible) lines.push(l);
 	// Pad so the input line sits at the bottom.

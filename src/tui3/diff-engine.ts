@@ -1,6 +1,8 @@
 import { diffWordsWithSpace, structuredPatch } from "diff";
+import { stringWidth } from "../termio/stringWidth.ts";
 import hljs from "../tui2/hljs-core.ts";
 import type { DiffViewerView } from "../tui2/view-state.ts";
+import { getGraphemeSegmenter } from "../utils/intl.ts";
 import {
 	composeSurfaceSpans,
 	fitWidth,
@@ -924,12 +926,607 @@ const diffLayoutByKey = new Map<string, "split" | "unified">();
 const DIFF_LAYOUT_CACHE_MAX = 500;
 let lastAutoDiffMode: "split" | "unified" | null = null;
 
+const DIFF_VIEWER_CHUNK_ROWS = 128;
+const DIFF_VIEWER_CONTEXT_OVERLAP = 16;
+const DIFF_VIEWER_CACHE_MAX = 6;
+
+interface StructuralSplitEntry {
+	left?: ParsedDiffRow;
+	right?: ParsedDiffRow;
+	hunkHeader?: string;
+}
+
+interface StructuralDiffFile {
+	file: ParsedDiffFile;
+	lang: string | undefined;
+	hasDeletions: boolean;
+	hasContext: boolean;
+	split: StructuralSplitEntry[];
+	/** Maps each `split` entry index to `[startRowIdx, endRowIdx)` in `file.rows`. */
+	splitToFileRange: Uint32Array;
+}
+
+interface ViewerThemeChunkCache {
+	/** Keyed by `${chunkStart}:${chunkEnd}` -> styled unified rows for `[chunkStart, chunkEnd)`. */
+	unifiedChunks: Map<string, StyledDiffRow[]>;
+	/** Keyed by `${chunkStart}:${chunkEnd}` -> styled split pairs for `[chunkStart, chunkEnd)`. */
+	splitChunks: Map<string, PairedSplitRow[]>;
+}
+
+interface ViewerLayoutEntry {
+	totalBodyLines: number;
+	fileStarts: Uint32Array;
+	fileEnds: Uint32Array;
+	hasHeader: Uint8Array;
+	rowStarts: Uint32Array[];
+}
+
+interface CachedDiffViewerDoc {
+	diff: string;
+	files: ParsedDiffFile[];
+	structural: StructuralDiffFile[];
+	totalAdd: number;
+	totalDel: number;
+	themeChunks: Map<string, ViewerThemeChunkCache[]>;
+	layouts: Map<string, ViewerLayoutEntry>;
+	renderedByThemeLayout: Map<string, Map<number, string[]>[]>;
+}
+
+const diffViewerDocCache = new Map<string, CachedDiffViewerDoc>();
+let lastDiffViewerDoc: CachedDiffViewerDoc | null = null;
+
 export type Tui3DiffMode = "auto" | "split" | "unified";
 
 export function clearTui3DiffCache(): void {
 	inlineDiffCache.clear();
 	diffLayoutByKey.clear();
+	diffViewerDocCache.clear();
+	lastDiffViewerDoc = null;
 	lastAutoDiffMode = null;
+}
+
+function isPrintableAscii(text: string): boolean {
+	for (let i = 0; i < text.length; i += 1) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c >= 0x7f) return false;
+	}
+	return true;
+}
+
+function countWrappedLines(text: string, bodyW: number): number {
+	if (!text) return 1;
+	const safeBodyW = Math.max(1, bodyW);
+	const threshold = Math.floor((safeBodyW + 1) / 2);
+
+	if (isPrintableAscii(text)) {
+		const len = text.length;
+		if (len <= safeBodyW) return 1;
+		let lines = 1;
+		let col = 0;
+		let breakIdx = -1;
+		let breakCol = -1;
+		for (let i = 0; i < len; i += 1) {
+			const isSp = text.charCodeAt(i) === 0x20;
+			if (col > 0 && col + 1 > safeBodyW) {
+				lines += 1;
+				if (isSp) {
+					col = 0;
+					breakIdx = -1;
+					breakCol = -1;
+					continue;
+				}
+				if (breakCol > 0 && breakCol >= threshold) {
+					let nextStart = breakIdx;
+					while (nextStart < i && text.charCodeAt(nextStart) === 0x20) nextStart += 1;
+					col = i - nextStart;
+					const sp = text.lastIndexOf(" ", i - 1);
+					if (sp >= nextStart) {
+						breakIdx = sp;
+						breakCol = sp - nextStart;
+					} else {
+						breakIdx = -1;
+						breakCol = -1;
+					}
+				} else {
+					col = 0;
+					breakIdx = -1;
+					breakCol = -1;
+				}
+			}
+			if (isSp) {
+				breakIdx = i;
+				breakCol = col;
+			}
+			col += 1;
+		}
+		return lines;
+	}
+
+	const units: { isSpace: boolean; w: number }[] = [];
+	for (const { segment: g } of getGraphemeSegmenter().segment(text)) {
+		const w = g.length === 1 && g.charCodeAt(0) >= 0x20 && g.charCodeAt(0) < 0x7f ? 1 : stringWidth(g);
+		units.push({ isSpace: g === " ", w });
+	}
+	if (units.length === 0) return 1;
+	let lines = 1;
+	let col = 0;
+	let breakIdx = -1;
+	let breakCol = -1;
+	for (let i = 0; i < units.length; i += 1) {
+		const u = units[i]!;
+		if (col > 0 && col + u.w > safeBodyW) {
+			lines += 1;
+			if (u.isSpace) {
+				col = 0;
+				breakIdx = -1;
+				breakCol = -1;
+				continue;
+			}
+			if (breakCol > 0 && breakCol >= threshold) {
+				let nextStart = breakIdx;
+				while (nextStart < i && units[nextStart]!.isSpace) nextStart += 1;
+				col = 0;
+				breakIdx = -1;
+				breakCol = -1;
+				for (let j = nextStart; j < i; j += 1) {
+					if (units[j]!.isSpace) {
+						breakIdx = j;
+						breakCol = col;
+					}
+					col += units[j]!.w;
+				}
+			} else {
+				col = 0;
+				breakIdx = -1;
+				breakCol = -1;
+			}
+		}
+		if (u.isSpace) {
+			breakIdx = i;
+			breakCol = col;
+		}
+		col += u.w;
+	}
+	return lines;
+}
+
+function buildStructuralDiffFile(file: ParsedDiffFile): StructuralDiffFile {
+	const lang = detectDiffLanguage(file.filePath);
+	const split: StructuralSplitEntry[] = [];
+	const rangePairs: number[] = [];
+	let hasDeletions = false;
+	let hasContext = false;
+
+	let cursor = 0;
+	while (cursor < file.rows.length) {
+		const row = file.rows[cursor]!;
+		if (row.kind === "hunk") {
+			split.push({ hunkHeader: row.text });
+			rangePairs.push(cursor, cursor + 1);
+			cursor += 1;
+			continue;
+		}
+		if (row.kind === "context") {
+			hasContext = true;
+			split.push({ left: row, right: row });
+			rangePairs.push(cursor, cursor + 1);
+			cursor += 1;
+			continue;
+		}
+		if (row.kind === "del") {
+			hasDeletions = true;
+			const delStart = cursor;
+			const dels: ParsedDiffRow[] = [];
+			while (cursor < file.rows.length && file.rows[cursor]!.kind === "del") {
+				dels.push(file.rows[cursor]!);
+				cursor += 1;
+			}
+			const adds: ParsedDiffRow[] = [];
+			while (cursor < file.rows.length && file.rows[cursor]!.kind === "add") {
+				adds.push(file.rows[cursor]!);
+				cursor += 1;
+			}
+			const blockEnd = cursor;
+			const maxRows = Math.max(dels.length, adds.length);
+			for (let k = 0; k < maxRows; k += 1) {
+				split.push({ left: dels[k], right: adds[k] });
+				rangePairs.push(delStart, blockEnd);
+			}
+			continue;
+		}
+		if (row.kind === "add") {
+			split.push({ right: row });
+			rangePairs.push(cursor, cursor + 1);
+			cursor += 1;
+			continue;
+		}
+		cursor += 1;
+	}
+
+	return {
+		file,
+		lang,
+		hasDeletions,
+		hasContext,
+		split,
+		splitToFileRange: Uint32Array.from(rangePairs),
+	};
+}
+
+function styleDiffFileSlice(
+	sf: StructuralDiffFile,
+	fileRowStart: number,
+	fileRowEnd: number,
+	theme: Tui3Theme,
+): { unified: StyledDiffRow[]; split: PairedSplitRow[] } {
+	const rows = sf.file.rows;
+	let ctxStart = Math.max(0, fileRowStart - DIFF_VIEWER_CONTEXT_OVERLAP);
+	let ctxEnd = Math.min(rows.length, fileRowEnd);
+	// Expand backward/forward so del/add runs at the boundary are never split mid-pair.
+	while (ctxStart > 0 && (rows[ctxStart]!.kind === "add" || rows[ctxStart]!.kind === "del")) {
+		ctxStart -= 1;
+	}
+	if (ctxStart > 0 && rows[ctxStart - 1]!.kind === "del" && rows[ctxStart]!.kind === "add") {
+		while (ctxStart > 0 && rows[ctxStart - 1]!.kind === "del") ctxStart -= 1;
+	}
+	while (ctxEnd < rows.length && (rows[ctxEnd]!.kind === "add" || rows[ctxEnd]!.kind === "del")) {
+		ctxEnd += 1;
+	}
+
+	const oldTexts: string[] = [];
+	const oldMap = new Map<number, number>();
+	const newTexts: string[] = [];
+	const newMap = new Map<number, number>();
+
+	for (let idx = ctxStart; idx < ctxEnd; idx += 1) {
+		const row = rows[idx]!;
+		if (row.kind === "del" || row.kind === "context") {
+			oldMap.set(idx, oldTexts.length);
+			oldTexts.push(row.text);
+		}
+		if (row.kind === "add" || row.kind === "context") {
+			newMap.set(idx, newTexts.length);
+			newTexts.push(row.text);
+		}
+	}
+
+	const oldSyntax = highlightBlockToSpanLines(oldTexts, sf.lang, theme, theme.textPrimary);
+	const newSyntax = highlightBlockToSpanLines(newTexts, sf.lang, theme, theme.textPrimary);
+
+	const delWordRanges = new Map<number, DiffHighlightRange[]>();
+	const addWordRanges = new Map<number, DiffHighlightRange[]>();
+
+	let idx = ctxStart;
+	while (idx < ctxEnd) {
+		if (rows[idx]!.kind !== "del") {
+			idx += 1;
+			continue;
+		}
+		const delIndices: number[] = [];
+		while (idx < ctxEnd && rows[idx]!.kind === "del") delIndices.push(idx++);
+		const addIndices: number[] = [];
+		while (idx < ctxEnd && rows[idx]!.kind === "add") addIndices.push(idx++);
+		if (addIndices.length === 0) continue;
+
+		if (delIndices.length === addIndices.length && delIndices.length <= MAX_PAIR_BLOCK) {
+			for (let k = 0; k < delIndices.length; k += 1) {
+				const di = delIndices[k]!;
+				const ai = addIndices[k]!;
+				const { delRanges, addRanges } = computeIntraLineWordRanges(rows[di]!.text, rows[ai]!.text);
+				delWordRanges.set(di, delRanges);
+				addWordRanges.set(ai, addRanges);
+			}
+		} else if (delIndices.length <= MAX_PAIR_BLOCK && addIndices.length <= MAX_PAIR_BLOCK) {
+			const pairCount = Math.min(delIndices.length, addIndices.length);
+			for (let k = 0; k < pairCount; k += 1) {
+				const di = delIndices[k]!;
+				const ai = addIndices[k]!;
+				if (lineSimilarity(rows[di]!.text, rows[ai]!.text) >= 0.28) {
+					const { delRanges, addRanges } = computeIntraLineWordRanges(rows[di]!.text, rows[ai]!.text);
+					delWordRanges.set(di, delRanges);
+					addWordRanges.set(ai, addRanges);
+				}
+			}
+		}
+	}
+
+	const unified: StyledDiffRow[] = [];
+	const split: PairedSplitRow[] = [];
+	let cursor = ctxStart;
+	while (cursor < ctxEnd) {
+		const row = rows[cursor]!;
+		const inWindow = cursor >= fileRowStart && cursor < fileRowEnd;
+		if (row.kind === "hunk") {
+			if (inWindow) {
+				unified.push({ row, spans: [{ text: row.text, fg: theme.diffHunkHeader }] });
+				split.push({ hunkHeader: row.text });
+			}
+			cursor += 1;
+			continue;
+		}
+		if (row.kind === "context") {
+			if (inWindow) {
+				const baseSpans = newSyntax[newMap.get(cursor)!] ?? [{ text: row.text, fg: theme.textSecondary }];
+				const dimmed = baseSpans.map((s) => ({
+					...s,
+					fg: s.fg === theme.textPrimary ? theme.textSecondary : s.fg,
+					bg: theme.diffContextBg,
+				}));
+				unified.push({ row, spans: dimmed });
+				split.push({ left: { row, spans: dimmed }, right: { row, spans: dimmed } });
+			}
+			cursor += 1;
+			continue;
+		}
+		if (row.kind === "del") {
+			const dels: StyledDiffRow[] = [];
+			while (cursor < ctxEnd && rows[cursor]!.kind === "del") {
+				const dRow = rows[cursor]!;
+				const dIn = cursor >= fileRowStart && cursor < fileRowEnd;
+				const rawSpans = oldSyntax[oldMap.get(cursor)!] ?? [{ text: dRow.text, fg: theme.textPrimary }];
+				const styledSpans = applyWordHighlightsToSpans(
+					rawSpans,
+					delWordRanges.get(cursor) ?? [],
+					theme.diffDelWordBg,
+					theme.diffDelLineBg,
+				);
+				const item = { row: dRow, spans: styledSpans };
+				dels.push(item);
+				if (dIn) unified.push(item);
+				cursor += 1;
+			}
+			const adds: StyledDiffRow[] = [];
+			while (cursor < ctxEnd && rows[cursor]!.kind === "add") {
+				const aRow = rows[cursor]!;
+				const aIn = cursor >= fileRowStart && cursor < fileRowEnd;
+				const rawSpans = newSyntax[newMap.get(cursor)!] ?? [{ text: aRow.text, fg: theme.textPrimary }];
+				const styledSpans = applyWordHighlightsToSpans(
+					rawSpans,
+					addWordRanges.get(cursor) ?? [],
+					theme.diffAddWordBg,
+					theme.diffAddLineBg,
+				);
+				const item = { row: aRow, spans: styledSpans };
+				adds.push(item);
+				if (aIn) unified.push(item);
+				cursor += 1;
+			}
+			if (inWindow) {
+				const maxRows = Math.max(dels.length, adds.length);
+				for (let k = 0; k < maxRows; k += 1) {
+					split.push({ left: dels[k], right: adds[k] });
+				}
+			}
+			continue;
+		}
+		if (row.kind === "add") {
+			if (inWindow) {
+				const rawSpans = newSyntax[newMap.get(cursor)!] ?? [{ text: row.text, fg: theme.textPrimary }];
+				const styledSpans = applyWordHighlightsToSpans(
+					rawSpans,
+					addWordRanges.get(cursor) ?? [],
+					theme.diffAddWordBg,
+					theme.diffAddLineBg,
+				);
+				const item = { row, spans: styledSpans };
+				unified.push(item);
+				split.push({ right: item });
+			}
+			cursor += 1;
+			continue;
+		}
+		cursor += 1;
+	}
+
+	return { unified, split };
+}
+
+function getDiffViewerDoc(diff: string): CachedDiffViewerDoc {
+	if (lastDiffViewerDoc && lastDiffViewerDoc.diff === diff) {
+		return lastDiffViewerDoc;
+	}
+	let doc = diffViewerDocCache.get(diff);
+	if (!doc) {
+		const files = parseDiffFiles(diff);
+		const structural = files.map(buildStructuralDiffFile);
+		let totalAdd = 0;
+		let totalDel = 0;
+		for (const f of files) {
+			totalAdd += f.additions;
+			totalDel += f.deletions;
+		}
+		doc = {
+			diff,
+			files,
+			structural,
+			totalAdd,
+			totalDel,
+			themeChunks: new Map(),
+			layouts: new Map(),
+			renderedByThemeLayout: new Map(),
+		};
+		if (diffViewerDocCache.size >= DIFF_VIEWER_CACHE_MAX) {
+			const oldest = diffViewerDocCache.keys().next().value;
+			if (oldest !== undefined) diffViewerDocCache.delete(oldest);
+		}
+		diffViewerDocCache.set(diff, doc);
+	}
+	lastDiffViewerDoc = doc;
+	return doc;
+}
+
+function getViewerThemeChunks(doc: CachedDiffViewerDoc, themeName: string): ViewerThemeChunkCache[] {
+	let arr = doc.themeChunks.get(themeName);
+	if (!arr) {
+		arr = doc.structural.map(() => ({
+			unifiedChunks: new Map(),
+			splitChunks: new Map(),
+		}));
+		doc.themeChunks.set(themeName, arr);
+	}
+	return arr;
+}
+
+function getViewerRenderedRows(
+	doc: CachedDiffViewerDoc,
+	themeName: string,
+	safeW: number,
+	activeMode: "split" | "unified",
+): Map<number, string[]>[] {
+	const key = `${themeName}:${safeW}:${activeMode}`;
+	let arr = doc.renderedByThemeLayout.get(key);
+	if (!arr) {
+		arr = doc.structural.map(() => new Map());
+		if (doc.renderedByThemeLayout.size >= 12) {
+			const oldest = doc.renderedByThemeLayout.keys().next().value;
+			if (oldest !== undefined) doc.renderedByThemeLayout.delete(oldest);
+		}
+		doc.renderedByThemeLayout.set(key, arr);
+	}
+	return arr;
+}
+
+function getViewerLayout(doc: CachedDiffViewerDoc, safeW: number, activeMode: "split" | "unified"): ViewerLayoutEntry {
+	const key = `${safeW}:${activeMode}`;
+	const cached = doc.layouts.get(key);
+	if (cached) return cached;
+
+	const nFiles = doc.structural.length;
+	const fileStarts = new Uint32Array(nFiles);
+	const fileEnds = new Uint32Array(nFiles);
+	const hasHeader = new Uint8Array(nFiles);
+	const rowStarts: Uint32Array[] = new Array(nFiles);
+
+	const leftW = Math.floor((safeW - 1) / 2);
+	const rightW = Math.max(1, safeW - 1 - leftW);
+	const leftBodyW = Math.max(1, leftW - ((leftW < 38 ? 2 : 4) + 3));
+	const rightBodyW = Math.max(1, rightW - ((rightW < 38 ? 2 : 4) + 3));
+
+	let totalBodyLines = 0;
+	for (let fi = 0; fi < nFiles; fi += 1) {
+		const sf = doc.structural[fi]!;
+		const file = sf.file;
+		fileStarts[fi] = totalBodyLines;
+		const title = Boolean(file.filePath && file.filePath !== "diff");
+		hasHeader[fi] = title ? 1 : 0;
+		if (title) totalBodyLines += 1;
+
+		const useSplit = activeMode === "split" && (sf.hasDeletions || sf.hasContext);
+		if (useSplit) {
+			const count = sf.split.length;
+			const starts = new Uint32Array(count);
+			for (let ri = 0; ri < count; ri += 1) {
+				starts[ri] = totalBodyLines;
+				const pair = sf.split[ri]!;
+				if (pair.hunkHeader) {
+					totalBodyLines += 1;
+				} else {
+					const lh = pair.left ? countWrappedLines(pair.left.text, leftBodyW) : 1;
+					const rh = pair.right ? countWrappedLines(pair.right.text, rightBodyW) : 1;
+					totalBodyLines += lh > rh ? lh : rh;
+				}
+			}
+			rowStarts[fi] = starts;
+		} else {
+			const rows = file.rows;
+			const count = rows.length;
+			const starts = new Uint32Array(count);
+			for (let ri = 0; ri < count; ri += 1) {
+				starts[ri] = totalBodyLines;
+				const r = rows[ri]!;
+				if (r.kind === "hunk") {
+					totalBodyLines += 1;
+				} else {
+					const prefixW = (r.kind === "context" ? 11 : 10) + 2;
+					totalBodyLines += countWrappedLines(r.text, Math.max(1, safeW - prefixW));
+				}
+			}
+			rowStarts[fi] = starts;
+		}
+
+		// Trailing blank line per file
+		totalBodyLines += 1;
+		fileEnds[fi] = totalBodyLines;
+	}
+
+	const entry: ViewerLayoutEntry = {
+		totalBodyLines,
+		fileStarts,
+		fileEnds,
+		hasHeader,
+		rowStarts,
+	};
+	if (doc.layouts.size >= 8) {
+		const oldest = doc.layouts.keys().next().value;
+		if (oldest !== undefined) doc.layouts.delete(oldest);
+	}
+	doc.layouts.set(key, entry);
+	return entry;
+}
+
+function getStyledUnifiedRow(
+	sf: StructuralDiffFile,
+	chunkCache: ViewerThemeChunkCache,
+	rowIdx: number,
+	theme: Tui3Theme,
+): StyledDiffRow {
+	const cStart = Math.floor(rowIdx / DIFF_VIEWER_CHUNK_ROWS) * DIFF_VIEWER_CHUNK_ROWS;
+	const cEnd = Math.min(sf.file.rows.length, cStart + DIFF_VIEWER_CHUNK_ROWS);
+	const key = `${cStart}:${cEnd}`;
+	let chunk = chunkCache.unifiedChunks.get(key);
+	if (!chunk) {
+		chunk = styleDiffFileSlice(sf, cStart, cEnd, theme).unified;
+		chunkCache.unifiedChunks.set(key, chunk);
+	}
+	return chunk[rowIdx - cStart]!;
+}
+
+function getStyledSplitPair(
+	sf: StructuralDiffFile,
+	chunkCache: ViewerThemeChunkCache,
+	splitIdx: number,
+	theme: Tui3Theme,
+): PairedSplitRow {
+	// Find the chunk in `sf.split` aligned to file.rows boundaries via splitToFileRange
+	const fileRowStart = sf.splitToFileRange[splitIdx * 2]!;
+	const cStartRow = Math.floor(fileRowStart / DIFF_VIEWER_CHUNK_ROWS) * DIFF_VIEWER_CHUNK_ROWS;
+	// Snap cStartRow backward if it lands inside an `add` or `del` run
+	let snappedStartRow = cStartRow;
+	while (snappedStartRow > 0 && (sf.file.rows[snappedStartRow]!.kind === "add" || sf.file.rows[snappedStartRow]!.kind === "del")) {
+		snappedStartRow -= 1;
+	}
+	if (
+		snappedStartRow > 0 &&
+		sf.file.rows[snappedStartRow - 1]!.kind === "del" &&
+		sf.file.rows[snappedStartRow]!.kind === "add"
+	) {
+		while (snappedStartRow > 0 && sf.file.rows[snappedStartRow - 1]!.kind === "del") {
+			snappedStartRow -= 1;
+		}
+	}
+	let snappedEndRow = Math.min(sf.file.rows.length, snappedStartRow + DIFF_VIEWER_CHUNK_ROWS);
+	while (snappedEndRow < sf.file.rows.length && (sf.file.rows[snappedEndRow]!.kind === "add" || sf.file.rows[snappedEndRow]!.kind === "del")) {
+		snappedEndRow += 1;
+	}
+	// If splitIdx belongs to a giant single del/add block past snappedEndRow, extend to include it
+	const fileRowEnd = sf.splitToFileRange[splitIdx * 2 + 1]!;
+	if (fileRowEnd > snappedEndRow) snappedEndRow = fileRowEnd;
+
+	const key = `${snappedStartRow}:${snappedEndRow}`;
+	let chunk = chunkCache.splitChunks.get(key);
+	if (!chunk) {
+		chunk = styleDiffFileSlice(sf, snappedStartRow, snappedEndRow, theme).split;
+		chunkCache.splitChunks.set(key, chunk);
+	}
+	// Locate first split index whose fileRowStart >= snappedStartRow
+	let lo = 0;
+	let hi = sf.split.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (sf.splitToFileRange[mid * 2]! < snappedStartRow) lo = mid + 1;
+		else hi = mid;
+	}
+	return chunk[splitIdx - lo]!;
 }
 
 /**
@@ -1029,9 +1626,10 @@ export function renderTui3DiffViewer(
 ): string[] {
 	const safeW = Math.max(20, width);
 	const safeH = Math.max(6, height);
-	const files = parseDiffFiles(viewer.diff);
-	const totalAdd = files.reduce((s, f) => s + f.additions, 0);
-	const totalDel = files.reduce((s, f) => s + f.deletions, 0);
+	const doc = getDiffViewerDoc(viewer.diff);
+	const files = doc.files;
+	const totalAdd = doc.totalAdd;
+	const totalDel = doc.totalDel;
 
 	const defaultMode: "split" | "unified" = safeW >= SPLIT_MIN_WIDTH ? "split" : "unified";
 	const activeMode: "split" | "unified" =
@@ -1043,28 +1641,91 @@ export function renderTui3DiffViewer(
 				? "unified"
 				: defaultMode;
 
-	const body: string[] = [];
-	for (const file of files) {
-		if (file.filePath && file.filePath !== "diff") {
-			const badge = `${paintFgBold(`+${file.additions}`, theme.diffAddSign)} ${paintFgBold(`-${file.deletions}`, theme.diffDelSign)}`;
-			const title = paintFgBold(` ● ${file.filePath}`, theme.textPrimary);
-			const gap = Math.max(2, safeW - visibleWidth(title) - visibleWidth(badge) - 1);
-			body.push(
-				paintSurfaceBand(
-					`${title}${" ".repeat(gap)}${badge}`,
-					safeW,
-					theme.elevatedBg,
-				),
-			);
+	const layout = getViewerLayout(doc, safeW, activeMode);
+	const viewHeight = Math.max(1, safeH - 3);
+	const totalBodyLines = layout.totalBodyLines;
+	const maxScroll = Math.max(0, totalBodyLines - viewHeight);
+	const scroll = Math.max(0, Math.min(viewer.scroll, maxScroll));
+	const windowEnd = Math.min(totalBodyLines, scroll + viewHeight);
+
+	const visible: string[] = [];
+	const blankLine = paintSurfaceBand("", safeW, theme.canvasBg);
+	const themeChunks = getViewerThemeChunks(doc, theme.name);
+	const renderedByFile = getViewerRenderedRows(doc, theme.name, safeW, activeMode);
+
+	if (scroll < windowEnd && doc.structural.length > 0) {
+		let lo = 0;
+		let hi = doc.structural.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (layout.fileEnds[mid]! <= scroll) lo = mid + 1;
+			else hi = mid;
 		}
-		const { unified, split, hasDeletions, hasContext } = buildStyledDiffFile(file, theme);
-		const useSplit = activeMode === "split" && (hasDeletions || hasContext);
-		if (useSplit) {
-			for (const pair of split) body.push(...renderSplitDiffRows(pair, safeW, theme));
-		} else {
-			for (const item of unified) body.push(...renderUnifiedDiffRows(item, safeW, theme));
+		for (let fi = lo; fi < doc.structural.length && layout.fileStarts[fi]! < windowEnd; fi += 1) {
+			const sf = doc.structural[fi]!;
+			const file = sf.file;
+			const fileStart = layout.fileStarts[fi]!;
+			const fileEnd = layout.fileEnds[fi]!;
+			const hasTitle = layout.hasHeader[fi] === 1;
+			let bodyStart = fileStart;
+
+			if (hasTitle) {
+				if (fileStart >= scroll && fileStart < windowEnd) {
+					const badge = `${paintFgBold(`+${file.additions}`, theme.diffAddSign)} ${paintFgBold(`-${file.deletions}`, theme.diffDelSign)}`;
+					const title = paintFgBold(` ● ${file.filePath}`, theme.textPrimary);
+					const gap = Math.max(2, safeW - visibleWidth(title) - visibleWidth(badge) - 1);
+					visible.push(
+						paintSurfaceBand(`${title}${" ".repeat(gap)}${badge}`, safeW, theme.elevatedBg),
+					);
+				}
+				bodyStart += 1;
+			}
+
+			const useSplit = activeMode === "split" && (sf.hasDeletions || sf.hasContext);
+			const starts = layout.rowStarts[fi]!;
+			const rowCache = renderedByFile[fi]!;
+			const chunkCache = themeChunks[fi]!;
+			const rowCount = starts.length;
+			const trailingLine = fileEnd - 1;
+
+			if (rowCount > 0 && bodyStart < windowEnd && trailingLine > scroll) {
+				let rLo = 0;
+				let rHi = rowCount;
+				while (rLo < rHi) {
+					const mid = (rLo + rHi) >>> 1;
+					const nextStart = mid + 1 < rowCount ? starts[mid + 1]! : trailingLine;
+					if (nextStart <= scroll) rLo = mid + 1;
+					else rHi = mid;
+				}
+				for (let ri = rLo; ri < rowCount && starts[ri]! < windowEnd; ri += 1) {
+					const rStart = starts[ri]!;
+					let lines = rowCache.get(ri);
+					if (!lines) {
+						if (useSplit) {
+							const pair = getStyledSplitPair(sf, chunkCache, ri, theme);
+							lines = renderSplitDiffRows(pair, safeW, theme);
+						} else {
+							const item = getStyledUnifiedRow(sf, chunkCache, ri, theme);
+							lines = renderUnifiedDiffRows(item, safeW, theme);
+						}
+						rowCache.set(ri, lines);
+					}
+					const from = Math.max(0, scroll - rStart);
+					const to = Math.min(lines.length, windowEnd - rStart);
+					for (let k = from; k < to; k += 1) {
+						visible.push(lines[k]!);
+					}
+				}
+			}
+
+			if (trailingLine >= scroll && trailingLine < windowEnd) {
+				visible.push(blankLine);
+			}
 		}
-		body.push(paintSurfaceBand("", safeW, theme.canvasBg));
+	}
+
+	while (visible.length < viewHeight) {
+		visible.push(blankLine);
 	}
 
 	const headerLeft = `${paintFgBold(" ● GIT DIFF", theme.accentPrimary)}  ${paintFg(`${files.length} file${files.length === 1 ? "" : "s"}`, theme.textMuted)}`;
@@ -1073,15 +1734,7 @@ export function renderTui3DiffViewer(
 	const header = paintSurfaceBand(`${headerLeft}${" ".repeat(headerGap)}${headerRight}`, safeW, theme.panelBg);
 	const divider = paintSurfaceBand(paintFg("─".repeat(safeW), theme.hairline), safeW, theme.canvasBg);
 
-	const viewHeight = Math.max(1, safeH - 3);
-	const maxScroll = Math.max(0, body.length - viewHeight);
-	const scroll = Math.max(0, Math.min(viewer.scroll, maxScroll));
-	const visible = body.slice(scroll, scroll + viewHeight);
-	while (visible.length < viewHeight) {
-		visible.push(paintSurfaceBand("", safeW, theme.canvasBg));
-	}
-
-	const pct = body.length <= viewHeight ? "100%" : `${Math.round(((scroll + viewHeight) / body.length) * 100)}%`;
+	const pct = totalBodyLines <= viewHeight ? "100%" : `${Math.round(((scroll + viewHeight) / totalBodyLines) * 100)}%`;
 	const footerLeft = paintFg(" ↑/↓ j/k scroll · v/Tab split·unified · PgUp/PgDn page · g/G top/bottom · Esc close", theme.textMuted);
 	const footerRight = paintFg(`${pct} `, theme.textSecondary);
 	const footerGap = Math.max(1, safeW - visibleWidth(footerLeft) - visibleWidth(footerRight));

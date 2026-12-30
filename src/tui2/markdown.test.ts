@@ -376,4 +376,17 @@ describe("OSC 8 terminal hyperlinks", () => {
 			else delete process.env.FORCE_HYPERLINK;
 		}
 	});
+
+	test("large fenced code blocks use chunked cache cleanly and empty fence keeps body row", () => {
+		const theme = getTheme("dark");
+		const emptyFence = renderMarkdown("```ts\n```", theme);
+		expect(emptyFence.length).toBeGreaterThanOrEqual(3);
+
+		const lines = Array.from({ length: 45 }, (_, i) => `const v_${i} = ${i};`);
+		const md = `\`\`\`ts\n${lines.join("\n")}\n\`\`\`\n\nTrailing prose.`;
+		const first = renderMarkdown(md, theme, 80);
+		const second = renderMarkdown(`${md} more`, theme, 80);
+		expect(first.length).toBeGreaterThan(45);
+		expect(second.slice(0, 47)).toEqual(first.slice(0, 47));
+	});
 });

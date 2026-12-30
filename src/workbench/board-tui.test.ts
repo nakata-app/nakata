@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ParsedKey } from "../termio/parse-keypress.ts";
-import { applyKey } from "./board-tui.ts";
+import { boardPath, loadBoard, saveBoard } from "./board.ts";
+import { applyKey, pollBoardUpdate } from "./board-tui.ts";
 
 function key(name: string | undefined, extra: Partial<ParsedKey> = {}): ParsedKey {
 	return {
@@ -67,5 +71,50 @@ describe("applyKey", () => {
 		const result = applyKey(withCards, key("d"));
 		expect(result.action).toBe("delegate");
 		expect(result.cardId).toBe("42");
+	});
+});
+
+describe("pollBoardUpdate", () => {
+	test("skips disk reload when mtimeMs+size unchanged and reloads when board.json changes", () => {
+		const dir = mkdtempSync(join(tmpdir(), "board-poll-"));
+		try {
+			// Missing board.json initially
+			const state = { board: loadBoard(dir), focusColumn: 0, focusCard: -1 };
+			const r0 = pollBoardUpdate(dir, state, null);
+			expect(r0.changed).toBe(false);
+			expect(r0.stamp).toBe("missing");
+
+			// Second tick with missing file stays unchanged
+			const r1 = pollBoardUpdate(dir, state, r0.stamp);
+			expect(r1.changed).toBe(false);
+			expect(r1.stamp).toBe("missing");
+
+			// Create board.json on disk -> poll detects change
+			saveBoard(dir, {
+				cards: [{ id: "c1", title: "first", column: "backlog", createdAt: 1, updatedAt: 1 }],
+			});
+			const r2 = pollBoardUpdate(dir, state, r1.stamp);
+			expect(r2.changed).toBe(true);
+			expect(state.board.cards).toHaveLength(1);
+
+			// Corrupt or untouched same stamp skips reload (even if content wasn't re-read)
+			const r3 = pollBoardUpdate(dir, state, r2.stamp);
+			expect(r3.changed).toBe(false);
+
+			// External write changing file size/mtime triggers reload
+			writeFileSync(
+				boardPath(dir),
+				JSON.stringify({
+					cards: [
+						{ id: "c1", title: "first", column: "done", createdAt: 1, updatedAt: 2 },
+					],
+				}),
+			);
+			const r4 = pollBoardUpdate(dir, state, r3.stamp);
+			expect(r4.changed).toBe(true);
+			expect(state.board.cards[0]?.column).toBe("done");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

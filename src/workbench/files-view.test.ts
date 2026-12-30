@@ -69,4 +69,11 @@ describe("filesLines", () => {
 		const out = filesLines(state(sampleChanges(), sampleDiff(), { width: 46 }));
 		for (const line of out) expect(ansiVisibleWidth(line)).toBeLessThanOrEqual(46);
 	});
+
+	test("huge diffs slice only visible top lines", () => {
+		const huge = Array.from({ length: 5000 }, (_, i) => `+line_${i}`).join("\n");
+		const out = filesLines(state(sampleChanges(), { path: "big.ts", content: huge, truncated: false }, { height: 20 })).map(strip).join("\n");
+		expect(out).toContain("+line_0");
+		expect(out).not.toContain("+line_4999");
+	});
 });

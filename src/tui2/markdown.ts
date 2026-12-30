@@ -400,6 +400,43 @@ function normalizeStrayHtml(text: string): string {
 		.replace(/<\/?(?:b|i|p|span|div|code|em|strong|u|small|sub|sup)>/gi, "");
 }
 
+const TUI2_FENCE_CHUNK_LINES = 16;
+const TUI2_FENCE_OVERLAP_LINES = 8;
+const tui2FenceBodyCache = new Map<string, string[]>();
+const tui2FenceChunkCache = new Map<string, string[]>();
+
+function setTui2Bounded(cache: Map<string, string[]>, key: string, val: string[], max: number): void {
+	if (cache.size >= max) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	cache.set(key, val);
+}
+
+function highlightTui2FenceSlice(
+	fenceBuf: readonly string[],
+	startIdx: number,
+	endIdx: number,
+	fenceLang: string | undefined,
+	syntaxTheme: HighlightTheme | undefined,
+	theme: Theme,
+	indentCode: boolean,
+): string[] {
+	const overlapStart = Math.max(0, startIdx - TUI2_FENCE_OVERLAP_LINES);
+	const slice = fenceBuf.slice(overlapStart, endIdx);
+	const hasHugeLine = slice.some((l) => l.length > 8_000);
+	const highlighted =
+		syntaxTheme && !hasHugeLine
+			? highlightToLines(slice.join("\n"), fenceLang, syntaxTheme)
+			: slice.map((l) => paint(l, theme.markdown.code));
+	const overlapCount = startIdx - overlapStart;
+	const out: string[] = [];
+	for (let i = overlapCount; i < highlighted.length; i += 1) {
+		out.push(indentCode ? `  ${highlighted[i]!}` : highlighted[i]!);
+	}
+	return out;
+}
+
 export function renderMarkdown(text: string, theme: Theme, width?: number): string[] {
 	const rawLines = normalizeStrayHtml(text).split("\n");
 	let start = 0;
@@ -433,10 +470,69 @@ export function renderMarkdown(text: string, theme: Theme, width?: number): stri
 		// Highlight the WHOLE buffered block (grammar needs full context), then push
 		// each rendered line. Falls back to the plain code tone when unsupported.
 		const indentCode = codeBgThemes.includes(theme.name);
-		const lines = syntaxTheme
-			? highlightToLines(fenceBuf.join("\n"), fenceLang, syntaxTheme)
-			: fenceBuf.map((l) => paint(l, theme.markdown.code));
-		for (const body of lines) pushRow(indentCode ? `  ${body}` : body, "fenceBody");
+		if (fenceBuf.length === 0) {
+			pushRow(indentCode ? "  " : "", "fenceBody");
+			fenceBuf = [];
+			fenceLang = undefined;
+			return;
+		}
+		if (fenceBuf.length <= TUI2_FENCE_CHUNK_LINES) {
+			const cacheKey = `${theme.name}\0${fenceLang ?? ""}\0${indentCode ? 1 : 0}\0${fenceBuf.join("\n")}`;
+			let cached = tui2FenceBodyCache.get(cacheKey);
+			if (!cached) {
+				cached = highlightTui2FenceSlice(
+					fenceBuf,
+					0,
+					fenceBuf.length,
+					fenceLang,
+					syntaxTheme,
+					theme,
+					indentCode,
+				);
+				setTui2Bounded(tui2FenceBodyCache, cacheKey, cached, 256);
+			}
+			for (const body of cached) pushRow(body, "fenceBody");
+			fenceBuf = [];
+			fenceLang = undefined;
+			return;
+		}
+
+		const fullChunks = Math.floor(fenceBuf.length / TUI2_FENCE_CHUNK_LINES);
+		for (let c = 0; c < fullChunks; c += 1) {
+			const cStart = c * TUI2_FENCE_CHUNK_LINES;
+			const cEnd = cStart + TUI2_FENCE_CHUNK_LINES;
+			const overlapStart = Math.max(0, cStart - TUI2_FENCE_OVERLAP_LINES);
+			const overlapKey = overlapStart < cStart ? fenceBuf.slice(overlapStart, cStart).join("\n") : "";
+			const chunkKey = fenceBuf.slice(cStart, cEnd).join("\n");
+			const key = `${theme.name}\0${fenceLang ?? ""}\0${indentCode ? 1 : 0}\0${overlapKey}\0${chunkKey}`;
+			let cached = tui2FenceChunkCache.get(key);
+			if (!cached) {
+				cached = highlightTui2FenceSlice(
+					fenceBuf,
+					cStart,
+					cEnd,
+					fenceLang,
+					syntaxTheme,
+					theme,
+					indentCode,
+				);
+				setTui2Bounded(tui2FenceChunkCache, key, cached, 512);
+			}
+			for (const body of cached) pushRow(body, "fenceBody");
+		}
+		const tailStart = fullChunks * TUI2_FENCE_CHUNK_LINES;
+		if (tailStart < fenceBuf.length) {
+			const tail = highlightTui2FenceSlice(
+				fenceBuf,
+				tailStart,
+				fenceBuf.length,
+				fenceLang,
+				syntaxTheme,
+				theme,
+				indentCode,
+			);
+			for (const body of tail) pushRow(body, "fenceBody");
+		}
 		fenceBuf = [];
 		fenceLang = undefined;
 	};

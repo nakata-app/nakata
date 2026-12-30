@@ -124,52 +124,145 @@ export function paintFgDim(text: string, color: string | undefined): string {
 	return fg ? `${DIM_ON}${fg}${text}${FG_RESET}${DIM_OFF}` : `${DIM_ON}${text}${DIM_OFF}`;
 }
 
+function isPrintableAscii(text: string): boolean {
+	for (let i = 0; i < text.length; i += 1) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c >= 0x7f) return false;
+	}
+	return true;
+}
+
+function isPrintableAsciiRange(text: string, start: number, end: number): boolean {
+	for (let i = start; i < end; i += 1) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c >= 0x7f) return false;
+	}
+	return true;
+}
+
+function textWidthFast(text: string): number {
+	if (!text) return 0;
+	return isPrintableAscii(text) ? text.length : stringWidth(text);
+}
+
 /** Measure visible display columns excluding CSI SGR and OSC-8 sequences. */
 export function visibleWidth(line: string): number {
 	if (!line) return 0;
-	let width = 0;
-	const tokens = line.split(ANSI_TOKEN_RE);
-	for (const token of tokens) {
-		if (!token) continue;
-		if (token.startsWith("\x1b[") || token.startsWith("\x1b]")) continue;
-		width += stringWidth(token);
+	if (line.indexOf("\x1b") === -1) {
+		return isPrintableAscii(line) ? line.length : stringWidth(line);
 	}
-	return width;
+	return stringWidth(line);
+}
+
+function clipAnsiWithWidth(line: string, maxWidth: number): { text: string; width: number } {
+	let out = "";
+	let col = 0;
+	let hasEsc = false;
+	let hasOsc8 = false;
+	let i = 0;
+	const len = line.length;
+
+	while (i < len) {
+		const escIdx = line.indexOf("\x1b", i);
+		const chunkEnd = escIdx === -1 ? len : escIdx;
+		if (chunkEnd > i) {
+			if (isPrintableAsciiRange(line, i, chunkEnd)) {
+				const rem = maxWidth - col;
+				const chunkLen = chunkEnd - i;
+				if (chunkLen <= rem) {
+					out += i === 0 && chunkEnd === len ? line : line.slice(i, chunkEnd);
+					col += chunkLen;
+				} else {
+					out += line.slice(i, i + rem);
+					col += rem;
+					if (hasEsc) {
+						return { text: hasOsc8 ? `${out}\x1b]8;;\x1b\\${RESET}` : `${out}${RESET}`, width: col };
+					}
+					return { text: out, width: col };
+				}
+			} else {
+				const chunk = line.slice(i, chunkEnd);
+				for (const { segment: g } of getGraphemeSegmenter().segment(chunk)) {
+					const cw = g.length === 1 && g.charCodeAt(0) >= 0x20 && g.charCodeAt(0) < 0x7f ? 1 : stringWidth(g);
+					if (col + cw > maxWidth) {
+						if (hasEsc) {
+							return { text: hasOsc8 ? `${out}\x1b]8;;\x1b\\${RESET}` : `${out}${RESET}`, width: col };
+						}
+						return { text: out, width: col };
+					}
+					out += g;
+					col += cw;
+				}
+			}
+		}
+		if (escIdx === -1) break;
+
+		const next = line.charCodeAt(escIdx + 1);
+		if (next === 0x5b /* '[' */) {
+			let j = escIdx + 2;
+			while (j < len) {
+				const c = line.charCodeAt(j);
+				if ((c >= 0x30 && c <= 0x39) || c === 0x3b) {
+					j += 1;
+					continue;
+				}
+				break;
+			}
+			if (j < len && line.charCodeAt(j) === 0x6d /* 'm' */) {
+				const tok = line.slice(escIdx, j + 1);
+				out += tok;
+				hasEsc = true;
+				i = j + 1;
+				continue;
+			}
+		} else if (line.startsWith("\x1b]8;;", escIdx)) {
+			let j = escIdx + 5;
+			let endPos = -1;
+			while (j < len) {
+				const c = line.charCodeAt(j);
+				if (c === 0x07) {
+					endPos = j + 1;
+					break;
+				}
+				if (c === 0x1b && line.charCodeAt(j + 1) === 0x5c /* '\\' */) {
+					endPos = j + 2;
+					break;
+				}
+				j += 1;
+			}
+			if (endPos !== -1) {
+				const tok = line.slice(escIdx, endPos);
+				out += tok;
+				hasEsc = true;
+				hasOsc8 = tok !== "\x1b]8;;\x1b\\" && tok !== "\x1b]8;;\x07";
+				i = endPos;
+				continue;
+			}
+		}
+		// Unrecognized escape byte: copy literally without advancing width.
+		out += line[escIdx]!;
+		i = escIdx + 1;
+	}
+
+	return { text: out, width: col };
 }
 
 /** Clip an ANSI-styled line to `maxWidth` terminal cells without breaking escapes. */
 export function clipAnsi(line: string, maxWidth: number): string {
 	if (maxWidth <= 0) return "";
 	if (visibleWidth(line) <= maxWidth) return line;
-	const tokens = line.split(ANSI_TOKEN_RE);
-	let out = "";
-	let col = 0;
-	let hasEsc = false;
-	for (const token of tokens) {
-		if (!token) continue;
-		if (token.startsWith("\x1b[") || token.startsWith("\x1b]")) {
-			out += token;
-			hasEsc = true;
-			continue;
-		}
-		for (const ch of token) {
-			const cw = stringWidth(ch);
-			if (col + cw > maxWidth) {
-				return hasEsc ? `${out}${RESET}` : out;
-			}
-			out += ch;
-			col += cw;
-		}
-	}
-	return out;
+	return clipAnsiWithWidth(line, maxWidth).text;
 }
 
 /** Clip or pad an ANSI-styled line to exact display width `width`. */
 export function fitWidth(line: string, width: number): string {
 	if (width <= 0) return "";
-	const clipped = clipAnsi(line, width);
-	const gap = Math.max(0, width - visibleWidth(clipped));
-	return gap > 0 ? `${clipped}${" ".repeat(gap)}` : clipped;
+	const vis = visibleWidth(line);
+	if (vis === width) return line;
+	if (vis < width) return `${line}${" ".repeat(width - vis)}`;
+	const clipped = clipAnsiWithWidth(line, width);
+	const gap = width - clipped.width;
+	return gap > 0 ? `${clipped.text}${" ".repeat(gap)}` : clipped.text;
 }
 
 export interface StyledSpan {
@@ -190,42 +283,59 @@ export function composeSurfaceSpans(
 	baseBg: string | undefined,
 	width?: number,
 ): string {
+	return composeSurfaceSpansWithPrefix([], spans, baseBg, width);
+}
+
+function composeSurfaceSpansWithPrefix(
+	prefixSpans: readonly StyledSpan[],
+	spans: readonly StyledSpan[],
+	baseBg: string | undefined,
+	width?: number,
+): string {
 	const baseBgSeq = bgSgr(baseBg);
 	let out = baseBgSeq;
 	let col = 0;
 	let lastBgSeq = baseBgSeq;
 
-	for (const span of spans) {
-		if (!span.text) continue;
-		let text = span.text;
-		if (width !== undefined) {
-			if (col >= width) break;
-			const w = stringWidth(text);
-			if (col + w > width) {
-				text = clipPlain(text, width - col);
-				if (!text) break;
+	const emitList = (list: readonly StyledSpan[]) => {
+		for (let i = 0; i < list.length; i += 1) {
+			const span = list[i]!;
+			if (!span.text) continue;
+			let text = span.text;
+			if (width !== undefined) {
+				if (col >= width) break;
+				const w = textWidthFast(text);
+				if (col + w > width) {
+					text = clipPlain(text, width - col);
+					if (!text) break;
+					col += textWidthFast(text);
+				} else {
+					col += w;
+				}
 			}
-			col += stringWidth(text);
-		}
-		const targetBg = span.bg ? bgSgr(span.bg) : baseBgSeq;
-		const fg = span.fg ? fgSgr(span.fg) : "";
-		let prefix = "";
-		if (targetBg !== lastBgSeq) {
-			prefix += targetBg || BG_RESET;
-			lastBgSeq = targetBg;
-		}
-		if (span.bold) prefix += BOLD_ON;
-		if (span.italic) prefix += ITALIC_ON;
-		if (span.dim) prefix += DIM_ON;
-		if (fg) prefix += fg;
+			const targetBg = span.bg ? bgSgr(span.bg) : baseBgSeq;
+			const fg = span.fg ? fgSgr(span.fg) : "";
+			let prefix = "";
+			if (targetBg !== lastBgSeq) {
+				prefix += targetBg || BG_RESET;
+				lastBgSeq = targetBg;
+			}
+			if (span.bold) prefix += BOLD_ON;
+			if (span.italic) prefix += ITALIC_ON;
+			if (span.dim) prefix += DIM_ON;
+			if (fg) prefix += fg;
 
-		let suffix = "";
-		if (fg) suffix += FG_RESET;
-		if (span.bold || span.dim) suffix += BOLD_OFF;
-		if (span.italic) suffix += ITALIC_OFF;
+			let suffix = "";
+			if (fg) suffix += FG_RESET;
+			if (span.bold || span.dim) suffix += BOLD_OFF;
+			if (span.italic) suffix += ITALIC_OFF;
 
-		out += `${prefix}${text}${suffix}`;
-	}
+			out += `${prefix}${text}${suffix}`;
+		}
+	};
+
+	if (prefixSpans.length > 0) emitList(prefixSpans);
+	if (spans.length > 0 && (width === undefined || col < width)) emitList(spans);
 
 	if (width !== undefined && col < width) {
 		if (lastBgSeq !== baseBgSeq) {
@@ -238,10 +348,13 @@ export function composeSurfaceSpans(
 
 function clipPlain(text: string, maxCols: number): string {
 	if (maxCols <= 0) return "";
+	if (isPrintableAscii(text)) {
+		return text.length <= maxCols ? text : text.slice(0, maxCols);
+	}
 	let out = "";
 	let col = 0;
-	for (const ch of text) {
-		const cw = stringWidth(ch);
+	for (const { segment: ch } of getGraphemeSegmenter().segment(text)) {
+		const cw = ch.length === 1 && ch.charCodeAt(0) >= 0x20 && ch.charCodeAt(0) < 0x7f ? 1 : stringWidth(ch);
 		if (col + cw > maxCols) break;
 		out += ch;
 		col += cw;
@@ -249,44 +362,16 @@ function clipPlain(text: string, maxCols: number): string {
 	return out;
 }
 
-interface SpanCell {
-	text: string;
-	w: number;
-	fg?: string;
-	bg?: string;
-	bold?: boolean;
-	italic?: boolean;
-	dim?: boolean;
-}
-
-function sameCellStyle(a: SpanCell, b: StyledSpan): boolean {
+function sameSpanStyle(a: StyledSpan, b: StyledSpan): boolean {
 	return a.fg === b.fg && a.bg === b.bg && a.bold === b.bold && a.italic === b.italic && a.dim === b.dim;
 }
 
-function coalesceCells(cells: readonly SpanCell[]): StyledSpan[] {
-	const out: StyledSpan[] = [];
-	for (const c of cells) {
-		const prev = out[out.length - 1];
-		if (prev && sameCellStyle(c, prev)) {
-			prev.text += c.text;
-		} else {
-			out.push({ text: c.text, fg: c.fg, bg: c.bg, bold: c.bold, italic: c.italic, dim: c.dim });
-		}
+function sumSpanWidths(spans: readonly StyledSpan[]): number {
+	let sum = 0;
+	for (let i = 0; i < spans.length; i += 1) {
+		sum += textWidthFast(spans[i]!.text);
 	}
-	return out;
-}
-
-function segmentSpanText(text: string): string[] {
-	for (let i = 0; i < text.length; i += 1) {
-		if (text.charCodeAt(i) >= 127) {
-			const out: string[] = [];
-			for (const { segment } of getGraphemeSegmenter().segment(text)) {
-				out.push(segment);
-			}
-			return out;
-		}
-	}
-	return [...text];
+	return sum;
 }
 
 /**
@@ -305,82 +390,201 @@ export function wrapStyledSpans(
 	if (width <= 0) return [];
 	const prefixFirst = options?.prefixFirst ?? [];
 	const prefixRest = options?.prefixRest ?? [];
-	const prefixFirstW = prefixFirst.reduce((sum, s) => sum + stringWidth(s.text), 0);
-	const prefixRestW = prefixRest.reduce((sum, s) => sum + stringWidth(s.text), 0);
+	const prefixFirstW = sumSpanWidths(prefixFirst);
+	const prefixRestW = sumSpanWidths(prefixRest);
 
-	const cells: SpanCell[] = [];
-	for (const span of spans) {
-		if (!span.text) continue;
-		for (const g of segmentSpanText(span.text)) {
-			cells.push({
-				text: g,
-				w: stringWidth(g),
-				fg: span.fg,
-				bg: span.bg,
-				bold: span.bold,
-				italic: span.italic,
-				dim: span.dim,
-			});
+	let hasAnyText = false;
+	for (let i = 0; i < spans.length; i += 1) {
+		if (spans[i]!.text) {
+			hasAnyText = true;
+			break;
 		}
 	}
-	if (cells.length === 0) {
+	if (!hasAnyText) {
 		return [composeSurfaceSpans(prefixFirst, baseBg, width)];
 	}
 
 	const out: string[] = [];
-	let current: SpanCell[] = [];
+	let current: StyledSpan[] = [];
 	let col = 0;
-	let breakIdx = -1;
+	let breakSpanIdx = -1;
+	let breakCharOff = -1;
 	let breakCol = -1;
 
-	const currentPrefix = () => (out.length === 0 ? prefixFirst : prefixRest);
-	const currentBodyW = () => Math.max(1, width - (out.length === 0 ? prefixFirstW : prefixRestW));
-
-	const flush = (slice: SpanCell[]): void => {
-		const prefix = currentPrefix();
-		out.push(composeSurfaceSpans([...prefix, ...coalesceCells(slice)], baseBg, width));
+	const flush = (slice: readonly StyledSpan[]): void => {
+		const prefix = out.length === 0 ? prefixFirst : prefixRest;
+		out.push(composeSurfaceSpansWithPrefix(prefix, slice, baseBg, width));
 	};
 
-	for (const cell of cells) {
-		const bodyW = currentBodyW();
-		if (col > 0 && col + cell.w > bodyW) {
-			if (cell.text === " ") {
-				flush(current);
-				current = [];
-				col = 0;
-				breakIdx = -1;
-				breakCol = -1;
-				continue;
+	const pushPiece = (text: string, span: StyledSpan): void => {
+		if (!text) return;
+		const last = current[current.length - 1];
+		if (last && sameSpanStyle(last, span)) {
+			last.text += text;
+		} else {
+			current.push({ text, fg: span.fg, bg: span.bg, bold: span.bold, italic: span.italic, dim: span.dim });
+		}
+	};
+
+	const pushPieceTrackingSpaces = (text: string, span: StyledSpan, startCol: number): void => {
+		if (!text) return;
+		const last = current[current.length - 1];
+		let targetIdx: number;
+		let baseOff: number;
+		if (last && sameSpanStyle(last, span)) {
+			targetIdx = current.length - 1;
+			baseOff = last.text.length;
+			last.text += text;
+		} else {
+			targetIdx = current.length;
+			baseOff = 0;
+			current.push({ text, fg: span.fg, bg: span.bg, bold: span.bold, italic: span.italic, dim: span.dim });
+		}
+		const sp = text.lastIndexOf(" ");
+		if (sp !== -1) {
+			breakSpanIdx = targetIdx;
+			breakCharOff = baseOff + sp;
+			breakCol = startCol + sp;
+		}
+	};
+
+	const wrapBeforeUnit = (unitText: string, unitW: number, bodyW: number): boolean => {
+		if (col === 0 || col + unitW <= bodyW) return false;
+		if (unitText === " ") {
+			flush(current);
+			current = [];
+			col = 0;
+			breakSpanIdx = -1;
+			breakCharOff = -1;
+			breakCol = -1;
+			return true;
+		}
+		const useWordBreak = breakCol > 0 && breakCol >= Math.floor((bodyW + 1) / 2);
+		if (useWordBreak) {
+			const head: StyledSpan[] = current.slice(0, breakSpanIdx);
+			const splitSpan = current[breakSpanIdx]!;
+			if (breakCharOff > 0) {
+				head.push({
+					text: splitSpan.text.slice(0, breakCharOff),
+					fg: splitSpan.fg,
+					bg: splitSpan.bg,
+					bold: splitSpan.bold,
+					italic: splitSpan.italic,
+					dim: splitSpan.dim,
+				});
 			}
-			const useWordBreak = breakIdx > 0 && breakCol >= Math.floor((bodyW + 1) / 2);
-			if (useWordBreak) {
-				flush(current.slice(0, breakIdx));
-				let start = breakIdx;
-				while (start < current.length && current[start]!.text === " ") start += 1;
-				current = current.slice(start);
-				col = current.reduce((sum, c) => sum + c.w, 0);
-				breakIdx = -1;
-				breakCol = -1;
-				for (let i = 0; i < current.length; i += 1) {
-					if (current[i]!.text === " ") {
-						breakIdx = i;
-						breakCol = current.slice(0, i).reduce((sum, c) => sum + c.w, 0);
+			flush(head);
+
+			const nextCurrent: StyledSpan[] = [];
+			let skippingSpaces = true;
+			for (let si = breakSpanIdx; si < current.length; si += 1) {
+				const s = current[si]!;
+				let start = si === breakSpanIdx ? breakCharOff : 0;
+				if (skippingSpaces) {
+					while (start < s.text.length && s.text.charCodeAt(start) === 0x20) {
+						start += 1;
+					}
+					if (start < s.text.length) skippingSpaces = false;
+				}
+				if (start < s.text.length) {
+					nextCurrent.push({
+						text: start === 0 ? s.text : s.text.slice(start),
+						fg: s.fg,
+						bg: s.bg,
+						bold: s.bold,
+						italic: s.italic,
+						dim: s.dim,
+					});
+				}
+			}
+			current = nextCurrent;
+			col = 0;
+			breakSpanIdx = -1;
+			breakCharOff = -1;
+			breakCol = -1;
+			for (let si = 0; si < current.length; si += 1) {
+				const s = current[si]!;
+				if (isPrintableAscii(s.text)) {
+					const sp = s.text.lastIndexOf(" ");
+					if (sp !== -1) {
+						breakSpanIdx = si;
+						breakCharOff = sp;
+						breakCol = col + sp;
+					}
+					col += s.text.length;
+				} else {
+					let off = 0;
+					for (const { segment: g } of getGraphemeSegmenter().segment(s.text)) {
+						const gw = g.length === 1 && g.charCodeAt(0) >= 0x20 && g.charCodeAt(0) < 0x7f ? 1 : stringWidth(g);
+						if (g === " ") {
+							breakSpanIdx = si;
+							breakCharOff = off;
+							breakCol = col;
+						}
+						col += gw;
+						off += g.length;
 					}
 				}
-			} else {
-				flush(current);
-				current = [];
-				col = 0;
-				breakIdx = -1;
-				breakCol = -1;
 			}
+		} else {
+			flush(current);
+			current = [];
+			col = 0;
+			breakSpanIdx = -1;
+			breakCharOff = -1;
+			breakCol = -1;
 		}
-		if (cell.text === " ") {
-			breakIdx = current.length;
-			breakCol = col;
+		return false;
+	};
+
+	for (let sIdx = 0; sIdx < spans.length; sIdx += 1) {
+		const span = spans[sIdx]!;
+		const text = span.text;
+		if (!text) continue;
+
+		if (isPrintableAscii(text)) {
+			let pos = 0;
+			const len = text.length;
+			while (pos < len) {
+				const bodyW = Math.max(1, width - (out.length === 0 ? prefixFirstW : prefixRestW));
+				const rem = bodyW - col;
+				if (rem > 0) {
+					const take = Math.min(len - pos, rem);
+					const slice = pos === 0 && take === len ? text : text.slice(pos, pos + take);
+					pushPieceTrackingSpaces(slice, span, col);
+					col += take;
+					pos += take;
+					if (pos >= len) break;
+				}
+				// Next char overflows bodyW
+				const nextCh = text[pos]!;
+				pos += 1;
+				if (wrapBeforeUnit(nextCh, 1, bodyW)) {
+					continue;
+				}
+				if (nextCh === " ") {
+					pushPieceTrackingSpaces(" ", span, col);
+				} else {
+					pushPiece(nextCh, span);
+				}
+				col += 1;
+			}
+			continue;
 		}
-		current.push(cell);
-		col += cell.w;
+
+		for (const { segment: g } of getGraphemeSegmenter().segment(text)) {
+			const gw = g.length === 1 && g.charCodeAt(0) >= 0x20 && g.charCodeAt(0) < 0x7f ? 1 : stringWidth(g);
+			const bodyW = Math.max(1, width - (out.length === 0 ? prefixFirstW : prefixRestW));
+			if (wrapBeforeUnit(g, gw, bodyW)) {
+				continue;
+			}
+			if (g === " ") {
+				pushPieceTrackingSpaces(" ", span, col);
+			} else {
+				pushPiece(g, span);
+			}
+			col += gw;
+		}
 	}
 
 	if (current.length > 0 || out.length === 0) {
@@ -405,16 +609,29 @@ export function paintSurfaceBand(
 	const railText = rail ? `${paintFg(rail.char, rail.fg)}${rail.padRight ?? " "}` : "";
 	const railWidth = rail ? visibleWidth(railText) : 0;
 	const innerWidth = Math.max(0, width - railWidth);
-	const clipped = clipAnsi(line, innerWidth);
-	const vis = visibleWidth(clipped);
-	const pad = " ".repeat(Math.max(0, innerWidth - vis));
+	const rawVis = visibleWidth(line);
+	let clipped: string;
+	let vis: number;
+	if (rawVis <= innerWidth) {
+		clipped = line;
+		vis = rawVis;
+	} else {
+		const c = clipAnsiWithWidth(line, innerWidth);
+		clipped = c.text;
+		vis = c.width;
+	}
+	const pad = innerWidth > vis ? " ".repeat(innerWidth - vis) : "";
 	const body = `${railText}${clipped}${pad}`;
 	if (!bg) return body;
 	// Re-apply surface bg after full resets (`\x1b[0m`) or bg resets (`\x1b[49m`)
 	// while preserving foreground-only resets (`\x1b[39m`).
-	const stabilized = body
-		.replace(/\x1b\[0m/g, `${RESET}${bg}`)
-		.replace(/\x1b\[49m/g, bg);
+	let stabilized = body;
+	if (stabilized.includes("\x1b[0m")) {
+		stabilized = stabilized.replace(/\x1b\[0m/g, `${RESET}${bg}`);
+	}
+	if (stabilized.includes("\x1b[49m")) {
+		stabilized = stabilized.replace(/\x1b\[49m/g, bg);
+	}
 	return `${bg}${stabilized}${RESET}`;
 }
 
