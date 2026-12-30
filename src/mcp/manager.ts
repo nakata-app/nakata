@@ -21,8 +21,11 @@ import type {
 } from "./types.ts";
 
 /** Flatten MCP content blocks to a single string for the model. */
-function flattenContent(blocks: McpContentBlock[] | undefined): string {
-	if (!blocks || blocks.length === 0) return "";
+function flattenContent(blocks: McpContentBlock[] | string | undefined): string {
+	// MCP servers may return `content` as a plain string; guard against
+	// non-array values so strings are not iterated character-by-character.
+	if (typeof blocks === "string") return blocks;
+	if (!Array.isArray(blocks) || blocks.length === 0) return "";
 	const parts: string[] = [];
 	for (const b of blocks) {
 		if (typeof b.text === "string") parts.push(b.text);
@@ -38,7 +41,7 @@ function flattenPromptMessages(messages: McpPromptMessage[] | undefined): string
 	if (!messages || messages.length === 0) return "";
 	const parts: string[] = [];
 	for (const m of messages) {
-		const blocks = Array.isArray(m.content)
+		const blocks: McpContentBlock[] | string | undefined = Array.isArray(m.content)
 			? m.content
 			: m.content
 				? [m.content]
