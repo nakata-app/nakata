@@ -9,43 +9,36 @@ import {
 } from "@codemirror/state";
 import { changedLineSet } from "./changes.js";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { javascript } from "@codemirror/lang-javascript";
-import { json } from "@codemirror/lang-json";
-import { html } from "@codemirror/lang-html";
-import { css } from "@codemirror/lang-css";
-import { python } from "@codemirror/lang-python";
-import { markdown } from "@codemirror/lang-markdown";
-import { rust } from "@codemirror/lang-rust";
-import { yaml } from "@codemirror/lang-yaml";
-import { xml } from "@codemirror/lang-xml";
-import { StreamLanguage } from "@codemirror/language";
-import { toml } from "@codemirror/legacy-modes/mode/toml";
 
-const EXTENSIONS = {
-	".js": () => javascript(),
-	".jsx": () => javascript({ jsx: true }),
-	".ts": () => javascript({ typescript: true }),
-	".tsx": () => javascript({ jsx: true, typescript: true }),
-	".mjs": () => javascript(),
-	".cjs": () => javascript(),
-	".json": () => json(),
-	".html": () => html(),
-	".htm": () => html(),
-	".css": () => css(),
-	".py": () => python(),
-	".md": () => markdown(),
-	".rs": () => rust(),
-	".toml": () => StreamLanguage.define(toml),
-	".yaml": () => yaml(),
-	".yml": () => yaml(),
-	".xml": () => xml(),
-	".svg": () => xml(),
+const LANG_LOADERS = {
+	".js": () => import("@codemirror/lang-javascript").then((m) => m.javascript()),
+	".jsx": () => import("@codemirror/lang-javascript").then((m) => m.javascript({ jsx: true })),
+	".ts": () => import("@codemirror/lang-javascript").then((m) => m.javascript({ typescript: true })),
+	".tsx": () => import("@codemirror/lang-javascript").then((m) => m.javascript({ jsx: true, typescript: true })),
+	".mjs": () => import("@codemirror/lang-javascript").then((m) => m.javascript()),
+	".cjs": () => import("@codemirror/lang-javascript").then((m) => m.javascript()),
+	".json": () => import("@codemirror/lang-json").then((m) => m.json()),
+	".html": () => import("@codemirror/lang-html").then((m) => m.html()),
+	".htm": () => import("@codemirror/lang-html").then((m) => m.html()),
+	".css": () => import("@codemirror/lang-css").then((m) => m.css()),
+	".py": () => import("@codemirror/lang-python").then((m) => m.python()),
+	".md": () => import("@codemirror/lang-markdown").then((m) => m.markdown()),
+	".rs": () => import("@codemirror/lang-rust").then((m) => m.rust()),
+	".toml": () =>
+		Promise.all([
+			import("@codemirror/language"),
+			import("@codemirror/legacy-modes/mode/toml"),
+		]).then(([lang, mode]) => lang.StreamLanguage.define(mode.toml)),
+	".yaml": () => import("@codemirror/lang-yaml").then((m) => m.yaml()),
+	".yml": () => import("@codemirror/lang-yaml").then((m) => m.yaml()),
+	".xml": () => import("@codemirror/lang-xml").then((m) => m.xml()),
+	".svg": () => import("@codemirror/lang-xml").then((m) => m.xml()),
 };
 
-export function languageForPath(path) {
+export async function languageForPath(path) {
 	const lower = path.toLowerCase();
-	for (const [ext, factory] of Object.entries(EXTENSIONS)) {
-		if (lower.endsWith(ext)) return factory();
+	for (const [ext, loader] of Object.entries(LANG_LOADERS)) {
+		if (lower.endsWith(ext)) return loader();
 	}
 	return [];
 }
@@ -125,11 +118,13 @@ export function createEditor(parent, { onUserChange } = {}) {
 			}),
 		],
 	});
-	return { view, language };
+	return { view, language, langSeq: 0 };
 }
 
-export function setEditorLanguage(editor, path) {
-	const language = languageForPath(path);
+export async function setEditorLanguage(editor, path) {
+	const seq = ++editor.langSeq;
+	const language = await languageForPath(path);
+	if (editor.langSeq !== seq) return;
 	editor.view.dispatch({
 		effects: editor.language.reconfigure(language),
 	});

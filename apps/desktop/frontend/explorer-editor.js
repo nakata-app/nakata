@@ -5,7 +5,6 @@
 
 import { baseName, createExplorerState, setChildren, sortEntries, toggleDir } from "./explorer.js";
 import { createEditorState, reduceEditorEvent } from "./editor-state.js";
-import { createEditor, editorContent, setEditorDocument, setEditorLanguage } from "./editor.js";
 import { isOpenableUrl, renderMarkdown } from "./markdown.js";
 
 /** Determine preview rendering mode for a file path. */
@@ -69,6 +68,8 @@ export function setupExplorerEditor(deps) {
 	let explorer = createExplorerState(workspace.value.trim() || "~");
 	let editor = createEditorState();
 	let editorHandle = null;
+	let editorMod = null;
+	let editorModPromise = null;
 	const openContents = new Map();
 	const bufferContents = new Map();
 	let projectsLoaded = false;
@@ -396,12 +397,12 @@ export function setupExplorerEditor(deps) {
 	}
 
 	function applyEditor() {
-		if (!editorHandle) return;
+		if (!editorHandle || !editorMod) return;
 		const tab = editor.tabs.find((t) => t.path === editor.activePath);
 		if (!tab) return;
 		const saved = openContents.get(tab.path) ?? "";
-		setEditorDocument(editorHandle, bufferContents.get(tab.path) ?? saved, saved);
-		setEditorLanguage(editorHandle, tab.path);
+		editorMod.setEditorDocument(editorHandle, bufferContents.get(tab.path) ?? saved, saved);
+		void editorMod.setEditorLanguage(editorHandle, tab.path);
 	}
 
 	async function previewAgentFile(path) {
@@ -425,6 +426,7 @@ export function setupExplorerEditor(deps) {
 
 	async function openFile(path, name) {
 		const markdownRequest = document.documentElement.classList.contains("ui-signature") && /\.md$/i.test(path) ? ++previewRequest : null;
+		const editorReady = markdownRequest === null && !editorHandle ? ensureEditor() : null;
 		try {
 			const content = await invoke("read_file", { cwd: workspaceCwd(), path });
 			if (markdownRequest !== null && markdownRequest !== previewRequest) return;
@@ -433,6 +435,8 @@ export function setupExplorerEditor(deps) {
 				showRailTab("preview");
 				return;
 			}
+			if (editorReady) await editorReady;
+			else if (!editorHandle) await ensureEditor();
 			openContents.set(path, content);
 			editor = reduceEditorEvent(editor, { type: "open", path, name });
 			renderTabs();
@@ -483,9 +487,9 @@ export function setupExplorerEditor(deps) {
 	}
 
 	async function saveActive() {
-		if (!editor.activePath || !editorHandle) return;
+		if (!editor.activePath || !editorHandle || !editorMod) return;
 		const path = editor.activePath;
-		const content = editorContent(editorHandle);
+		const content = editorMod.editorContent(editorHandle);
 		try {
 			await invoke("write_file", { cwd: workspaceCwd(), path, content });
 			openContents.set(path, content);
@@ -510,8 +514,19 @@ export function setupExplorerEditor(deps) {
 		}
 	}
 
+	async function ensureEditor() {
+		if (editorHandle) return editorHandle;
+		editorModPromise ??= import("./editor.js");
+		const mod = await editorModPromise;
+		editorMod = mod;
+		if (!editorHandle) {
+			editorHandle = mod.createEditor(editorHost, { onUserChange: handleEditorEdit });
+		}
+		return editorHandle;
+	}
+
 	function initEditor() {
-		editorHandle = createEditor(editorHost, { onUserChange: handleEditorEdit });
+		void ensureEditor();
 	}
 
 	// ---- Wiring -----------------------------------------------------------

@@ -506,21 +506,34 @@ export function setupSessionsPanel(deps) {
 		renderSessionBulk();
 	}
 
+	let sessionsLoadInFlight = null;
+	let lastSessionsLoadedAt = 0;
+	const FOCUS_REFRESH_COOLDOWN_MS = 10_000;
+
 	async function loadSessions() {
-		const listFor = async (cwd, scope) => {
+		if (sessionsLoadInFlight) return sessionsLoadInFlight;
+		sessionsLoadInFlight = (async () => {
 			try {
-				const list = await invoke("list_sessions", { cwd });
-				return Array.isArray(list) ? list.map((session) => ({ ...session, scope })) : [];
-			} catch {
-				return [];
+				const listFor = async (cwd, scope) => {
+					try {
+						const list = await invoke("list_sessions", { cwd });
+						return Array.isArray(list) ? list.map((session) => ({ ...session, scope })) : [];
+					} catch {
+						return [];
+					}
+				};
+				const [work, chat] = await Promise.all([listFor(workspaceCwd(), "work"), listFor(chatDir, "chat")]);
+				const seen = new Set();
+				sessions = [...work, ...chat]
+					.filter((session) => !seen.has(session.id) && seen.add(session.id))
+					.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0));
+				lastSessionsLoadedAt = Date.now();
+				renderSessions();
+			} finally {
+				sessionsLoadInFlight = null;
 			}
-		};
-		const [work, chat] = await Promise.all([listFor(workspaceCwd(), "work"), listFor(chatDir, "chat")]);
-		const seen = new Set();
-		sessions = [...work, ...chat]
-			.filter((session) => !seen.has(session.id) && seen.add(session.id))
-			.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0));
-		renderSessions();
+		})();
+		return sessionsLoadInFlight;
 	}
 
 	// ---- Wiring -------------------------------------------------------------
@@ -557,7 +570,10 @@ export function setupSessionsPanel(deps) {
 	document.addEventListener("keydown", (event) => {
 		if (event.key === "Escape") closeSessionMenu();
 	});
-	window.addEventListener("focus", () => { void loadSessions(); });
+	window.addEventListener("focus", () => {
+		if (Date.now() - lastSessionsLoadedAt < FOCUS_REFRESH_COOLDOWN_MS) return;
+		void loadSessions();
+	});
 	sessionSearch?.addEventListener("input", () => {
 		sessionFilter = sessionSearch.value.trim();
 		renderSessions();

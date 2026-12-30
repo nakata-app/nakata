@@ -3,13 +3,22 @@
 // approvals.ts) so the page stays fast while polling; anything that needs
 // validation or launchd (plan, start, scheduler) goes through `nakata bot`.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use tauri::State;
 
 use crate::{bots_dir, resolve_executable, run_bot_cli, valid_bot_name, RunRegistry};
+
+#[cfg(unix)]
+mod sys {
+    extern "C" {
+        pub fn kill(pid: i32, sig: i32) -> i32;
+    }
+}
 
 /// `YYYYMMDD-HHMMSS-xxxx`, same rule as src/bots/runs.ts.
 fn valid_run_id(id: &str) -> bool {
@@ -38,12 +47,26 @@ fn approvals_dir() -> Result<PathBuf, String> {
 }
 
 fn pid_alive(pid: u64) -> bool {
-    pid > 0
-        && Command::new("kill")
+    if pid == 0 || pid > i32::MAX as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { sys::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM (1 on macOS/Linux) means the process exists under another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+    }
 }
 
 /// A "running" record whose process is gone crashed (or the Mac rebooted).
@@ -59,13 +82,48 @@ fn settle_run(mut run: serde_json::Value) -> serde_json::Value {
     run
 }
 
-fn read_json(path: &std::path::Path) -> Option<serde_json::Value> {
+fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Newest first.
-#[tauri::command]
-pub fn bot_runs(name: String, limit: Option<usize>) -> Result<Vec<serde_json::Value>, String> {
+fn modified_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct CachedApproval {
+    modified_ns: u128,
+    len: u64,
+    has_decision: bool,
+    decision_modified_ns: u128,
+    settled: bool,
+    bot: String,
+    run_id: String,
+    expires_at: String,
+    value: Option<serde_json::Value>,
+}
+
+static APPROVAL_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedApproval>>>> = OnceLock::new();
+
+fn approval_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CachedApproval>>> {
+    APPROVAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    let end = bytes[start..]
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| start + i + 1)
+        .unwrap_or(start);
+    &bytes[start..end]
+}
+
+fn bot_runs_sync(name: String, limit: Option<usize>) -> Result<Vec<serde_json::Value>, String> {
     let dir = runs_dir(&name)?;
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(Vec::new());
@@ -85,56 +143,217 @@ pub fn bot_runs(name: String, limit: Option<usize>) -> Result<Vec<serde_json::Va
         .collect())
 }
 
-fn read_approvals(filter: impl Fn(&serde_json::Value) -> bool) -> Result<Vec<serde_json::Value>, String> {
+/// Newest first.
+#[tauri::command]
+pub async fn bot_runs(name: String, limit: Option<usize>) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || bot_runs_sync(name, limit))
+        .await
+        .map_err(|e| format!("Bot runs task failed: {e}"))?
+}
+
+fn query_approvals(
+    all: bool,
+    bot_filter: Option<&str>,
+    run_id_filter: Option<&str>,
+    id_filter: Option<&str>,
+) -> Result<Vec<serde_json::Value>, String> {
     let dir = approvals_dir()?;
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(Vec::new());
     };
-    let now = crate::now_iso();
-    let mut out: Vec<serde_json::Value> = Vec::new();
+
+    let mut json_entries: Vec<(String, PathBuf, u128, u64)> = Vec::new();
+    let mut decisions: HashMap<String, (PathBuf, u128)> = HashMap::new();
+
     for entry in entries.flatten() {
-        let file = entry.file_name().to_string_lossy().to_string();
-        let Some(id) = file.strip_suffix(".json") else { continue };
-        if !valid_approval_id(id) {
-            continue;
-        }
-        let Some(mut a) = read_json(&entry.path()) else { continue };
-        // A decision the waiting run has not consumed yet already settles it.
-        if a.get("status").and_then(|s| s.as_str()) == Some("pending") {
-            if let Some(d) = read_json(&dir.join(format!("{id}.decision"))) {
-                let approved = d.get("decision").and_then(|x| x.as_str()) == Some("approve");
-                a["status"] = serde_json::json!(if approved { "approved" } else { "denied" });
-                a["decidedAt"] = d.get("at").cloned().unwrap_or_default();
-            } else if a.get("expiresAt").and_then(|x| x.as_str()).is_some_and(|e| e < now.as_str()) {
-                a["status"] = serde_json::json!("expired");
+        let name = entry.file_name();
+        let Some(file) = name.to_str() else { continue };
+        if let Some(id) = file.strip_suffix(".json") {
+            if !valid_approval_id(id) {
+                continue;
+            }
+            if let Some(target_id) = id_filter {
+                if id != target_id {
+                    continue;
+                }
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            json_entries.push((id.to_string(), entry.path(), modified_nanos(&meta), meta.len()));
+        } else if let Some(id) = file.strip_suffix(".decision") {
+            if valid_approval_id(id) {
+                let dec_ns = entry.metadata().map(|m| modified_nanos(&m)).unwrap_or(0);
+                decisions.insert(id.to_string(), (entry.path(), dec_ns));
             }
         }
-        if filter(&a) {
+    }
+
+    let now = crate::now_iso();
+    let need_full_value = all || run_id_filter.is_some() || id_filter.is_some();
+    let mut cache_updates: Vec<(PathBuf, Arc<CachedApproval>)> = Vec::new();
+    let mut misses: Vec<(String, PathBuf, u128, u64, bool, u128, Option<PathBuf>)> = Vec::new();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+
+    {
+        let guard = approval_cache().lock().unwrap();
+        for (id, path, mod_ns, len) in json_entries {
+            let decision_info = decisions.get(&id);
+            let has_decision = decision_info.is_some();
+            let decision_mod_ns = decision_info.map(|(_, ns)| *ns).unwrap_or(0);
+
+            if let Some(cached) = guard.get(&path) {
+                if cached.modified_ns == mod_ns
+                    && cached.len == len
+                    && cached.has_decision == has_decision
+                    && cached.decision_modified_ns == decision_mod_ns
+                {
+                    let expired = !cached.settled
+                        && !cached.expires_at.is_empty()
+                        && cached.expires_at.as_str() < now.as_str();
+                    let is_pending = !cached.settled && !expired;
+                    if !all && !is_pending {
+                        continue;
+                    }
+                    if let Some(b) = bot_filter {
+                        if !cached.bot.is_empty() && cached.bot != b {
+                            continue;
+                        }
+                    }
+                    if let Some(r) = run_id_filter {
+                        if !cached.run_id.is_empty() && cached.run_id != r {
+                            continue;
+                        }
+                    }
+                    if let Some(ref base_val) = cached.value {
+                        let mut val = base_val.clone();
+                        if expired && val.get("status").and_then(|s| s.as_str()) == Some("pending") {
+                            val["status"] = serde_json::json!("expired");
+                        }
+                        let bot_ok = bot_filter.is_none_or(|b| val.get("bot").and_then(|x| x.as_str()) == Some(b));
+                        let run_ok = run_id_filter.is_none_or(|r| val.get("runId").and_then(|x| x.as_str()) == Some(r));
+                        let status_ok = all || val.get("status").and_then(|s| s.as_str()) == Some("pending");
+                        if bot_ok && run_ok && status_ok {
+                            out.push(val);
+                        }
+                        continue;
+                    }
+                }
+            }
+            misses.push((
+                id,
+                path,
+                mod_ns,
+                len,
+                has_decision,
+                decision_mod_ns,
+                decision_info.map(|(p, _)| p.clone()),
+            ));
+        }
+    }
+
+    for (_id, path, mod_ns, len, has_decision, decision_mod_ns, dec_path_opt) in misses {
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        // Fast pre-filter for settled approvals when polling pending-only or a specific runId:
+        // avoids full serde_json DOM allocation across thousands of historical files.
+        if let Some(rid) = run_id_filter {
+            if !raw.contains(rid) && !raw.contains("\\u") {
+                continue;
+            }
+        }
+        if !need_full_value && !has_decision && !raw.contains("pending") && !raw.contains("\\u") {
+            cache_updates.push((
+                path,
+                Arc::new(CachedApproval {
+                    modified_ns: mod_ns,
+                    len,
+                    has_decision: false,
+                    decision_modified_ns: 0,
+                    settled: true,
+                    bot: String::new(),
+                    run_id: String::new(),
+                    expires_at: String::new(),
+                    value: None,
+                }),
+            ));
+            continue;
+        }
+
+        let Ok(mut a) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let mut settled = a.get("status").and_then(|s| s.as_str()) != Some("pending");
+        if !settled {
+            if let Some(ref dec_path) = dec_path_opt {
+                if let Some(d) = read_json(dec_path) {
+                    let approved = d.get("decision").and_then(|x| x.as_str()) == Some("approve");
+                    a["status"] = serde_json::json!(if approved { "approved" } else { "denied" });
+                    a["decidedAt"] = d.get("at").cloned().unwrap_or_default();
+                    settled = true;
+                }
+            }
+        }
+
+        let bot = a.get("bot").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let run_id = a.get("runId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let expires_at = a.get("expiresAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+        cache_updates.push((
+            path,
+            Arc::new(CachedApproval {
+                modified_ns: mod_ns,
+                len,
+                has_decision,
+                decision_modified_ns: decision_mod_ns,
+                settled,
+                bot: bot.clone(),
+                run_id: run_id.clone(),
+                expires_at: expires_at.clone(),
+                value: Some(a.clone()),
+            }),
+        ));
+
+        if !settled && !expires_at.is_empty() && expires_at.as_str() < now.as_str() {
+            a["status"] = serde_json::json!("expired");
+        }
+        let status_ok = all || a.get("status").and_then(|s| s.as_str()) == Some("pending");
+        let bot_ok = bot_filter.is_none_or(|b| bot == b);
+        let run_ok = run_id_filter.is_none_or(|r| run_id == r);
+        if status_ok && bot_ok && run_ok {
             out.push(a);
         }
     }
+
+    if !cache_updates.is_empty() {
+        let mut guard = approval_cache().lock().unwrap();
+        if guard.len() > 8192 {
+            guard.clear();
+        }
+        for (k, v) in cache_updates {
+            guard.insert(k, v);
+        }
+    }
+
     out.sort_by(|x, y| {
-        let k = |v: &serde_json::Value| v.get("createdAt").and_then(|c| c.as_str()).unwrap_or("").to_string();
-        k(y).cmp(&k(x))
+        let kx = x.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
+        let ky = y.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
+        ky.cmp(kx)
     });
     Ok(out)
 }
 
-/// The approval queue: pending only, or the recent history with `all`.
-#[tauri::command]
-pub fn bot_approvals(all: Option<bool>, bot: Option<String>) -> Result<Vec<serde_json::Value>, String> {
+fn bot_approvals_sync(all: Option<bool>, bot: Option<String>) -> Result<Vec<serde_json::Value>, String> {
     let all = all.unwrap_or(false);
-    let mut list = read_approvals(|a| {
-        (all || a.get("status").and_then(|s| s.as_str()) == Some("pending"))
-            && bot.as_deref().is_none_or(|b| a.get("bot").and_then(|x| x.as_str()) == Some(b))
-    })?;
+    let mut list = query_approvals(all, bot.as_deref(), None, None)?;
     list.truncate(100);
     Ok(list)
 }
 
-/// Approve or deny one queued call. First decision wins (create_new).
+/// The approval queue: pending only, or the recent history with `all`.
 #[tauri::command]
-pub fn bot_decide(id: String, decision: String, note: Option<String>) -> Result<(), String> {
+pub async fn bot_approvals(all: Option<bool>, bot: Option<String>) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || bot_approvals_sync(all, bot))
+        .await
+        .map_err(|e| format!("Bot approvals task failed: {e}"))?
+}
+
+fn bot_decide_sync(id: String, decision: String, note: Option<String>) -> Result<(), String> {
     if !valid_approval_id(&id) {
         return Err(format!("Invalid approval id: {id}"));
     }
@@ -142,7 +361,7 @@ pub fn bot_decide(id: String, decision: String, note: Option<String>) -> Result<
         return Err("decision must be approve or deny".into());
     }
     let dir = approvals_dir()?;
-    let pending = read_approvals(|a| a.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))?;
+    let pending = query_approvals(true, None, None, Some(id.as_str()))?;
     match pending.first().and_then(|a| a.get("status")).and_then(|s| s.as_str()) {
         Some("pending") => {}
         Some(other) => return Err(format!("Already {other}.")),
@@ -157,31 +376,144 @@ pub fn bot_decide(id: String, decision: String, note: Option<String>) -> Result<
     file.write_all(format!("{body}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
-/// One run with its raw events from line `from` and its approvals, for the live view.
+/// Approve or deny one queued call. First decision wins (create_new).
 #[tauri::command]
-pub fn bot_run_detail(name: String, id: String, from: Option<usize>) -> Result<serde_json::Value, String> {
+pub async fn bot_decide(id: String, decision: String, note: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || bot_decide_sync(id, decision, note))
+        .await
+        .map_err(|e| format!("Bot decide task failed: {e}"))?
+}
+
+fn bot_run_detail_sync(
+    name: String,
+    id: String,
+    from: Option<usize>,
+    offset: Option<u64>,
+) -> Result<serde_json::Value, String> {
     if !valid_run_id(&id) {
         return Err(format!("Invalid run id: {id}"));
     }
     let dir = runs_dir(&name)?;
     let record = read_json(&dir.join(format!("{id}.json"))).map(settle_run).ok_or("No such run.")?;
     let from = from.unwrap_or(0);
-    let text = std::fs::read_to_string(dir.join(format!("{id}.events.jsonl"))).unwrap_or_default();
-    let events: Vec<serde_json::Value> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .skip(from)
-        .take(500)
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+
+    let events_path = dir.join(format!("{id}.events.jsonl"));
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let mut next_offset: u64 = 0;
+    let mut truncated = false;
+
+    if let Ok(mut file) = std::fs::File::open(&events_path) {
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if let Some(req_off) = offset {
+            let mut start_off = req_off;
+            if start_off > file_len {
+                start_off = 0;
+                truncated = true;
+            }
+            if file.seek(SeekFrom::Start(start_off)).is_ok() {
+                let mut reader = BufReader::new(file);
+                let mut pos = start_off;
+                let mut line_buf = Vec::with_capacity(512);
+                while events.len() < 500 {
+                    line_buf.clear();
+                    let n = reader.read_until(b'\n', &mut line_buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let ends_newline = line_buf.ends_with(&[b'\n']);
+                    let trimmed = trim_ascii_whitespace(&line_buf);
+                    if trimmed.is_empty() {
+                        if ends_newline {
+                            pos += n as u64;
+                            continue;
+                        }
+                        break;
+                    }
+                    match serde_json::from_slice::<serde_json::Value>(trimmed) {
+                        Ok(v) => {
+                            events.push(v);
+                            pos += n as u64;
+                        }
+                        Err(_) => {
+                            if ends_newline {
+                                pos += n as u64;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                next_offset = pos;
+            }
+        } else {
+            let mut reader = BufReader::new(file);
+            let mut pos = 0u64;
+            let mut seen = 0usize;
+            let mut line_buf = Vec::with_capacity(512);
+            while events.len() < 500 {
+                line_buf.clear();
+                let n = reader.read_until(b'\n', &mut line_buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let ends_newline = line_buf.ends_with(&[b'\n']);
+                let trimmed = trim_ascii_whitespace(&line_buf);
+                if trimmed.is_empty() {
+                    if ends_newline {
+                        pos += n as u64;
+                        continue;
+                    }
+                    break;
+                }
+                if seen < from {
+                    seen += 1;
+                    pos += n as u64;
+                    continue;
+                }
+                match serde_json::from_slice::<serde_json::Value>(trimmed) {
+                    Ok(v) => {
+                        events.push(v);
+                        pos += n as u64;
+                    }
+                    Err(_) => {
+                        if ends_newline {
+                            pos += n as u64;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            next_offset = pos;
+        }
+    }
+
     let next = from + events.len();
-    let approvals = read_approvals(|a| a.get("runId").and_then(|x| x.as_str()) == Some(id.as_str()))?;
-    Ok(serde_json::json!({ "record": record, "events": events, "next": next, "approvals": approvals }))
+    let approvals = query_approvals(true, None, Some(id.as_str()), None)?;
+    Ok(serde_json::json!({
+        "record": record,
+        "events": events,
+        "next": next,
+        "offset": next_offset,
+        "truncated": truncated,
+        "approvals": approvals
+    }))
 }
 
-/// Stop a live run: the `nakata bot run` process forwards it to the agent's group.
+/// One run with its raw events from line `from` (or byte `offset`) and its approvals, for the live view.
 #[tauri::command]
-pub fn bot_run_stop(name: String, id: String) -> Result<(), String> {
+pub async fn bot_run_detail(
+    name: String,
+    id: String,
+    from: Option<usize>,
+    offset: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || bot_run_detail_sync(name, id, from, offset))
+        .await
+        .map_err(|e| format!("Bot run detail task failed: {e}"))?
+}
+
+fn bot_run_stop_sync(name: String, id: String) -> Result<(), String> {
     if !valid_run_id(&id) {
         return Err(format!("Invalid run id: {id}"));
     }
@@ -189,15 +521,38 @@ pub fn bot_run_stop(name: String, id: String) -> Result<(), String> {
     if record.get("status").and_then(|s| s.as_str()) != Some("running") {
         return Err("That run is not running.".into());
     }
-    let pid = record.get("pid").and_then(|p| p.as_u64()).filter(|p| *p > 1).ok_or("The run has no process.")?;
-    let ok = Command::new("kill").args(["-TERM", &pid.to_string()]).status().is_ok_and(|s| s.success());
-    if ok { Ok(()) } else { Err("Could not stop the run (it may have just finished).".into()) }
+    let pid = record
+        .get("pid")
+        .and_then(|p| p.as_u64())
+        .filter(|p| *p > 1 && *p <= i32::MAX as u64)
+        .ok_or("The run has no process.")?;
+    #[cfg(unix)]
+    let ok = unsafe { sys::kill(pid as i32, 15) } == 0;
+    #[cfg(not(unix))]
+    let ok = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        Ok(())
+    } else {
+        Err("Could not stop the run (it may have just finished).".into())
+    }
+}
+
+/// Stop a live run: the `nakata bot run` process forwards it to the agent's group.
+#[tauri::command]
+pub async fn bot_run_stop(name: String, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || bot_run_stop_sync(name, id))
+        .await
+        .map_err(|e| format!("Bot run stop task failed: {e}"))?
 }
 
 fn cli(state: &State<'_, RunRegistry>, args: Vec<String>) -> impl FnOnce() -> Result<String, String> {
     let executable = resolve_executable(state);
-    let shell_env = state.shell_env();
+    let shell_env_cell = state.shell_env_cell();
     move || {
+        let shell_env = RunRegistry::resolve_shell_env(&shell_env_cell);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_bot_cli(&executable, &shell_env, &refs)
     }
@@ -271,7 +626,7 @@ mod tests {
         let home = std::env::var("NAKATA_BOTS_FIXTURE_HOME").expect("NAKATA_BOTS_FIXTURE_HOME");
         let bot = std::env::var("NAKATA_BOTS_FIXTURE_BOT").expect("NAKATA_BOTS_FIXTURE_BOT");
         std::env::set_var("HOME", &home);
-        let runs = bot_runs(bot.clone(), Some(50)).unwrap();
+        let runs = bot_runs_sync(bot.clone(), Some(50)).unwrap();
         assert!(!runs.is_empty(), "no runs for {bot}");
         let ids: Vec<&str> = runs.iter().filter_map(|r| r["id"].as_str()).collect();
         let mut sorted = ids.clone();
@@ -279,13 +634,13 @@ mod tests {
         assert_eq!(ids, sorted, "newest first");
         for run in &runs {
             assert!(run["status"].is_string() && run["tools"].is_array() && run["files"].is_array(), "{run}");
-            let detail = bot_run_detail(bot.clone(), run["id"].as_str().unwrap().into(), Some(0)).unwrap();
+            let detail = bot_run_detail_sync(bot.clone(), run["id"].as_str().unwrap().into(), Some(0), None).unwrap();
             assert_eq!(detail["record"]["id"], run["id"]);
             assert_eq!(detail["next"].as_u64().unwrap() as usize, detail["events"].as_array().unwrap().len());
         }
-        let all = bot_approvals(Some(true), Some(bot.clone())).unwrap();
+        let all = bot_approvals_sync(Some(true), Some(bot.clone())).unwrap();
         assert!(all.iter().all(|a| a["bot"] == bot.as_str()));
-        let pending = bot_approvals(None, None).unwrap();
+        let pending = bot_approvals_sync(None, None).unwrap();
         assert!(pending.iter().all(|a| a["status"] == "pending"));
         eprintln!("runs={} approvals={} pending={}", runs.len(), all.len(), pending.len());
         let statuses: Vec<String> = all.iter().map(|a| a["status"].as_str().unwrap_or("").to_string()).collect();
@@ -310,5 +665,59 @@ mod tests {
         assert_eq!(alive["status"], "running");
         let done = settle_run(serde_json::json!({ "status": "ok", "pid": 1 }));
         assert_eq!(done["status"], "ok");
+    }
+
+    #[test]
+    fn pid_alive_rejects_zero_and_overflow_pids() {
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(u64::MAX));
+        assert!(!pid_alive((i32::MAX as u64) + 1));
+        assert!(pid_alive(std::process::id() as u64));
+    }
+
+    #[test]
+    fn byte_offset_tail_handles_append_partial_line_and_truncation() {
+        let tmp = std::env::temp_dir().join(format!("test-bot-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let run_id = "20261230-050000-tail";
+        let runs_dir = tmp.join(".nakata/bots/runs/testbot");
+        let appr_dir = tmp.join(".nakata/bots/approvals");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::create_dir_all(&appr_dir).unwrap();
+        std::fs::write(
+            runs_dir.join(format!("{run_id}.json")),
+            format!(r#"{{"id":"{run_id}","status":"running","pid":{}}}"#, std::process::id()),
+        ).unwrap();
+        let events_path = runs_dir.join(format!("{run_id}.events.jsonl"));
+        std::fs::write(&events_path, "{\"type\":\"text\",\"content\":\"one\"}\n{\"type\":\"text\",").unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &tmp);
+
+        let d1 = bot_run_detail_sync("testbot".into(), run_id.into(), Some(0), Some(0)).unwrap();
+        assert_eq!(d1["events"].as_array().unwrap().len(), 1);
+        assert_eq!(d1["events"][0]["content"], "one");
+        assert_eq!(d1["truncated"], false);
+        let off1 = d1["offset"].as_u64().unwrap();
+
+        // Complete the partial second line and add a third.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&events_path).unwrap();
+        f.write_all(b"\"content\":\"two\"}\n{\"type\":\"text\",\"content\":\"three\"}\n").unwrap();
+        let d2 = bot_run_detail_sync("testbot".into(), run_id.into(), Some(1), Some(off1)).unwrap();
+        assert_eq!(d2["events"].as_array().unwrap().len(), 2);
+        assert_eq!(d2["events"][0]["content"], "two");
+        assert_eq!(d2["events"][1]["content"], "three");
+        assert_eq!(d2["truncated"], false);
+        let off2 = d2["offset"].as_u64().unwrap();
+
+        // Truncate/rotate file to smaller than off2 -> resets to 0 and sets truncated=true.
+        std::fs::write(&events_path, "{\"type\":\"text\",\"content\":\"rotated\"}\n").unwrap();
+        let d3 = bot_run_detail_sync("testbot".into(), run_id.into(), Some(3), Some(off2)).unwrap();
+        assert_eq!(d3["truncated"], true);
+        assert_eq!(d3["events"].as_array().unwrap().len(), 1);
+        assert_eq!(d3["events"][0]["content"], "rotated");
+
+        if let Some(h) = prev_home { std::env::set_var("HOME", h); }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

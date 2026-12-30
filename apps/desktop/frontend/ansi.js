@@ -14,6 +14,8 @@
 //
 // Everything else is HTML-escaped as text. The parser is stateful across
 // chunks: an escape split by a stream boundary is held until it completes.
+// Lines cache their rendered HTML individually and track dirty rows so
+// streaming appends and progress `\r` updates patch only changed lines.
 
 const XTERM16 = [
 	"#000000",
@@ -70,7 +72,30 @@ function styleKey(st) {
 	}${st.underline ? 1 : 0}${st.strike ? 1 : 0}${st.reverse ? 1 : 0}`;
 }
 
+function styleOpenTag(st) {
+	let fg = st.fg;
+	let bg = st.bg;
+	if (st.reverse) {
+		const t = fg;
+		fg = bg;
+		bg = t;
+	}
+	const css = [];
+	if (fg) css.push(`color:${fg}`);
+	if (bg) css.push(`background:${bg}`);
+	if (st.bold) css.push("font-weight:700");
+	if (st.italic) css.push("font-style:italic");
+	if (st.dim) css.push("opacity:0.6");
+	const deco = [];
+	if (st.underline) deco.push("underline");
+	if (st.strike) deco.push("line-through");
+	if (deco.length) css.push(`text-decoration:${deco.join(" ")}`);
+	return css.length === 0 ? "" : `<span style="${css.join(";")}">`;
+}
+
+const HTML_META_RE = /[&<>"']/;
 function escapeHtml(s) {
+	if (!HTML_META_RE.test(s)) return s;
 	return s
 		.replaceAll("&", "&amp;")
 		.replaceAll("<", "&lt;")
@@ -79,45 +104,91 @@ function escapeHtml(s) {
 		.replaceAll("'", "&#39;");
 }
 
+function setLineSpanContent(span, prefix, lineHtml) {
+	if (lineHtml.indexOf("<") === -1 && lineHtml.indexOf("&") === -1) {
+		span.textContent = prefix + lineHtml;
+	} else {
+		span.innerHTML = prefix + lineHtml;
+	}
+}
+
 /**
  * Create a streaming ANSI terminal buffer.
  *
  * @param {{ maxLines?: number }} [opts] maxLines caps the scrollback (oldest
  *   lines are dropped); default 5000.
- * @returns {{ push(chunk: string): void, clear(): void, readonly html: string,
- *            readonly text: string }}
+ * @returns {{ push(chunk: string): void, clear(): void,
+ *            syncDom(container: HTMLElement): void,
+ *            readonly html: string, readonly text: string }}
  */
 export function createAnsiTerminal(opts = {}) {
 	const maxLines = opts.maxLines ?? 5000;
 	const lines = []; // Array<Array<{ ch: string, s: number }>>, s = style id
-	const styles = [defaultStyle()]; // id -> style (id 0 = default)
+	const lineCache = []; // Array<string | null>, cached rendered HTML per line
+	const styleOpens = [""]; // id -> `<span style="...">` or ""
 	const styleIds = new Map([["-|-|00000000", 0]]);
 	let row = 0;
 	let col = 0;
 	let style = defaultStyle();
+	let activeStyleId = 0;
 	let pending = ""; // partial escape sequence awaiting more bytes
 	let saved = null; // ESC 7 save point
 
+	let cachedHtml = null;
+	let dirtyRows = new Set();
+	let domTrimmed = 0;
+	let domReset = false;
+	let domSynced = false;
+
 	function styleId() {
+		if (activeStyleId !== -1) return activeStyleId;
 		const key = styleKey(style);
 		let id = styleIds.get(key);
 		if (id === undefined) {
-			id = styles.length;
+			id = styleOpens.length;
 			styleIds.set(key, id);
-			styles.push({ ...style });
+			styleOpens.push(styleOpenTag(style));
 		}
+		activeStyleId = id;
 		return id;
 	}
 
+	function markDirty(r) {
+		if (r < lineCache.length) lineCache[r] = null;
+		dirtyRows.add(r);
+		cachedHtml = null;
+	}
+
 	function ensureLine(r) {
-		while (lines.length <= r) lines.push([]);
+		while (lines.length <= r) {
+			lines.push([]);
+			lineCache.push("");
+			dirtyRows.add(lines.length - 1);
+			cachedHtml = null;
+		}
 	}
 
 	function trimScrollback() {
 		if (lines.length <= maxLines) return;
 		const removed = lines.length - maxLines;
 		lines.splice(0, removed);
+		lineCache.splice(0, removed);
 		row = Math.max(0, row - removed);
+		cachedHtml = null;
+		if (domSynced && !domReset) {
+			domTrimmed += removed;
+			if (domTrimmed >= maxLines) {
+				domReset = true;
+				domTrimmed = 0;
+				dirtyRows.clear();
+			} else if (dirtyRows.size > 0) {
+				const shifted = new Set();
+				for (const idx of dirtyRows) {
+					if (idx >= removed) shifted.add(idx - removed);
+				}
+				dirtyRows = shifted;
+			}
+		}
 	}
 
 	function put(ch) {
@@ -130,6 +201,7 @@ export function createAnsiTerminal(opts = {}) {
 		if (col < line.length) line[col] = { ch, s: sid };
 		else line.push({ ch, s: sid });
 		col++;
+		markDirty(row);
 	}
 
 	function eraseLine(mode) {
@@ -142,13 +214,19 @@ export function createAnsiTerminal(opts = {}) {
 		} else {
 			line.length = Math.min(line.length, col);
 		}
+		markDirty(row);
 	}
 
 	function eraseDisplay(mode) {
 		if (mode === 2) {
 			lines.length = 0;
+			lineCache.length = 0;
 			row = 0;
 			col = 0;
+			cachedHtml = null;
+			dirtyRows.clear();
+			domTrimmed = 0;
+			domReset = true;
 			return;
 		}
 		ensureLine(row);
@@ -156,20 +234,30 @@ export function createAnsiTerminal(opts = {}) {
 			// Cursor to end of screen: truncate the current line, drop the rest.
 			lines[row].length = Math.min(lines[row].length, col);
 			lines.length = row + 1;
+			lineCache.length = row + 1;
+			markDirty(row);
+			if (dirtyRows.size > 0) {
+				for (const idx of [...dirtyRows]) {
+					if (idx > row) dirtyRows.delete(idx);
+				}
+			}
 		} else if (mode === 1) {
 			// Start of screen to cursor: blank everything up to and including
 			// the cursor column on the current line.
 			for (let r = 0; r < row; r++) {
 				for (let i = 0; i < lines[r].length; i++) lines[r][i] = { ch: " ", s: 0 };
+				markDirty(r);
 			}
 			const line = lines[row];
 			for (let i = 0; i <= col && i < line.length; i++) line[i] = { ch: " ", s: 0 };
+			markDirty(row);
 		}
 		// mode 3 (clear scrollback) has no meaning here — ignored.
 	}
 
 	function resetStyle() {
 		style = defaultStyle();
+		activeStyleId = 0;
 	}
 
 	function extColor(params, i) {
@@ -228,6 +316,7 @@ export function createAnsiTerminal(opts = {}) {
 			else if (p >= 100 && p <= 107) style.bg = XTERM16[p - 100 + 8];
 			// 5/6 (blink), 8 (conceal), 25/28 (off) have no CSS mapping: ignored.
 		}
+		activeStyleId = -1;
 	}
 
 	function handleCsi(seq) {
@@ -387,48 +476,99 @@ export function createAnsiTerminal(opts = {}) {
 
 	function renderLine(line) {
 		if (line.length === 0) return "";
-		const out = [];
+		let out = "";
 		let i = 0;
 		while (i < line.length) {
 			const sid = line[i].s;
+			let run = line[i].ch;
 			let j = i + 1;
-			while (j < line.length && line[j].s === sid) j++;
-			out.push(spanHtml(styles[sid], line.slice(i, j).map((cell) => cell.ch).join("")));
+			while (j < line.length && line[j].s === sid) {
+				run += line[j].ch;
+				j++;
+			}
+			const esc = escapeHtml(run);
+			const open = styleOpens[sid];
+			out += open ? `${open}${esc}</span>` : esc;
 			i = j;
 		}
-		return out.join("");
+		return out;
 	}
 
-	function spanHtml(st, text) {
-		const esc = escapeHtml(text);
-		let fg = st.fg;
-		let bg = st.bg;
-		if (st.reverse) {
-			const t = fg;
-			fg = bg;
-			bg = t;
+	function getLineHtml(r) {
+		let lh = lineCache[r];
+		if (lh === null || lh === undefined) {
+			lh = renderLine(lines[r]);
+			lineCache[r] = lh;
 		}
-		const css = [];
-		if (fg) css.push(`color:${fg}`);
-		if (bg) css.push(`background:${bg}`);
-		if (st.bold) css.push("font-weight:700");
-		if (st.italic) css.push("font-style:italic");
-		if (st.dim) css.push("opacity:0.6");
-		const deco = [];
-		if (st.underline) deco.push("underline");
-		if (st.strike) deco.push("line-through");
-		if (deco.length) css.push(`text-decoration:${deco.join(" ")}`);
-		if (css.length === 0) return esc;
-		return `<span style="${css.join(";")}">${esc}</span>`;
+		return lh;
 	}
 
 	function render() {
-		const parts = [];
+		if (cachedHtml !== null) return cachedHtml;
 		for (let r = 0; r < lines.length; r++) {
-			if (r > 0) parts.push("\n");
-			parts.push(renderLine(lines[r]));
+			if (lineCache[r] === null) lineCache[r] = renderLine(lines[r]);
 		}
-		return parts.join("");
+		cachedHtml = lineCache.join("\n");
+		return cachedHtml;
+	}
+
+	/** Incrementally patch a `<pre>` DOM container so only dirty/appended/trimmed
+	 *  lines are touched instead of rebuilding the entire 5,000-line innerHTML. */
+	function syncDom(container) {
+		if (!container) return;
+		if (!domSynced || domReset || (container.childNodes.length === 0 && lines.length > 0)) {
+			if (lines.length === 0) {
+				container.innerHTML = "";
+			} else {
+				const parts = new Array(lines.length);
+				for (let r = 0; r < lines.length; r++) {
+					parts[r] = `<span class="term-line">${r > 0 ? "\n" : ""}${getLineHtml(r)}</span>`;
+				}
+				container.innerHTML = parts.join("");
+			}
+			domReset = false;
+			domTrimmed = 0;
+			dirtyRows.clear();
+			domSynced = true;
+			return;
+		}
+
+		if (domTrimmed > 0) {
+			for (let i = 0; i < domTrimmed && container.firstChild; i++) {
+				container.firstChild.remove();
+			}
+			domTrimmed = 0;
+			if (lines.length > 0) dirtyRows.add(0);
+		}
+
+		while (container.childNodes.length > lines.length && container.lastChild) {
+			container.lastChild.remove();
+		}
+
+		const existingCount = container.childNodes.length;
+		if (dirtyRows.size > 0) {
+			for (const r of dirtyRows) {
+				if (r < existingCount) {
+					const node = container.childNodes[r];
+					setLineSpanContent(node, r > 0 ? "\n" : "", getLineHtml(r));
+				}
+			}
+		}
+
+		if (lines.length > existingCount) {
+			const doc = container.ownerDocument;
+			const frag = doc.createDocumentFragment();
+			for (let r = existingCount; r < lines.length; r++) {
+				const span = doc.createElement("span");
+				span.className = "term-line";
+				setLineSpanContent(span, r > 0 ? "\n" : "", getLineHtml(r));
+				frag.appendChild(span);
+			}
+			container.appendChild(frag);
+		}
+
+		dirtyRows.clear();
+		domSynced = true;
 	}
 
 	function text() {
@@ -437,16 +577,23 @@ export function createAnsiTerminal(opts = {}) {
 
 	function clear() {
 		lines.length = 0;
+		lineCache.length = 0;
 		row = 0;
 		col = 0;
 		style = defaultStyle();
+		activeStyleId = 0;
 		pending = "";
 		saved = null;
+		cachedHtml = null;
+		dirtyRows.clear();
+		domTrimmed = 0;
+		domReset = true;
 	}
 
 	return {
 		push,
 		clear,
+		syncDom,
 		get html() {
 			return render();
 		},

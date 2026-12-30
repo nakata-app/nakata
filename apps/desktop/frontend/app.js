@@ -42,7 +42,7 @@ import {
 	isImagePath,
 	extractSavedImagePaths,
 } from "./artifacts.js";
-import { diffSummary, unifiedDiff } from "./diff.js";
+import { unifiedDiffWithSummary } from "./diff.js";
 import { editDiff, isEditTool } from "./edit-diff.js";
 import {
 	activityState,
@@ -1865,7 +1865,7 @@ function artifactCard(path) {
 	// Diff review body: shown once both snapshots exist and differ.
 	const entry = review.get(path);
 	if (entry && reviewable(review, path)) {
-		const { added, removed } = diffSummary(entry.before, entry.after);
+		const { diff: diffText, added, removed } = unifiedDiffWithSummary(path, entry.before, entry.after);
 		const body = document.createElement("div");
 		body.className = "artifact-body";
 
@@ -1882,7 +1882,7 @@ function artifactCard(path) {
 
 		const diff = document.createElement("pre");
 		diff.className = "artifact-diff";
-		diff.textContent = unifiedDiff(path, entry.before, entry.after);
+		diff.textContent = diffText;
 		body.append(diff);
 
 		const actions = document.createElement("div");
@@ -2480,7 +2480,11 @@ function handleStreamedEvent(event, meta) {
 	// Every other event (tool call/result, steer, result, error) is a state
 	// boundary that must land immediately, so it flushes the queue first.
 	if (event.type === "text") {
-		requestPaint({ conversation: true, artifacts: true, timeline: true });
+		requestPaint({
+			conversation: true,
+			artifacts: Boolean(patch.artifacts || patch.artifactLinks),
+			timeline: true,
+		});
 	} else {
 		flushPaint();
 		renderTimeline();
@@ -3037,6 +3041,10 @@ async function closeThreadTab(id) {
 	}
 	if (!(await releaseThreadWorktree(tab))) return;
 	saveActiveThread();
+	for (const key of editSnapshots.keys()) {
+		if (key.startsWith(`${id}:`)) editSnapshots.delete(key);
+	}
+	liveToolFrom.delete(id);
 	threads = removeThread(threads, id);
 	activeThreadId = threads.activeId;
 	if (threads.tabs.length === 0) {
@@ -3763,7 +3771,6 @@ renderArtifacts();
 renderStatusBar();
 void loadRoot();
 void loadSessions();
-explorerEditor.initEditor();
 syncSuggestionPills();
 railPanes.setupResizers();
 settingsChrome.setupCtxPopover();

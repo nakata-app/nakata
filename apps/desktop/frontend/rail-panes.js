@@ -375,7 +375,7 @@ export function setupRailPanes(deps) {
 	// ---- Terminal pane ----------------------------------------------------
 	function termAppend(chunk) {
 		termBuffer.push(chunk);
-		termOutput.innerHTML = termBuffer.html;
+		termBuffer.syncDom(termOutput);
 		termOutput.scrollTop = termOutput.scrollHeight;
 	}
 

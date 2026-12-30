@@ -145,8 +145,7 @@ pub fn cua_permissions(_request: bool) -> CuaPermissions {
 /// Capture the main display and return it as PNG, scaled so the longer edge
 /// is at most `max_edge` logical points (default 1440) to keep model input small.
 #[cfg(target_os = "macos")]
-#[tauri::command]
-pub fn cua_screenshot(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
+fn cua_screenshot_sync(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         return Err("SCREEN_RECORDING_DENIED".into());
     }
@@ -154,12 +153,22 @@ pub fn cua_screenshot(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
     let image = display.image().ok_or("SCREEN_CAPTURE_FAILED")?;
     let src_w = image.width() as u32;
     let src_h = image.height() as u32;
+    if src_w == 0 || src_h == 0 {
+        return Err("SCREEN_CAPTURE_FAILED".into());
+    }
     let row = image.bytes_per_row();
     if image.bits_per_pixel() != 32 {
         return Err(format!("UNSUPPORTED_PIXEL_FORMAT:{}", image.bits_per_pixel()));
     }
     let data = image.data();
     let bytes = data.bytes();
+    let required_bytes = (src_h as usize - 1)
+        .checked_mul(row)
+        .and_then(|n| n.checked_add(src_w as usize * 4))
+        .ok_or("SCREEN_CAPTURE_FAILED")?;
+    if bytes.len() < required_bytes {
+        return Err("SCREEN_CAPTURE_FAILED".into());
+    }
 
     // Bound caller-controlled dimensions before allocating RGBA and PNG buffers.
     // A malicious or accidental u32::MAX request must not exhaust app memory.
@@ -169,13 +178,19 @@ pub fn cua_screenshot(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
     let out_w = ((src_w as f64 * scale).round() as u32).max(1);
     let out_h = ((src_h as f64 * scale).round() as u32).max(1);
 
-    let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
+    let sx_offsets: Vec<usize> = (0..out_w)
+        .map(|x| (((x as f64 / scale) as usize).min(src_w as usize - 1)) * 4)
+        .collect();
+    let mut rgba = vec![255u8; (out_w * out_h * 4) as usize];
     for y in 0..out_h {
         let sy = ((y as f64 / scale) as usize).min(src_h as usize - 1);
-        for x in 0..out_w {
-            let sx = ((x as f64 / scale) as usize).min(src_w as usize - 1);
-            let i = sy * row + sx * 4;
-            rgba.extend_from_slice(&[bytes[i + 2], bytes[i + 1], bytes[i], 255]);
+        let src_row = &bytes[sy * row..];
+        let dst_row = &mut rgba[(y * out_w * 4) as usize..((y + 1) * out_w * 4) as usize];
+        for (x, &sx4) in sx_offsets.iter().enumerate() {
+            let d = x * 4;
+            dst_row[d] = src_row[sx4 + 2];
+            dst_row[d + 1] = src_row[sx4 + 1];
+            dst_row[d + 2] = src_row[sx4];
         }
     }
 
@@ -184,6 +199,7 @@ pub fn cua_screenshot(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
         let mut encoder = png::Encoder::new(&mut png, out_w, out_h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
     }
@@ -198,9 +214,17 @@ pub fn cua_screenshot(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
     })
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn cua_screenshot(max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
+    tauri::async_runtime::spawn_blocking(move || cua_screenshot_sync(max_edge))
+        .await
+        .map_err(|e| format!("CUA screenshot task failed: {e}"))?
+}
+
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
-pub fn cua_screenshot(_max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
+pub async fn cua_screenshot(_max_edge: Option<u32>) -> Result<CuaScreenshot, String> {
     Err("CUA_UNSUPPORTED_PLATFORM".into())
 }
 
@@ -397,8 +421,7 @@ fn type_text(text: &str) -> Result<(), String> {
 /// it was approved for; any mismatch, a blocked app or a point outside that
 /// app's window is refused before anything is posted.
 #[cfg(target_os = "macos")]
-#[tauri::command]
-pub fn cua_input(expected_bundle: String, action: CuaAction) -> Result<CuaFrontmost, String> {
+fn cua_input_sync(expected_bundle: String, action: CuaAction) -> Result<CuaFrontmost, String> {
     if !unsafe { AXIsProcessTrusted() } {
         return Err("ACCESSIBILITY_DENIED".into());
     }
@@ -462,8 +485,16 @@ pub fn cua_input(expected_bundle: String, action: CuaAction) -> Result<CuaFrontm
     frontmost()
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn cua_input(expected_bundle: String, action: CuaAction) -> Result<CuaFrontmost, String> {
+    tauri::async_runtime::spawn_blocking(move || cua_input_sync(expected_bundle, action))
+        .await
+        .map_err(|e| format!("CUA input task failed: {e}"))?
+}
+
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
-pub fn cua_input(_expected_bundle: String, _action: CuaAction) -> Result<CuaFrontmost, String> {
+pub async fn cua_input(_expected_bundle: String, _action: CuaAction) -> Result<CuaFrontmost, String> {
     Err("CUA_UNSUPPORTED_PLATFORM".into())
 }
