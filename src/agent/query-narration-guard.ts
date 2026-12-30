@@ -64,6 +64,24 @@ export interface QueryStreamGuard {
 	resetTurnNarration: () => void;
 }
 
+interface GuardedSnapshot {
+	prompt: string;
+	keys: readonly string[];
+	values: readonly unknown[];
+}
+
+const guardedValueCache = new WeakMap<object, GuardedSnapshot>();
+
+function matchesSnapshot(record: Record<string, unknown>, snapshot: GuardedSnapshot): boolean {
+	const { keys, values } = snapshot;
+	const recordKeys = Object.keys(record);
+	if (recordKeys.length !== keys.length) return false;
+	for (let i = 0; i < keys.length; i++) {
+		if (recordKeys[i] !== keys[i] || record[keys[i]!] !== values[i]) return false;
+	}
+	return true;
+}
+
 export function createQueryStreamGuard(deps: {
 	guardedPrompt: string;
 	renderedCorrectionContext: string;
@@ -88,13 +106,40 @@ export function createQueryStreamGuard(deps: {
 
 	const guardValue = (value: unknown): unknown => {
 		if (typeof value === "string") return guardPersisted(value);
-		if (Array.isArray(value)) return value.map(guardValue);
-		if (value && typeof value === "object") {
-			return Object.fromEntries(
-				Object.entries(value).map(([key, item]) => [key, guardValue(item)]),
-			);
+		if (value === null || typeof value !== "object") return value;
+		if (Array.isArray(value)) {
+			let copy: unknown[] | null = null;
+			for (let i = 0; i < value.length; i++) {
+				const item = value[i];
+				const next = guardValue(item);
+				if (next !== item) {
+					if (!copy) copy = value.slice();
+					copy[i] = next;
+				}
+			}
+			return copy ?? value;
 		}
-		return value;
+		const record = value as Record<string, unknown>;
+		const cached = guardedValueCache.get(value);
+		if (cached && cached.prompt === deps.guardedPrompt && matchesSnapshot(record, cached)) {
+			return value;
+		}
+		const keys = Object.keys(record);
+		const values = new Array<unknown>(keys.length);
+		let copy: Record<string, unknown> | null = null;
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i]!;
+			const item = record[key];
+			const next = guardValue(item);
+			values[i] = next;
+			if (next !== item) {
+				if (!copy) copy = { ...record };
+				copy[key] = next;
+			}
+		}
+		const result = copy ?? value;
+		guardedValueCache.set(result, { prompt: deps.guardedPrompt, keys, values });
+		return result;
 	};
 
 	const guardedToolCalls = (calls: readonly ToolCall[]): ToolCall[] =>

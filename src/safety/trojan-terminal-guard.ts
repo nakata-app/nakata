@@ -60,38 +60,64 @@ export function evaluateTrojanAndEnvSafety(call: SinkCall): SinkVerdict {
 	} catch { return block("unsafe Unicode, runtime environment or uninspectable arguments"); }
 }
 
+const UNSAFE_TERMINAL_CHAR = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
+
 /** Linear terminal parser. Only numeric SGR is retained; unterminated control
  * strings are discarded through EOF. C1 forms are treated like ESC forms. */
 export function sanitizeUntrustedTerminalOutput(text: string, preserveSgr = true): string {
+	if (!text || !UNSAFE_TERMINAL_CHAR.test(text)) return text;
+	const len = text.length;
 	const out: string[] = [];
 	let i = 0;
-	while (i < text.length) {
-		const start = i;
+	while (i < len) {
+		const safeStart = i;
+		while (i < len) {
+			const c = text.charCodeAt(i);
+			if ((c >= 32 && c !== 127 && (c < 0x80 || c > 0x9f)) || c === 9 || c === 10) {
+				i++;
+			} else {
+				break;
+			}
+		}
+		if (i > safeStart) {
+			out.push(text.slice(safeStart, i));
+			if (i >= len) break;
+		}
+
+		const escStart = i;
 		const c = text.charCodeAt(i++);
 		let kind = c;
 		if (c === 27) {
-			if (i === text.length) break;
+			if (i === len) break;
 			const next = text.charCodeAt(i++);
 			if (next >= 0x40 && next <= 0x5f) kind = next + 0x40;
 			else {
 				let end = next;
-				while (end >= 0x20 && end <= 0x2f && i < text.length) end = text.charCodeAt(i++);
+				while (end >= 0x20 && end <= 0x2f && i < len) end = text.charCodeAt(i++);
 				continue;
 			}
 		}
 		if (kind === 0x9b) {
 			const params = i;
-			while (i < text.length && text.charCodeAt(i) >= 0x20 && text.charCodeAt(i) <= 0x3f) i++;
-			if (i === text.length) break;
+			let sgrParams = preserveSgr;
+			while (i < len) {
+				const ch = text.charCodeAt(i);
+				if (ch < 0x20 || ch > 0x3f) break;
+				if (sgrParams && (ch < 0x30 || ch > 0x3b)) sgrParams = false;
+				i++;
+			}
+			if (i === len) break;
 			const final = text.charCodeAt(i);
 			if (final >= 0x40 && final <= 0x7e) {
-				if (preserveSgr && final === 0x6d && /^[0-9;:]*$/.test(text.slice(params, i))) out.push("\x1b[", text.slice(params, i), "m");
+				if (sgrParams && final === 0x6d) {
+					out.push(c === 27 ? text.slice(escStart, i + 1) : `\x1b[${text.slice(params, i)}m`);
+				}
 				i++;
 			}
 			continue;
 		}
-		if ([0x90, 0x98, 0x9d, 0x9e, 0x9f].includes(kind)) {
-			while (i < text.length) {
+		if (kind === 0x90 || kind === 0x98 || kind === 0x9d || kind === 0x9e || kind === 0x9f) {
+			while (i < len) {
 				const end = text.charCodeAt(i++);
 				if (end === 0x9c || (kind === 0x9d && end === 7)) break;
 				if (end === 27 && text.charCodeAt(i) === 92) { i++; break; }
@@ -99,9 +125,8 @@ export function sanitizeUntrustedTerminalOutput(text: string, preserveSgr = true
 			continue;
 		}
 		if (kind >= 0x80 && kind <= 0x9f) continue;
-		if (c === 13) { if (text.charCodeAt(i) === 10) continue; continue; }
+		if (c === 13) continue;
 		if ((c < 32 && c !== 9 && c !== 10) || c === 127) continue;
-		out.push(text.slice(start, i));
 	}
 	return out.join("");
 }

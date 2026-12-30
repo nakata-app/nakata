@@ -84,3 +84,13 @@ test("getter never invoked", () => {
 	expect(evaluate({ name: "Bash", args }).verdict).toBe("BLOCK");
 	expect(called).toBe(false);
 });
+test("truncated sequences, C1 SGR, and large outputs preserve exact semantics", () => {
+	expect(sanitize("ok\x1b")).toBe("ok");
+	expect(sanitize("ok\x1b[31")).toBe("ok");
+	expect(sanitize("ok\x1b]0;unterminated")).toBe("ok");
+	expect(sanitize("\u009b31mred\u009b0m", true)).toBe("\x1b[31mred\x1b[0m");
+	expect(sanitize("\u009b31mred\u009b0m", false)).toBe("red");
+	expect(sanitize("a\r\nb\rc\x00d\x7fe\u0085f")).toBe("a\nbcdef");
+	const clean = "line 12345\n".repeat(10_000);
+	expect(sanitize(clean)).toBe(clean);
+});
