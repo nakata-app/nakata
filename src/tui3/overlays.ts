@@ -3,6 +3,7 @@ import type { QuestionState } from "../tui2/question-state.ts";
 import { sessionAge } from "../tui2/session-format.ts";
 import type { PermissionPrompt } from "../tui2/shared/types.ts";
 import { wrapLine } from "../tui2/shared/wrap-line.ts";
+import { shellPreviewExpired } from "../tui2/tool-overlay.ts";
 import type { SessionConflictView, ToolOverlayView } from "../tui2/view-state.ts";
 import {
 	bgSgr,
@@ -860,7 +861,7 @@ export function renderTui3ShellCommandRail(
 	const entry = [...(overlay?.entries ?? [])]
 		.reverse()
 		.find((candidate) => candidate.status === "live" && candidate.name === "Bash");
-	if (!entry) return [];
+	if (!entry || shellPreviewExpired(overlay, entry.startedAt, nowMs)) return [];
 	const preview = entry.preview?.trim();
 	if (!preview || !isPinnedCdCommand(preview.split("\n")[0] ?? "")) return [];
 

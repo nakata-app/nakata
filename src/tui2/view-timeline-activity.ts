@@ -27,6 +27,7 @@ import {
 	encodeKittyImage,
 	KITTY_LOGO_IMAGE_ID,
 } from "./terminal-image.ts";
+import { shellPreviewExpired } from "./tool-overlay.ts";
 import { fitAnsi, renderBorderBox, truncateAnsi } from "./view-chrome.ts";
 import type { ToolOverlayView, ViewState } from "./view-state.ts";
 import { bandLines } from "./view-surfaces.ts";
@@ -685,7 +686,7 @@ export function renderShellCommandRail(
 	const entry = [...(overlay?.entries ?? [])]
 		.reverse()
 		.find((candidate) => candidate.status === "live" && candidate.name === "Bash");
-	if (!entry) return [];
+	if (!entry || shellPreviewExpired(overlay, entry.startedAt, nowMs)) return [];
 	const preview = entry.preview?.trim();
 	if (!preview || !isPinnedCdCommand(preview.split("\n")[0] ?? "")) return [];
 	const target = shortenHomePath(pinnedCdTarget(preview));

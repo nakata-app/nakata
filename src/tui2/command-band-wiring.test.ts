@@ -18,6 +18,7 @@
 import { describe, expect, test } from "bun:test";
 import { toolPreview } from "./shared/reducer.ts";
 import { getTheme } from "./shared/theme.ts";
+import { createToolOverlayController } from "./tool-overlay.ts";
 import {
 	renderActivityBar,
 	renderShellCommandRail,
@@ -179,4 +180,32 @@ describe("quiet live tool UX", () => {
 		const panel = renderToolOverlay(overlay, 100, theme, 10, 196_000).map(strip).join("\n");
 		expect(panel).not.toContain("no output for");
 	});
+});
+
+test("the automatic Bash preview expires without ending the live command", () => {
+	let now = 1000;
+	const ctl = createToolOverlayController(() => now);
+	const { overlay } = ctl;
+	const rail = () => renderShellCommandRail(overlay, 96, theme, now);
+	ctl.upsertTool("first", "Bash", "cd src && sleep 8");
+	expect(rail().length).toBeGreaterThan(0);
+	now += 1999;
+	ctl.appendOutput("first", "progress");
+	ctl.upsertTool("first", "Bash", "cd src && sleep 8");
+	expect(rail().length).toBeGreaterThan(0);
+	now++;
+	expect(rail()).toEqual([]);
+	expect(overlay.entries[0]?.status).toBe("live");
+	expect(overlay.entries[0]?.lastOutputAt).toBe(2999);
+	overlay.visible = true;
+	now += 15000;
+	expect(strip(renderToolOverlay(overlay, 96, theme, 10, now).join("\n"))).toContain("progress");
+	overlay.visible = false;
+	expect(rail()).toEqual([]);
+	ctl.upsertTool("second", "Bash", "cd src && pwd");
+	expect(rail().length).toBeGreaterThan(0);
+	ctl.finishTool("second", false);
+	expect(rail()).toEqual([]);
+	ctl.finishTool("first", true);
+	expect(rail()).toEqual([]);
 });

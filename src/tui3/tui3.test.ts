@@ -3179,3 +3179,25 @@ describe("wrapPlain surrogate boundary", () => {
 		}
 	});
 });
+
+test("Bash preview folds at two seconds while status and requested output remain available", async () => {
+	const { createToolOverlayController } = await import("../tui2/tool-overlay.ts");
+	const ctl = createToolOverlayController(() => 1000);
+	const theme = getTui3Theme("svelka");
+	const frame = (now: number) => renderTui3View(baseViewState({
+		themeName: "svelka", busy: true, busyElapsedMs: now + 5000, animationTimeMs: now,
+		rows: [makeRow({ id: "u", kind: "user", content: "run" })], toolOverlay: ctl.overlay,
+	}), { width: 108, height: 32, theme: theme.legacyTheme }).map(line => stripVTControlCharacters(line)).join("\n");
+	ctl.upsertTool("a", "Bash", "cd src && sleep 8");
+	expect(frame(2999)).toContain("ctrl+b for details");
+	ctl.appendOutput("a", "job-still-running");
+	const folded = frame(3000);
+	expect(folded).not.toContain("ctrl+b for details");
+	expect(folded).toContain("sleep 8");
+	expect(folded).not.toContain("job-still-running");
+	ctl.overlay.visible = true;
+	expect(frame(7000)).toContain("job-still-running");
+	ctl.overlay.visible = false;
+	ctl.finishTool("a", false);
+	expect(frame(9000)).not.toContain("sleep 8");
+});

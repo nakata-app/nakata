@@ -506,7 +506,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		state.toolOverlay.entries.length > 0;
 	const shellCommandRailLines = overlayOwnsInput
 		? []
-		: renderShellCommandRail(state.toolOverlay, width, theme);
+		: renderShellCommandRail(state.toolOverlay, width, theme, state.animationTimeMs ?? Date.now());
 	const activityBarLines = hasLiveTools && shellCommandRailLines.length === 0
 		? renderActivityBar(state.toolOverlay!, width, theme)
 		: [];

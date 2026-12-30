@@ -11,6 +11,12 @@ const OVERLAY_MAX_ENTRIES = 12;
 // overlap window.
 const OVERLAY_CLEAR_DELAY_MS = 250;
 
+// The automatic card is a short preview. The live status and Ctrl+B details
+// have independent lifetimes. Use the frame clock so output never restarts it.
+export function shellPreviewExpired(overlay: ToolOverlayView | undefined, startedAt: number | undefined, nowMs: number): boolean {
+	return !overlay?.visible && startedAt !== undefined && nowMs - startedAt >= 2_000;
+}
+
 export interface ToolOverlayController {
 	readonly overlay: ToolOverlayView;
 	clearBatch: () => void;
@@ -35,7 +41,7 @@ export interface ToolOverlayController {
  * turn. The default live surface is the compact `renderActivity` phase line;
  * Ctrl+B opts into the raw stream.
  */
-export function createToolOverlayController(): ToolOverlayController {
+export function createToolOverlayController(now: () => number = Date.now): ToolOverlayController {
 	const overlay: ToolOverlayView = { entries: [], visible: false };
 	let clearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -78,6 +84,11 @@ export function createToolOverlayController(): ToolOverlayController {
 		}
 		const existing = overlay.entries.find((e) => e.id === id);
 		if (existing) {
+			if (existing.status !== "live") {
+				existing.startedAt = now();
+				existing.lastOutputAt = undefined;
+				existing.output = "";
+			}
 			existing.name = name;
 			existing.preview = preview ?? existing.preview;
 			existing.status = "live";
@@ -88,6 +99,7 @@ export function createToolOverlayController(): ToolOverlayController {
 				preview,
 				output: "",
 				status: "live",
+				startedAt: now(),
 			});
 			if (overlay.entries.length > OVERLAY_MAX_ENTRIES) {
 				overlay.entries = overlay.entries.slice(-OVERLAY_MAX_ENTRIES);
@@ -99,6 +111,7 @@ export function createToolOverlayController(): ToolOverlayController {
 		if (!chunk) return;
 		const entry = overlay.entries.find((e) => e.id === id);
 		if (!entry || entry.status !== "live") return;
+		entry.lastOutputAt = now();
 		const next = applyTerminalChunk(entry.output, chunk);
 		entry.output = next.length > OVERLAY_OUTPUT_CAP ? next.slice(-OVERLAY_OUTPUT_CAP) : next;
 	};
