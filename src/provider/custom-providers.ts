@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { activeCacheQuote } from "./cache-price.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 
 export interface CustomProviderEntry {
@@ -10,6 +11,7 @@ export interface CustomProviderEntry {
 	provider?: Record<string, unknown>;
 	/** Per-model OpenRouter provider routing overrides keyed by wireModel id. */
 	modelProviders?: Record<string, Record<string, unknown>>;
+	cacheQuotes?: Record<string, unknown>;
 	contextWindow?: number;
 	compactThreshold?: number;
 	models: string[];
@@ -98,6 +100,9 @@ function parseEntry(raw: unknown): CustomProviderEntry | null {
 			entry.modelProviders = parsedModelProviders;
 		}
 	}
+	if (obj.cacheQuotes && typeof obj.cacheQuotes === "object" && !Array.isArray(obj.cacheQuotes)) {
+		entry.cacheQuotes = obj.cacheQuotes as Record<string, unknown>;
+	}
 	if (typeof obj.contextWindow === "number" && Number.isFinite(obj.contextWindow) && obj.contextWindow > 0) {
 		entry.contextWindow = Math.floor(obj.contextWindow);
 	}
@@ -162,6 +167,12 @@ export function customProviderModels(home?: string): string[] {
 		}
 	}
 	return out;
+}
+
+export function modelCacheQuote(id: string) {
+	const match = matchCustomProvider(id);
+	if (match?.config.baseUrl !== "https://openrouter.ai/api/v1") return;
+	return activeCacheQuote(match.config.cacheQuotes?.[match.wireModel], match.providerRouting);
 }
 
 export function matchCustomProvider(

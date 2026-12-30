@@ -2,6 +2,7 @@
 // and reverse search.
 
 import { detectProviderType, modelCatalogDisplayName, resolveProviderConfig } from "../provider/index.ts";
+import { modelCacheQuote } from "../provider/custom-providers.ts";
 import { modelSupportsVision } from "../provider/vision.ts";
 import { ANIMATION_TICK_MS } from "./shared/animation-clock.ts";
 import { paint, paintBold, RESET } from "./shared/paint.ts";
@@ -149,23 +150,29 @@ export function renderModelPicker(
 		const selected = i === sel;
 		const isCurrent = id === p.current;
 		const cfg = resolveProviderConfig(id);
-		const hasKey = cfg.apiKey.length > 0;
+		const hasKey = Boolean(cfg.apiKey);
 		const keyDot = hasKey ? paint("●", "ansi:green") : paint("○", theme.system);
 		const noKeyNote = hasKey ? "" : paint(" (no key)", theme.system);
 		const visionBadge = modelSupportsVision(id)
 			? paint(" 👁", theme.toolTarget ?? theme.system)
 			: "";
-		const line = `${selected ? "  ❯ " : "    "}${keyDot} ${modelCatalogDisplayName(id)}${visionBadge}${isCurrent ? paint(" ✓ current", theme.toolOk) : ""}${noKeyNote}`;
+		const quote = modelCacheQuote(id);
+		const star = quote && quote.read === quote.minimum ? paintBold("★ ", "ansi:yellow") : "";
+		const line = `${selected ? "  ❯ " : "    "}${keyDot} ${star}${modelCatalogDisplayName(id)}${visionBadge}${isCurrent ? paint(" ✓ current", theme.toolOk) : ""}${noKeyNote}`;
 		out.push(paintSelected(line, selected, theme, PICKER_ACCENT, PICKER_MARKER_FG));
 	}
 	if (end < filtered.length) out.push(paint(`  ↓ ${filtered.length - end} more`, theme.system));
 	const selectedId = filtered[sel] ?? p.current;
 	const cfg = resolveProviderConfig(selectedId);
-	const hasKey = cfg.apiKey.length > 0;
+	const hasKey = Boolean(cfg.apiKey);
 	const selectedVision = modelSupportsVision(selectedId);
+	const quote = modelCacheQuote(selectedId);
+	const price = quote
+		? `${quote.read === quote.minimum ? "★ Lowest " : ""}cache read $${Number(quote.read.toPrecision(8))}/M · ${quote.date}`
+		: providerDisplayName(selectedId);
 	const detailLines = [
 		paintBold(`  ${modelCatalogDisplayName(selectedId)}`, theme.header),
-		paint(`  ${providerDisplayName(selectedId)}`, theme.system),
+		paint(`  ${price}`, theme.system),
 		paint(
 			`  ${hasKey ? "● key configured" : "○ no key"}${selectedId === p.current ? "   ✓ current" : ""}`,
 			hasKey ? "ansi:green" : theme.toolError,
