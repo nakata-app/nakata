@@ -465,6 +465,13 @@ const EXCLUSIVE_UNIT_FILES = new Set([
 	"src/prompts/system-dirty-work.test.ts",
 	"src/prompts/system-lean-output-style.test.ts",
 	"src/prompts/system-weather.test.ts",
+	// The footer badge reads process-global schedule state (session-scheduler
+	// timers, wakeup-store delays, and the 5s cached persistent-cron OS scan).
+	// In the 4-way parallel lane, a neighbouring suite that leaves a session
+	// schedule or wakeup behind flips its base-badge/cleared assertions
+	// non-deterministically (CI main fail 52835130096). Keep it in the serial
+	// lane; its assertions and the neighbouring suites' remain unchanged.
+	"src/tasks/schedule-badge.test.ts",
 ]);
 const isExclusiveUnitFile = (file: string): boolean =>
 	[...EXCLUSIVE_UNIT_FILES].some((relative) => file.endsWith(relative));
