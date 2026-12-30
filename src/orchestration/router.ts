@@ -1,11 +1,46 @@
 // Super-agent Router: long-lived session for task classification and shared routing memory
 // Part of the Two-Level Architecture (Router + Worker) from DeepSeek Harness paper.
 
+import { randomBytes } from "node:crypto";
+import { chmodSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { SessionHandle } from "../session/types.ts";
-import { createSession, readSession, appendMessage, listSessions } from "../session/store.ts";
+import { createSession, getSessionEntry, isValidSessionId, listSessions, projectDir, readSession, appendMessage } from "../session/store.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 import type { ConversationMessage } from "../types/core.ts";
 import { redactSecrets } from "../agent/secret-guard.ts";
+
+const ROUTER_POINTER_FILE = ".router-session";
+
+function readRouterPointer(cwd: string, home: string): string | undefined {
+	const pointerPath = join(projectDir(cwd, home), ROUTER_POINTER_FILE);
+	try {
+		const st = lstatSync(pointerPath);
+		if (st.isSymbolicLink() || !st.isFile() || st.size > 128) return undefined;
+		const id = readFileSync(pointerPath, "utf8").trim();
+		return isValidSessionId(id) ? id : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function writeRouterPointer(cwd: string, home: string, id: string): void {
+	const pointerPath = join(projectDir(cwd, home), ROUTER_POINTER_FILE);
+	const tmp = `${pointerPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+	try {
+		writeFileSync(tmp, `${id}\n`, { encoding: "utf8", mode: 0o600 });
+		renameSync(tmp, pointerPath);
+		chmodSync(pointerPath, 0o600);
+	} catch {
+		try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+	}
+}
+
+function isRouterSession(id: string, cwd: string, home: string): boolean {
+	return readSession(id, cwd, home, 64).some(
+		(message) => message.type === "system" && message.content.startsWith("ROUTER_STATE:"),
+	);
+}
 
 export interface RouterConfig {
 	model: string;                    // dedicated routing model; SuperAgent resolves from user selection by default
@@ -82,12 +117,15 @@ export class Router {
 	) {
 		this.config = { ...DEFAULT_ROUTER_CONFIG, ...config };
 		this.classifier = classifier;
-		const prior = listSessions(cwd, home, { limit: 1000 }).find((entry) =>
-			readSession(entry.id, cwd, home).some((message) =>
-				message.type === "system" && message.content.startsWith("ROUTER_STATE:"),
-			),
-		);
+		const pointedId = readRouterPointer(cwd, home);
+		const pointedEntry = pointedId ? getSessionEntry(pointedId, cwd, home) : undefined;
+		const prior = pointedEntry && isRouterSession(pointedEntry.id, cwd, home)
+			? pointedEntry
+			: listSessions(cwd, home, { limit: 1000, includeFirstUserLine: false }).find((entry) =>
+				isRouterSession(entry.id, cwd, home),
+			);
 		this.session = prior ? { id: prior.id, path: prior.path } : createSession(cwd, home);
+		writeRouterPointer(cwd, home, this.session.id);
 		this.state = this.loadOrInitState(cwd, home);
 		// Materialize the durable Router session immediately so dependent stores
 		// (e.g. SubscriptionManager) can attach before the first routed event.

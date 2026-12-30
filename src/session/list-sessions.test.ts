@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	appendMessage,
 	createSession,
+	deleteSession,
+	getSessionEntry,
 	listSessions,
+	projectDir,
 	setSessionArchived,
 	setSessionClosedAt,
 } from "./jsonl-store.ts";
+import { saveSessionMeta } from "./meta.ts";
 import {
 	appendMessage as appendSqliteMessage,
 	createSession as createSqliteSession,
@@ -116,5 +120,65 @@ describe("listSessions bounds", () => {
 		expect(setSqliteSessionArchived(sqlite.id, cwd, true, home)).toBe(true);
 		expect(listSqliteSessions(cwd, home)).toHaveLength(0);
 		expect(listSqliteSessions(cwd, home, { includeArchived: true })[0]?.archivedAt).toEqual(expect.any(Number));
+	});
+
+	test("provides O(1) getSessionEntry and resilient .sessions-index.json on >128 sessions", () => {
+		const cwd = "/workspace/indexed-project";
+		const dir = projectDir(cwd, home);
+		mkdirSync(dir, { recursive: true });
+		const now = Date.now();
+		let targetId = "";
+		for (let i = 0; i < 150; i++) {
+			const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+			if (i === 75) targetId = id;
+			writeFileSync(
+				join(dir, `${id}.jsonl`),
+				`${JSON.stringify({ type: "user", content: `session ${i}`, timestamp: new Date(now - i * 1000).toISOString() })}\n`,
+			);
+			writeFileSync(
+				join(dir, `${id}.meta.json`),
+				JSON.stringify({ seq: i + 1, createdAt: now - i * 1000, closedAt: now - i * 500 }),
+			);
+		}
+
+		// O(1) single-session lookup
+		expect(getSessionEntry("../escape", cwd, home)).toBeUndefined();
+		const entry = getSessionEntry(targetId, cwd, home, { includeFirstUserLine: true });
+		expect(entry?.id).toBe(targetId);
+		expect(entry?.seq).toBe(76);
+		expect(entry?.firstUserLine).toContain("session 75");
+
+		// Indexed listSessions respects limit, closedAt, and archivedAt
+		const top5 = listSessions(cwd, home, { limit: 5 });
+		expect(top5).toHaveLength(5);
+		expect(top5[0]?.id).toBe("00000000-0000-4000-8000-000000000000");
+
+		// External archive + title mutation reflected
+		expect(setSessionArchived(top5[0]!.id, cwd, true, home)).toBe(true);
+		expect(getSessionEntry(top5[0]!.id, cwd, home)).toBeUndefined();
+		expect(getSessionEntry(top5[0]!.id, cwd, home, { includeArchived: true })?.archivedAt).toEqual(expect.any(Number));
+		saveSessionMeta(cwd, top5[1]!.id, { title: "renamed-external" }, home);
+		const afterMeta = listSessions(cwd, home, { limit: 5 });
+		expect(afterMeta.find((e) => e.id === top5[1]!.id)?.title).toBe("renamed-external");
+
+		// External file creation & deletion reflected
+		const added = createSession(cwd, home);
+		appendMessage(added, { type: "user", content: "brand new session" });
+		const afterAdd = listSessions(cwd, home, { limit: 5 });
+		expect(afterAdd.some((e) => e.id === added.id)).toBe(true);
+		expect(deleteSession(added.id, cwd, home)).toBe(true);
+		expect(listSessions(cwd, home, { limit: 5 }).some((e) => e.id === added.id)).toBe(false);
+
+		// Symlinked or corrupt .sessions-index.json fails closed and rebuilds cleanly
+		const idxPath = join(dir, ".sessions-index.json");
+		const decoy = join(home, "decoy-sessions.json");
+		writeFileSync(decoy, JSON.stringify({ v: 1, entries: [] }));
+		rmSync(idxPath, { force: true });
+		symlinkSync(decoy, idxPath);
+		expect(listSessions(cwd, home, { limit: 3 })).toHaveLength(3);
+
+		rmSync(idxPath, { force: true });
+		writeFileSync(idxPath, "{broken");
+		expect(listSessions(cwd, home, { limit: 3 })).toHaveLength(3);
 	});
 });

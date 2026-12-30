@@ -9,7 +9,7 @@ import type { ToolRegistry } from "../tools/registry.ts";
 import type { ToolContext } from "../tools/types.ts";
 import type { HookManager } from "../hooks/manager.ts";
 import type { PermissionConfig, PermissionContext } from "../permission/types.ts";
-import { createSession, readSession, appendMessage, listSessions, resolveSessionPath } from "../session/store.ts";
+import { createSession, readSession, appendMessage, getSessionEntry, resolveSessionPath } from "../session/store.ts";
 import type { SessionHandle } from "../session/types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 import type { ConversationMessage, ToolCall } from "../types/core.ts";
@@ -110,7 +110,7 @@ export class Worker {
 		this.abortController = new AbortController();
 		const home = options.home ?? runtimeHome();
 		if (options.resumeSessionId) {
-			const existing = listSessions(options.cwd, home, { limit: 1000 }).find((entry) => entry.id === options.resumeSessionId);
+			const existing = getSessionEntry(options.resumeSessionId, options.cwd, home);
 			this.session = existing
 				? { id: options.resumeSessionId, path: existing.path }
 				: { id: options.resumeSessionId, path: resolveSessionPath(options.cwd, options.resumeSessionId, home) };
