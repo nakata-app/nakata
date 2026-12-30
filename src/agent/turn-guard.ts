@@ -74,6 +74,7 @@ export interface TurnGuardState {
 	repeatedStopHookBlocks: number;
 	// A detached tool batch whose results join history at the next turn boundary.
 	asyncPending: AsyncPendingBatch | undefined;
+	lastBackgroundSnapshot?: import("../tools/background-wait.ts").BackgroundSnapshot;
 }
 
 export function createTurnGuardState(maxTokens: number): TurnGuardState {

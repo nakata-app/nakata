@@ -29,12 +29,12 @@ describe("computeEvalMetrics", () => {
 		expect(m.duplicateToolCalls).toBe(2);
 	});
 
-	test("tokens sum input+output+cache", () => {
+	test("tokens count cached input once", () => {
 		const m = computeEvalMetrics(
 			[],
 			{ input: 10, output: 20, cacheHit: 5, cacheMiss: 3 },
 		);
-		expect(m.tokens).toBe(38);
+		expect(m.tokens).toBe(30);
 	});
 });
 

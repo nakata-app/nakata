@@ -59,6 +59,8 @@ interface BgEntry {
 	killTimer: ReturnType<typeof setTimeout> | null;
 	/** Exit listener fired for this entry (once-guard: error+close can both run). */
 	notified: boolean;
+	waiters?: Set<() => void>;
+	outputWaiters?: Set<() => void>;
 }
 
 // ── Singleton registry ─────────────────────────────────────────────────────
@@ -100,6 +102,9 @@ function append(entry: BgEntry, stream: "stdout" | "stderr", chunk: string): voi
 		entry.stderrTotal += chunk.length;
 		entry.stderr = capBuffer(entry.stderr, chunk);
 	}
+	if (entry.outputWaiters?.size) {
+		for (const wake of entry.outputWaiters) wake();
+	}
 }
 
 // ── Exit notification ──────────────────────────────────────────────────────
@@ -132,7 +137,34 @@ export function setBackgroundExitListener(
 	exitListener = fn;
 }
 
+/** Wait without polling or replacing the TUI's exit subscriber. */
+export function waitForBackground(
+	id: string,
+	ms: number,
+	signals: (AbortSignal | undefined)[],
+	wakeOnOutput: boolean,
+): Promise<void> {
+	const entry = registry.get(id);
+	if (!entry?.running || ms <= 0 || signals.some(signal => signal?.aborted)) return Promise.resolve();
+	return new Promise(resolve => {
+		const wake = () => {
+			clearTimeout(timer);
+			entry.waiters?.delete(wake);
+			entry.outputWaiters?.delete(wake);
+			for (const signal of signals) signal?.removeEventListener("abort", wake);
+			resolve();
+		};
+		const timer = setTimeout(wake, ms);
+		(entry.waiters ??= new Set()).add(wake);
+		if (wakeOnOutput) (entry.outputWaiters ??= new Set()).add(wake);
+		for (const signal of signals) signal?.addEventListener("abort", wake, { once: true });
+	});
+}
+
 function notifyExit(entry: BgEntry): void {
+	if (entry.waiters?.size) {
+		for (const wake of entry.waiters) wake();
+	}
 	if (entry.notified || !exitListener) return;
 	entry.notified = true;
 	const rawOut = entry.stdout;

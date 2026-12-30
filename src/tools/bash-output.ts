@@ -4,7 +4,8 @@
 // readOnly:true because it only reads internal registry state; no FS writes.
 
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
-import { getOutput } from "./bg-process.ts";
+import { getOutput, waitForBackground } from "./bg-process.ts";
+import { backgroundWait } from "./background-wait.ts";
 
 const INPUT_SCHEMA: Record<string, unknown> = {
 	type: "object",
@@ -24,7 +25,7 @@ const INPUT_SCHEMA: Record<string, unknown> = {
 			type: "number",
 			description:
 				"While the process is still running, wait inside this tool call for up to " +
-				"this many seconds before returning status/output. Default: 0 (non-blocking), range: 0-60. " +
+				"this many seconds before returning status/output. Range: 0-60. Set 0 for an immediate snapshot even on repeats. " +
 				"New user messages interrupt an explicit wait without stopping the process.",
 		},
 	},
@@ -39,8 +40,8 @@ export const bashOutputTool: Tool = {
 		"with run_in_background:true. Returns current status (running or exit " +
 		"code) and any output produced since the last poll. Pass the returned " +
 		"cursor as `since` on subsequent calls to receive only new output. " +
-		"By default BashOutput returns immediately, so a running build never parks " +
-		"the chat turn. Explicit wait_seconds (up to 60) is supported and gets " +
+		"The first check is immediate. Rechecking unchanged output can wait up to " +
+		"15s for progress or exit. Explicit wait_seconds (up to 60) is supported and gets " +
 		"interrupted by new user messages. Never repeatedly poll an unfinished process: do independent work or answer; TUI reports its completion.",
 	inputSchema: INPUT_SCHEMA,
 	readOnly: true,
@@ -92,17 +93,17 @@ export const bashOutputTool: Tool = {
 			};
 		}
 
-		// Default: immediate snapshot. Explicit waits are cooperative: a queued
-		// user prompt releases this tool at the next tick without killing the job.
-		if (result.running && waitSeconds > 0) {
-			const deadline = Date.now() + waitSeconds * 1000;
-			while (result.running && Date.now() < deadline && !ctx.signal?.aborted && !ctx.steeringSignal?.aborted) {
-				const remaining = deadline - Date.now();
-				await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
-				const next = getOutput(bash_id, { sinceStdout, sinceStderr });
-				if (!next) break;
-				result = next;
-			}
+		const scope = backgroundWait.getStore();
+		const previous = scope?.previous;
+		const repeated = rawWait === undefined && previous?.id === bash_id &&
+			previous.cursor === `${result.stdoutCursor}:${result.stderrCursor}` &&
+			performance.now() - previous.observedAt < 15_000;
+		if (result.running && (waitSeconds > 0 || repeated)) {
+			await waitForBackground(bash_id, repeated ? 15_000 : waitSeconds * 1000,
+				[ctx.signal, scope?.signal, scope?.steering ?? ctx.steeringSignal], repeated);
+			const latest = getOutput(bash_id, { sinceStdout, sinceStderr });
+			if (!latest) return { content: `Unknown background process id: ${bash_id}`, isError: true };
+			result = latest;
 		}
 
 		// Format a human+model-readable status line.
@@ -115,6 +116,9 @@ export const bashOutputTool: Tool = {
 					: `Status: exited (code ${result.exitCode})`;
 
 		const cursor = `${result.stdoutCursor}:${result.stderrCursor}`;
+		if (result.running && !scope?.steering?.aborted && !scope?.signal?.aborted) {
+			scope?.remember?.({ id: bash_id, cursor, observedAt: performance.now() });
+		}
 		const parts: string[] = [statusLine, `cursor: ${cursor}`];
 
 		if (result.stdout) {

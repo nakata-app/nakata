@@ -1,5 +1,6 @@
 // Turn-scoped helpers for the agent engine loop (runAgent in engine.ts).
 
+import { backgroundWait } from "../tools/background-wait.ts";
 import type { ToolCall } from "../types/core.ts";
 import type { RunAgentOptions } from "./engine.ts";
 import type { EngineEvent } from "./engine-events.ts";
@@ -71,7 +72,22 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 	// Detaching a whole multi batch would hide fast results until the slow
 	// one settles, which regresses streaming visibility. Mixed deny batches
 	// are consumed directly to avoid gating twice.
-	const startedSafe = pendingCalls.length === 1 ? await startSafeToolBatch(pendingCalls, {
+	// Never speculate on a pending status check. Its result determines whether
+	// another model request is useful and must reach the stall guards first.
+	const singlePoll = pendingCalls.length === 1 && pendingCalls[0].name === "BashOutput";
+	const previous = guard.lastBackgroundSnapshot;
+	guard.lastBackgroundSnapshot = undefined;
+	const runner = opts.toolRunner;
+	const scoped = (exec: RunAgentOptions["executeTool"]) => (call: ToolCall) => {
+		if (call.name !== "BashOutput") return exec(call);
+		return backgroundWait.run({
+			signal: opts.signal,
+			steering: opts.steering?.signal(),
+			previous: singlePoll ? previous : undefined,
+			remember: singlePoll ? snapshot => { guard.lastBackgroundSnapshot = snapshot; } : undefined,
+		}, () => exec(call));
+	};
+	const startedSafe = pendingCalls.length === 1 && !singlePoll ? await startSafeToolBatch(pendingCalls, {
 		toolRunner: opts.toolRunner, operationManager, signal: opts.signal, skipReason: skipToolReason,
 	}) : undefined;
 	if (startedSafe && startedSafe.immediate.length === 0 && startedSafe.operations.length === pendingCalls.length && pendingCalls.length === 1) {
@@ -136,8 +152,12 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 			await yieldToUi();
 		}
 	} else for await (const { index: k, result } of executeTurnTools(pendingCalls, {
-		executeTool: opts.executeTool,
-		toolRunner: opts.toolRunner,
+		executeTool: scoped(opts.executeTool),
+		toolRunner: runner && {
+			gate: call => runner.gate(call),
+			isConcurrencySafe: name => runner.isConcurrencySafe(name),
+			exec: scoped(call => runner.exec(call)),
+		},
 		signal: opts.signal,
 		steeringSignal: opts.steering?.signal(),
 		skipReason: skipToolReason,
