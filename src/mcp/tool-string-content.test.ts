@@ -65,3 +65,47 @@ describe("McpManager string content results", () => {
 		}
 	});
 });
+
+describe("McpClient list methods reject non-array garbage", () => {
+	test("tools/resources/prompts returned as non-array values resolve to empty lists", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "mcp-garbage-lists-"));
+		tempDirs.push(dir);
+		const server = join(dir, "server.ts");
+		writeFileSync(
+			server,
+			`
+			for await (const line of console) {
+				const m = JSON.parse(line);
+				if (m.id === undefined) continue;
+				if (m.method === "initialize") {
+					console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18" } }));
+				} else if (m.method === "tools/list") {
+					console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: "garbage" } }));
+				} else if (m.method === "resources/list") {
+					console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { resources: 42 } }));
+				} else if (m.method === "prompts/list") {
+					console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { prompts: { not: "an array" } } }));
+				}
+			}
+			`,
+		);
+		const home = join(dir, "home");
+		mkdirSync(home, { recursive: true });
+		writeFileSync(
+			join(home, ".mcp.json"),
+			JSON.stringify({ mcpServers: { garbage: { command: "bun", args: [server] } } }),
+		);
+		const prevHome = process.env.SVELKA_MCP_HOME;
+		process.env.SVELKA_MCP_HOME = home;
+		const manager = new McpManager(dir, { securityMode: "off" });
+		await manager.start(() => {}, { forceLazy: true });
+		try {
+			const { tools } = await manager.enableServer("garbage");
+			expect(tools).toEqual([]);
+		} finally {
+			manager.shutdown();
+			if (prevHome === undefined) delete process.env.SVELKA_MCP_HOME;
+			else process.env.SVELKA_MCP_HOME = prevHome;
+		}
+	});
+});

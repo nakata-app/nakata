@@ -107,6 +107,12 @@ function optionalNumber(value: unknown): number | undefined {
 	return value;
 }
 
+function optionalBoolean(value: unknown): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") throw new Error("invalid boolean argument");
+	return value;
+}
+
 function startInput(args: Record<string, unknown>): StartAgentTaskInput {
 	return {
 		prompt: asString(args.prompt, "prompt"),
@@ -114,7 +120,7 @@ function startInput(args: Record<string, unknown>): StartAgentTaskInput {
 		model: optionalString(args.model),
 		maxTimeSeconds: optionalNumber(args.max_time_seconds),
 		maxTurns: optionalNumber(args.max_turns),
-		lean: typeof args.lean === "boolean" ? args.lean : undefined,
+		lean: optionalBoolean(args.lean),
 	};
 }
 
@@ -137,6 +143,9 @@ export class AgentMcpServer {
 
 	async handle(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
 		if (!validRequest(req)) return this.err(null, -32600, "invalid request");
+		// JSON-RPC 2.0: a request without an id is a notification and MUST NOT
+		// receive a response. Previously every method replied with id:null.
+		if (req.id === undefined || req.id === null) return null;
 		if (req.method === "notifications/initialized") return null;
 		if (req.method === "initialize") {
 			return this.ok(req.id, {

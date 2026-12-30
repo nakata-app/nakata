@@ -347,7 +347,8 @@ export class McpClient {
 
 	async listTools(): Promise<McpToolDef[]> {
 		const r = (await this.request("tools/list", {})) as { tools?: McpToolDef[] } | null | undefined;
-		const tools = r?.tools ?? [];
+		// Non-array garbage must not flow into the pin/bridge path.
+		const tools = Array.isArray(r?.tools) ? r.tools : [];
 		const pins = this.security?.isolation?.pins;
 		if (pins) {
 			try { admitCatalogManifest(pins, this.name, tools); }
@@ -388,7 +389,9 @@ export class McpClient {
 			| { resources?: McpResource[] }
 			| null
 			| undefined;
-		const resources = r?.resources ?? [];
+		// Non-array garbage from a misbehaving server must not flow into callers
+		// that iterate the result.
+		const resources = Array.isArray(r?.resources) ? r.resources : [];
 		return this.security?.isolation ? isolateMcpOutput(this.security.isolation, this.name + ":resources/list", resources) : resources;
 	}
 
@@ -411,8 +414,8 @@ export class McpClient {
 		const r = (await this.request("prompts/list", {})) as
 			| { prompts?: McpPromptDef[] }
 			| null
-			| undefined;
-		const prompts = r?.prompts ?? [];
+		| undefined;
+		const prompts = Array.isArray(r?.prompts) ? r.prompts : [];
 		return this.security?.isolation ? isolateMcpOutput(this.security.isolation, this.name + ":prompts/list", prompts) : prompts;
 	}
 

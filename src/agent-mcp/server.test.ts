@@ -92,3 +92,29 @@ test(
 	},
 	timeoutBudgetMs(45_000),
 );
+
+test("JSON-RPC notifications (no id) receive no response", async () => {
+	const { server } = setup();
+	// JSON-RPC 2.0: requests without an id are notifications and MUST NOT
+	// be answered. Previously tools/call without an id got a frame with id:null.
+	const res = await server.handle({ jsonrpc: "2.0", method: "tools/list", params: {} });
+	expect(res).toBeNull();
+	const res2 = await server.handle({ jsonrpc: "2.0", method: "tools/call", params: { name: "svelka_start_task", arguments: { prompt: "x" } } });
+	expect(res2).toBeNull();
+});
+
+test("tools/call with non-boolean lean returns an argument error", async () => {
+	const { server, root } = setup();
+	const response = await server.handle({
+		jsonrpc: "2.0",
+		id: 7,
+		method: "tools/call",
+		params: { name: "svelka_start_task", arguments: { prompt: "x", cwd: root, lean: "true" } },
+	});
+	// Wrong-typed optional args must surface a tool-level error result
+	// (isError=true), not be silently coerced to undefined.
+	const result = response?.result as { content?: Array<{ text?: string }>; isError?: boolean } | undefined;
+	expect(result?.isError).toBe(true);
+	expect(result?.content?.[0]?.text ?? "").toContain("boolean");
+	await server.close();
+});
