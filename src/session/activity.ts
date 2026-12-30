@@ -1,16 +1,21 @@
+import { randomBytes } from "node:crypto";
 import {
+	chmodSync,
 	closeSync,
 	existsSync,
+	lstatSync,
 	openSync,
 	readFileSync,
 	readdirSync,
 	readSync,
 	renameSync,
+	rmSync,
 	statSync,
+	type Stats,
 	writeFileSync,
 } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
 
 const DAY_MS = 86_400_000;
@@ -75,25 +80,54 @@ interface ActivityIndex {
 	files: Record<string, IndexEntry>;
 }
 
+const MAX_INDEX_BYTES = 64 * 1024 * 1024;
+const MAX_CACHED_HOMES = 8;
+const activityMemoryCache = new Map<string, { ino: number; ctimeMs: number; mtimeMs: number; size: number; activity: TokenActivity }>();
+const inflightRefresh = new Map<string, Promise<void>>();
+const lastRefreshAt = new Map<string, number>();
+const REFRESH_COOLDOWN_MS = 15_000;
+
 function indexPath(home: string): string {
 	return join(home, ".svelka", "activity-index.json");
 }
 
+function statRegularIndex(home: string): Stats | undefined {
+	try {
+		const st = lstatSync(indexPath(home));
+		if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_INDEX_BYTES) return undefined;
+		return st;
+	} catch {
+		return undefined;
+	}
+}
+
+export function hasActivityIndex(home: string = runtimeHome()): boolean {
+	return statRegularIndex(home) !== undefined;
+}
+
 function loadIndex(home: string): Record<string, IndexEntry> {
+	if (!statRegularIndex(home)) return {};
 	try {
 		const idx = JSON.parse(readFileSync(indexPath(home), "utf8")) as ActivityIndex;
-		if (idx && idx.v === INDEX_VERSION && idx.files) return idx.files;
+		if (idx && idx.v === INDEX_VERSION && idx.files && typeof idx.files === "object" && !Array.isArray(idx.files)) {
+			return idx.files;
+		}
 	} catch {}
 	return {};
 }
 
 function saveIndex(home: string, files: Record<string, IndexEntry>): void {
+	const target = indexPath(home);
+	if (!existsSync(dirname(target))) return;
+	activityMemoryCache.delete(home);
+	const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
-		const target = indexPath(home);
-		const tmp = `${target}.${process.pid}.tmp`;
-		writeFileSync(tmp, JSON.stringify({ v: INDEX_VERSION, files }));
+		writeFileSync(tmp, JSON.stringify({ v: INDEX_VERSION, files }), { encoding: "utf8", mode: 0o600 });
 		renameSync(tmp, target);
-	} catch {}
+		chmodSync(target, 0o600);
+	} catch {
+		try { rmSync(tmp, { force: true }); } catch {}
+	}
 }
 
 function readUsageEntry(path: string, mtimeMs: number, size: number, mtime: Date): UsageEntry {
@@ -354,8 +388,45 @@ function aggregateIndexEntries(entries: Iterable<IndexEntry>): TokenActivity {
  * reconciles new files asynchronously in the background.
  */
 export function loadTokenActivityFromIndex(home: string = runtimeHome()): TokenActivity {
+	const st = statRegularIndex(home);
+	if (!st) {
+		activityMemoryCache.delete(home);
+		return aggregateIndexEntries([]);
+	}
+	const mem = activityMemoryCache.get(home);
+	if (mem && mem.ino === st.ino && mem.ctimeMs === st.ctimeMs && mem.mtimeMs === st.mtimeMs && mem.size === st.size) {
+		return mem.activity;
+	}
 	const cached = loadIndex(home);
-	return aggregateIndexEntries(Object.values(cached));
+	const activity = aggregateIndexEntries(Object.values(cached));
+	if (activityMemoryCache.size >= MAX_CACHED_HOMES) {
+		const oldest = activityMemoryCache.keys().next().value;
+		if (oldest !== undefined) activityMemoryCache.delete(oldest);
+	}
+	activityMemoryCache.set(home, { ino: st.ino, ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, activity });
+	return activity;
+}
+
+/**
+ * Trigger a deduplicated, throttled background refresh of `activity-index.json`.
+ * Never throws or blocks interactive `/usage` rendering.
+ */
+export function refreshTokenActivityInBackground(
+	home: string = runtimeHome(),
+	force = false,
+): void {
+	const now = Date.now();
+	if (inflightRefresh.has(home)) return;
+	const prev = lastRefreshAt.get(home) ?? 0;
+	if (!force && now - prev < REFRESH_COOLDOWN_MS) return;
+	lastRefreshAt.set(home, now);
+	const task = loadTokenActivityAsync(home)
+		.then(() => {})
+		.catch(() => {})
+		.finally(() => {
+			inflightRefresh.delete(home);
+		});
+	inflightRefresh.set(home, task);
 }
 
 async function collectActivityFilesAsync(
@@ -396,7 +467,10 @@ async function collectActivityFilesAsync(
 }
 
 /** Non-blocking incremental activity loader that yields between batches so the TUI never freezes. */
-export async function loadTokenActivityAsync(home: string = runtimeHome()): Promise<TokenActivity> {
+export async function loadTokenActivityAsync(
+	home: string = runtimeHome(),
+	options?: LoadTokenActivityOptions,
+): Promise<TokenActivity> {
 	const root = join(home, ".svelka", "projects");
 	const cached = loadIndex(home);
 	const next: Record<string, IndexEntry> = {};
@@ -429,34 +503,46 @@ export async function loadTokenActivityAsync(home: string = runtimeHome()): Prom
 		}
 	}
 
-	for (let i = 0; i < files.jsonl.length; i += STAT_BATCH) {
-		if (i > 0) await yieldTick();
-		const slice = files.jsonl.slice(i, i + STAT_BATCH);
-		const stats = await Promise.all(
-			slice.map(async (path) => {
-				try {
-					return { path, st: await stat(path) };
-				} catch {
-					return null;
+	if (options?.skipTaskDurations) {
+		for (const path of files.jsonl) {
+			const entry = cached[path];
+			if (entry && entry.k === "t") next[path] = entry;
+		}
+	} else {
+		for (let i = 0; i < files.jsonl.length; i += STAT_BATCH) {
+			if (i > 0) await yieldTick();
+			const slice = files.jsonl.slice(i, i + STAT_BATCH);
+			const stats = await Promise.all(
+				slice.map(async (path) => {
+					try {
+						return { path, st: await stat(path) };
+					} catch {
+						return null;
+					}
+				}),
+			);
+			for (const item of stats) {
+				if (!item) continue;
+				const { path, st } = item;
+				let entry = cached[path];
+				if (!entry || entry.k !== "t" || entry.m !== st.mtimeMs || entry.s !== st.size) {
+					entry = { k: "t", m: st.mtimeMs, s: st.size, t: taskDuration(path, st.size) };
+					dirty = true;
 				}
-			}),
-		);
-		for (const item of stats) {
-			if (!item) continue;
-			const { path, st } = item;
-			let entry = cached[path];
-			if (!entry || entry.k !== "t" || entry.m !== st.mtimeMs || entry.s !== st.size) {
-				entry = { k: "t", m: st.mtimeMs, s: st.size, t: taskDuration(path, st.size) };
-				dirty = true;
+				next[path] = entry;
 			}
-			next[path] = entry;
 		}
 	}
 
-	if (dirty || Object.keys(next).length !== Object.keys(cached).length) {
+	if (dirty || (!options?.skipTaskDurations && Object.keys(next).length !== Object.keys(cached).length)) {
 		saveIndex(home, next);
 	}
-	return aggregateIndexEntries(Object.values(next));
+	const activity = aggregateIndexEntries(Object.values(next));
+	const st = statRegularIndex(home);
+	if (st) {
+		activityMemoryCache.set(home, { ino: st.ino, ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, activity });
+	}
+	return activity;
 }
 
 /** Highest metered-token models first; legacy un-attributed sessions are excluded. */

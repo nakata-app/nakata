@@ -2,11 +2,15 @@ import type { LocalCommand } from "../types.ts";
 import { loadUsage } from "../../session/usage.ts";
 import { DEFAULT_THRESHOLD_TOKENS } from "../../agent/compaction.ts";
 import {
-	loadTokenActivity,
+	hasActivityIndex,
+	loadTokenActivityAsync,
+	loadTokenActivityFromIndex,
+	refreshTokenActivityInBackground,
 	renderCumulativeActivity,
 	renderDailyActivity,
 	renderWeeklyActivity,
 	recentCost,
+	type TokenActivity,
 } from "../../session/activity.ts";
 import { formatCost } from "../../cost-router/pricing.ts";
 
@@ -73,7 +77,7 @@ const DAY_MS = 86_400_000;
 
 /** Daily cost view: last 30 days, with per-day USD and 7-day rolling total. */
 function renderCostActivity(
-	activity: ReturnType<typeof loadTokenActivity>,
+	activity: TokenActivity,
 	now: Date = new Date(),
 ): string {
 	const rows: string[] = [];
@@ -122,6 +126,17 @@ function renderCostActivity(
 	].join("\n");
 }
 
+async function loadUsageActivity(): Promise<TokenActivity> {
+	if (hasActivityIndex()) {
+		const activity = loadTokenActivityFromIndex();
+		refreshTokenActivityInBackground();
+		return activity;
+	}
+	const activity = await loadTokenActivityAsync(undefined, { skipTaskDurations: true });
+	refreshTokenActivityInBackground(undefined, true);
+	return activity;
+}
+
 export const usageCommand: LocalCommand = {
 	type: "local",
 	name: "usage",
@@ -129,14 +144,14 @@ export const usageCommand: LocalCommand = {
 		"Show daily, weekly, cumulative, cost, or current-session token usage.",
 	async execute(_input, ctx) {
 		if (_input.args.length === 0 || _input.args[0] === "daily") {
-			return { content: renderDailyActivity(loadTokenActivity()) };
+			return { content: renderDailyActivity(await loadUsageActivity()) };
 		}
 		if (_input.args[0] === "weekly")
-			return { content: renderWeeklyActivity(loadTokenActivity()) };
+			return { content: renderWeeklyActivity(await loadUsageActivity()) };
 		if (_input.args[0] === "cumulative")
-			return { content: renderCumulativeActivity(loadTokenActivity()) };
+			return { content: renderCumulativeActivity(await loadUsageActivity()) };
 		if (_input.args[0] === "cost") {
-			return { content: renderCostActivity(loadTokenActivity()) };
+			return { content: renderCostActivity(await loadUsageActivity()) };
 		}
 		if (_input.args[0] !== "session") {
 			return {

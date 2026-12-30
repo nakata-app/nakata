@@ -1,9 +1,10 @@
 import { expect, test, beforeEach, afterEach } from "bun:test";
 import type { RouterEvent } from "./router.ts";
 import { createRouter } from "./router.ts";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectDir } from "../session/store.ts";
 
 let TEST_ROOT = "";
 let TEST_CWD = "";
@@ -177,4 +178,23 @@ test("Router uses the injected classifier on the slow path", async () => {
   expect(decision.workerType).toBe("research");
   expect(router.getState().routingStats.routerTokenUsage).toBe(42);
   router.stop();
+});
+
+test("Router ignores a symlinked .router-session pointer and recovers cleanly", async () => {
+  const first = createRouter(TEST_CWD, {}, TEST_HOME);
+  const firstId = first.getState().sessionId;
+  await first.route({ taskId: "t-symlink", triggerType: "github", content: "Check symlink resilience" });
+  first.stop();
+
+  const dir = projectDir(TEST_CWD, TEST_HOME);
+  const pointer = join(dir, ".router-session");
+  const decoy = join(TEST_ROOT, "decoy-pointer");
+  writeFileSync(decoy, "00000000-0000-4000-8000-000000000000\n");
+  rmSync(pointer, { force: true });
+  symlinkSync(decoy, pointer);
+
+  const restored = createRouter(TEST_CWD, {}, TEST_HOME);
+  expect(restored.getState().sessionId).toBe(firstId);
+  expect(restored.getState().activeSubscriptions.has("t-symlink")).toBe(true);
+  restored.stop();
 });

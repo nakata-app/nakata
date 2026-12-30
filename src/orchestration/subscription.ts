@@ -7,7 +7,7 @@
 
 import type { RouterEvent, RouteDecision } from "./router.ts";
 import { existsSync } from "node:fs";
-import { createSession, appendMessage, readSession, listSessions, resolveSessionPath } from "../session/store.ts";
+import { createSession, appendMessage, readSession, getSessionEntry, resolveSessionPath } from "../session/store.ts";
 import type { SessionHandle } from "../session/types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 
@@ -125,7 +125,7 @@ export class SubscriptionManager {
 		this.cwd = cwd;
 		this.home = home;
 		try {
-			const entry = listSessions(cwd, home, { limit: 1000 }).find((session) => session.id === routerSessionId);
+			const entry = getSessionEntry(routerSessionId, cwd, home);
 			if (entry) this.routerSession = { id: routerSessionId, path: entry.path };
 			else {
 				const path = resolveSessionPath(cwd, routerSessionId, home);
@@ -152,7 +152,7 @@ export class SubscriptionManager {
 					this.subscriptions.set(subscription.taskId, subscription);
 					for (const sessionId of subscription.spilledContextRefs ?? []) {
 						try {
-							const entry = listSessions(this.cwd, this.home, { limit: 1000 }).find((session) => session.id === sessionId);
+							const entry = getSessionEntry(sessionId, this.cwd, this.home);
 						if (entry) this.spillSessions.set(subscription.taskId, { id: sessionId, path: entry.path });
 						else this.spillSessions.set(subscription.taskId, { id: sessionId, path: resolveSessionPath(this.cwd, sessionId, this.home) });
 						} catch {}
@@ -317,7 +317,7 @@ export class SubscriptionManager {
 			let session = this.spillSessions.get(subscription.taskId);
 			if (!session && subscription.spilledContextRefs.length > 0) {
 				const sessionId = subscription.spilledContextRefs[0];
-				const entry = listSessions(this.cwd, this.home, { limit: 1000 }).find((item) => item.id === sessionId);
+				const entry = getSessionEntry(sessionId, this.cwd, this.home);
 				session = entry ? { id: sessionId, path: entry.path } : { id: sessionId, path: resolveSessionPath(this.cwd, sessionId, this.home) };
 				this.spillSessions.set(subscription.taskId, session);
 			}

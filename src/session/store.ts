@@ -260,6 +260,10 @@ export function readSessionHistoryPage(
 	pageSize: number,
 	beforeIndex: number = Number.POSITIVE_INFINITY,
 ): SessionHistoryPage {
+	if (!useSqlite) {
+		const mod = require("./jsonl-store.ts") as typeof import("./jsonl-store.ts");
+		return mod.readSessionHistoryPage(id, cwd, home, pageSize, beforeIndex);
+	}
 	const all = readSession(id, cwd, home);
 	const size = Math.max(0, Math.floor(pageSize));
 	const end = Number.isFinite(beforeIndex)
@@ -272,6 +276,23 @@ export function readSessionHistoryPage(
 		startIndex: start,
 	};
 }
+
+export function getSessionEntry(
+  id: string,
+  cwd: string,
+  home: string = runtimeHome(),
+  options: { includeArchived?: boolean; includeFirstUserLine?: boolean } = {},
+): SessionListEntry | undefined {
+  if (!useSqlite) {
+    const mod = require("./jsonl-store.ts") as typeof import("./jsonl-store.ts");
+    return mod.getSessionEntry(id, cwd, home, options);
+  }
+  return listSessions(cwd, home, {
+    includeArchived: options.includeArchived,
+    includeFirstUserLine: options.includeFirstUserLine,
+  }).find((entry) => entry.id === id);
+}
+
 export function listSessions(
   cwd: string,
   home: string = runtimeHome(),
