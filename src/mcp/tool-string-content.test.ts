@@ -46,7 +46,9 @@ describe("McpManager string content results", () => {
 		);
 		const prevHome = process.env.SVELKA_MCP_HOME;
 		process.env.SVELKA_MCP_HOME = home;
-		const manager = new McpManager(dir, {});
+		// Security proxy is orthogonal here and fails closed when Pipelock is not
+		// installed (CI runners have no ~/.nakata/security-tools/bin/pipelock).
+		const manager = new McpManager(dir, { securityMode: "off" });
 		await manager.start(() => {}, { forceLazy: true });
 		try {
 			const { ok, tools } = await manager.enableServer("strsrv");
