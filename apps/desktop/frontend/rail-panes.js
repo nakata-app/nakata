@@ -726,7 +726,9 @@ export function setupRailPanes(deps) {
 	}
 
 	// ---- Wiring -----------------------------------------------------------
-	railTabs.forEach((button) => button.addEventListener("click", () => showRailTab(button.dataset.railTab)));
+	for (const button of railTabs) {
+		button.addEventListener("click", () => showRailTab(button.dataset.railTab));
+	}
 	document.querySelector("#multi-exit")?.addEventListener("click", () => showRailTab("preview"));
 	document.addEventListener("nakata-interface-change", syncTerminalUi);
 	termInput?.addEventListener("keydown", (event) => {

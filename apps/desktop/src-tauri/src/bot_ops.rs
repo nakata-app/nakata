@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -86,20 +88,50 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-fn modified_nanos(meta: &std::fs::Metadata) -> u128 {
-    meta.modified()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified_ns: u128,
+    ctime_ns: i128,
+    inode: u64,
+    len: u64,
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    let modified_ns = meta
+        .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (ctime_ns, inode) = (
+        (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128),
+        meta.ino(),
+    );
+    #[cfg(not(unix))]
+    let (ctime_ns, inode) = (0, 0);
+    FileStamp {
+        modified_ns,
+        ctime_ns,
+        inode,
+        len: meta.len(),
+    }
+}
+
+/// Bypass the metadata cache for files modified within the last 2 seconds so
+/// coarse-mtime filesystems (e.g. 1s granularity) cannot serve stale contents
+/// after same-tick rewrites.
+const RECENT_WRITE_GUARD_NS: u128 = 2_000_000_000;
+
+fn is_recent_stamp(stamp: FileStamp, now_ns: u128) -> bool {
+    now_ns.saturating_sub(stamp.modified_ns) < RECENT_WRITE_GUARD_NS
+        || (stamp.ctime_ns > 0 && now_ns.saturating_sub(stamp.ctime_ns as u128) < RECENT_WRITE_GUARD_NS)
 }
 
 #[derive(Clone)]
 struct CachedApproval {
-    modified_ns: u128,
-    len: u64,
-    has_decision: bool,
-    decision_modified_ns: u128,
+    stamp: FileStamp,
+    decision_stamp: Option<FileStamp>,
     settled: bool,
     bot: String,
     run_id: String,
@@ -158,12 +190,22 @@ fn query_approvals(
     id_filter: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let dir = approvals_dir()?;
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    query_approvals_in(&dir, all, bot_filter, run_id_filter, id_filter)
+}
+
+fn query_approvals_in(
+    dir: &Path,
+    all: bool,
+    bot_filter: Option<&str>,
+    run_id_filter: Option<&str>,
+    id_filter: Option<&str>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(Vec::new());
     };
 
-    let mut json_entries: Vec<(String, PathBuf, u128, u64)> = Vec::new();
-    let mut decisions: HashMap<String, (PathBuf, u128)> = HashMap::new();
+    let mut json_entries: Vec<(String, PathBuf, FileStamp)> = Vec::new();
+    let mut decisions: HashMap<String, (PathBuf, FileStamp)> = HashMap::new();
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -178,79 +220,81 @@ fn query_approvals(
                 }
             }
             let Ok(meta) = entry.metadata() else { continue };
-            json_entries.push((id.to_string(), entry.path(), modified_nanos(&meta), meta.len()));
+            json_entries.push((id.to_string(), entry.path(), file_stamp(&meta)));
         } else if let Some(id) = file.strip_suffix(".decision") {
             if valid_approval_id(id) {
-                let dec_ns = entry.metadata().map(|m| modified_nanos(&m)).unwrap_or(0);
-                decisions.insert(id.to_string(), (entry.path(), dec_ns));
+                if let Ok(meta) = entry.metadata() {
+                    decisions.insert(id.to_string(), (entry.path(), file_stamp(&meta)));
+                }
             }
         }
     }
 
     let now = crate::now_iso();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let need_full_value = all || run_id_filter.is_some() || id_filter.is_some();
     let mut cache_updates: Vec<(PathBuf, Arc<CachedApproval>)> = Vec::new();
-    let mut misses: Vec<(String, PathBuf, u128, u64, bool, u128, Option<PathBuf>)> = Vec::new();
+    let mut misses: Vec<(String, PathBuf, FileStamp, Option<FileStamp>, Option<PathBuf>)> = Vec::new();
     let mut out: Vec<serde_json::Value> = Vec::new();
 
     {
         let guard = approval_cache().lock().unwrap();
-        for (id, path, mod_ns, len) in json_entries {
+        for (id, path, stamp) in json_entries {
             let decision_info = decisions.get(&id);
-            let has_decision = decision_info.is_some();
-            let decision_mod_ns = decision_info.map(|(_, ns)| *ns).unwrap_or(0);
+            let decision_stamp = decision_info.map(|(_, s)| *s);
+            let recently_written = is_recent_stamp(stamp, now_ns)
+                || decision_stamp.is_some_and(|ds| is_recent_stamp(ds, now_ns));
 
-            if let Some(cached) = guard.get(&path) {
-                if cached.modified_ns == mod_ns
-                    && cached.len == len
-                    && cached.has_decision == has_decision
-                    && cached.decision_modified_ns == decision_mod_ns
-                {
-                    let expired = !cached.settled
-                        && !cached.expires_at.is_empty()
-                        && cached.expires_at.as_str() < now.as_str();
-                    let is_pending = !cached.settled && !expired;
-                    if !all && !is_pending {
-                        continue;
-                    }
-                    if let Some(b) = bot_filter {
-                        if !cached.bot.is_empty() && cached.bot != b {
+            if !recently_written {
+                if let Some(cached) = guard.get(&path) {
+                    if cached.stamp == stamp && cached.decision_stamp == decision_stamp {
+                        let expired = !cached.settled
+                            && !cached.expires_at.is_empty()
+                            && cached.expires_at.as_str() < now.as_str();
+                        let is_pending = !cached.settled && !expired;
+                        if !all && !is_pending {
                             continue;
                         }
-                    }
-                    if let Some(r) = run_id_filter {
-                        if !cached.run_id.is_empty() && cached.run_id != r {
+                        if let Some(b) = bot_filter {
+                            if !cached.bot.is_empty() && cached.bot != b {
+                                continue;
+                            }
+                        }
+                        if let Some(r) = run_id_filter {
+                            if !cached.run_id.is_empty() && cached.run_id != r {
+                                continue;
+                            }
+                        }
+                        if let Some(ref base_val) = cached.value {
+                            let mut val = base_val.clone();
+                            if expired && val.get("status").and_then(|s| s.as_str()) == Some("pending") {
+                                val["status"] = serde_json::json!("expired");
+                            }
+                            let bot_ok = bot_filter.is_none_or(|b| val.get("bot").and_then(|x| x.as_str()) == Some(b));
+                            let run_ok = run_id_filter.is_none_or(|r| val.get("runId").and_then(|x| x.as_str()) == Some(r));
+                            let status_ok = all || val.get("status").and_then(|s| s.as_str()) == Some("pending");
+                            if bot_ok && run_ok && status_ok {
+                                out.push(val);
+                            }
                             continue;
                         }
-                    }
-                    if let Some(ref base_val) = cached.value {
-                        let mut val = base_val.clone();
-                        if expired && val.get("status").and_then(|s| s.as_str()) == Some("pending") {
-                            val["status"] = serde_json::json!("expired");
-                        }
-                        let bot_ok = bot_filter.is_none_or(|b| val.get("bot").and_then(|x| x.as_str()) == Some(b));
-                        let run_ok = run_id_filter.is_none_or(|r| val.get("runId").and_then(|x| x.as_str()) == Some(r));
-                        let status_ok = all || val.get("status").and_then(|s| s.as_str()) == Some("pending");
-                        if bot_ok && run_ok && status_ok {
-                            out.push(val);
-                        }
-                        continue;
                     }
                 }
             }
             misses.push((
                 id,
                 path,
-                mod_ns,
-                len,
-                has_decision,
-                decision_mod_ns,
+                stamp,
+                decision_stamp,
                 decision_info.map(|(p, _)| p.clone()),
             ));
         }
     }
 
-    for (_id, path, mod_ns, len, has_decision, decision_mod_ns, dec_path_opt) in misses {
+    for (_id, path, stamp, decision_stamp, dec_path_opt) in misses {
         let Ok(raw) = std::fs::read_to_string(&path) else { continue };
         // Fast pre-filter for settled approvals when polling pending-only or a specific runId:
         // avoids full serde_json DOM allocation across thousands of historical files.
@@ -259,14 +303,12 @@ fn query_approvals(
                 continue;
             }
         }
-        if !need_full_value && !has_decision && !raw.contains("pending") && !raw.contains("\\u") {
+        if !need_full_value && decision_stamp.is_none() && !raw.contains("pending") && !raw.contains("\\u") {
             cache_updates.push((
                 path,
                 Arc::new(CachedApproval {
-                    modified_ns: mod_ns,
-                    len,
-                    has_decision: false,
-                    decision_modified_ns: 0,
+                    stamp,
+                    decision_stamp: None,
                     settled: true,
                     bot: String::new(),
                     run_id: String::new(),
@@ -297,10 +339,8 @@ fn query_approvals(
         cache_updates.push((
             path,
             Arc::new(CachedApproval {
-                modified_ns: mod_ns,
-                len,
-                has_decision,
-                decision_modified_ns: decision_mod_ns,
+                stamp,
+                decision_stamp,
                 settled,
                 bot: bot.clone(),
                 run_id: run_id.clone(),
@@ -394,6 +434,17 @@ fn bot_run_detail_sync(
         return Err(format!("Invalid run id: {id}"));
     }
     let dir = runs_dir(&name)?;
+    let appr_dir = approvals_dir()?;
+    bot_run_detail_in(&dir, &appr_dir, &id, from, offset)
+}
+
+fn bot_run_detail_in(
+    dir: &Path,
+    appr_dir: &Path,
+    id: &str,
+    from: Option<usize>,
+    offset: Option<u64>,
+) -> Result<serde_json::Value, String> {
     let record = read_json(&dir.join(format!("{id}.json"))).map(settle_run).ok_or("No such run.")?;
     let from = from.unwrap_or(0);
 
@@ -489,7 +540,7 @@ fn bot_run_detail_sync(
     }
 
     let next = from + events.len();
-    let approvals = query_approvals(true, None, Some(id.as_str()), None)?;
+    let approvals = query_approvals_in(appr_dir, true, None, Some(id), None)?;
     Ok(serde_json::json!({
         "record": record,
         "events": events,
@@ -680,21 +731,18 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("test-bot-tail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let run_id = "20261230-050000-tail";
-        let runs_dir = tmp.join(".nakata/bots/runs/testbot");
-        let appr_dir = tmp.join(".nakata/bots/approvals");
-        std::fs::create_dir_all(&runs_dir).unwrap();
-        std::fs::create_dir_all(&appr_dir).unwrap();
+        let rdir = tmp.join("runs/testbot");
+        let adir = tmp.join("approvals");
+        std::fs::create_dir_all(&rdir).unwrap();
+        std::fs::create_dir_all(&adir).unwrap();
         std::fs::write(
-            runs_dir.join(format!("{run_id}.json")),
+            rdir.join(format!("{run_id}.json")),
             format!(r#"{{"id":"{run_id}","status":"running","pid":{}}}"#, std::process::id()),
         ).unwrap();
-        let events_path = runs_dir.join(format!("{run_id}.events.jsonl"));
+        let events_path = rdir.join(format!("{run_id}.events.jsonl"));
         std::fs::write(&events_path, "{\"type\":\"text\",\"content\":\"one\"}\n{\"type\":\"text\",").unwrap();
 
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", &tmp);
-
-        let d1 = bot_run_detail_sync("testbot".into(), run_id.into(), Some(0), Some(0)).unwrap();
+        let d1 = bot_run_detail_in(&rdir, &adir, run_id, Some(0), Some(0)).unwrap();
         assert_eq!(d1["events"].as_array().unwrap().len(), 1);
         assert_eq!(d1["events"][0]["content"], "one");
         assert_eq!(d1["truncated"], false);
@@ -703,7 +751,7 @@ mod tests {
         // Complete the partial second line and add a third.
         let mut f = std::fs::OpenOptions::new().append(true).open(&events_path).unwrap();
         f.write_all(b"\"content\":\"two\"}\n{\"type\":\"text\",\"content\":\"three\"}\n").unwrap();
-        let d2 = bot_run_detail_sync("testbot".into(), run_id.into(), Some(1), Some(off1)).unwrap();
+        let d2 = bot_run_detail_in(&rdir, &adir, run_id, Some(1), Some(off1)).unwrap();
         assert_eq!(d2["events"].as_array().unwrap().len(), 2);
         assert_eq!(d2["events"][0]["content"], "two");
         assert_eq!(d2["events"][1]["content"], "three");
@@ -712,12 +760,66 @@ mod tests {
 
         // Truncate/rotate file to smaller than off2 -> resets to 0 and sets truncated=true.
         std::fs::write(&events_path, "{\"type\":\"text\",\"content\":\"rotated\"}\n").unwrap();
-        let d3 = bot_run_detail_sync("testbot".into(), run_id.into(), Some(3), Some(off2)).unwrap();
+        let d3 = bot_run_detail_in(&rdir, &adir, run_id, Some(3), Some(off2)).unwrap();
         assert_eq!(d3["truncated"], true);
         assert_eq!(d3["events"].as_array().unwrap().len(), 1);
         assert_eq!(d3["events"][0]["content"], "rotated");
 
-        if let Some(h) = prev_home { std::env::set_var("HOME", h); }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn approval_cache_bypasses_recent_writes_and_detects_same_mtime_inode_or_ctime_changes() {
+        let tmp = std::env::temp_dir().join(format!("test-appr-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let adir = tmp.join("approvals");
+        std::fs::create_dir_all(&adir).unwrap();
+
+        let id = "20261230-050000-cw01";
+        let path = adir.join(format!("{id}.json"));
+        let pending_body = format!(
+            r#"{{"id":"{id}","bot":"cachebot","runId":"r1","status":"pending","createdAt":"2026-12-30T05:00:00Z","expiresAt":"2099-01-01T00:00:00Z"}}"#
+        );
+        // Same byte length as "pending" ("apprv01" == 7 chars).
+        let settled_body = format!(
+            r#"{{"id":"{id}","bot":"cachebot","runId":"r1","status":"apprv01","createdAt":"2026-12-30T05:00:00Z","expiresAt":"2099-01-01T00:00:00Z"}}"#
+        );
+        assert_eq!(pending_body.len(), settled_body.len());
+
+        // 1. Fresh write (within 2s of now): even if rewritten with exact same mtime & length,
+        //    the 2-second recent-write guard bypasses the cache and reads the new status.
+        std::fs::write(&path, &pending_body).unwrap();
+        let mtime_recent = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(query_approvals_in(&adir, false, Some("cachebot"), None, None).unwrap().len(), 1);
+
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all(settled_body.as_bytes()).unwrap();
+        f.set_modified(mtime_recent).unwrap();
+        drop(f);
+        assert_eq!(query_approvals_in(&adir, false, Some("cachebot"), None, None).unwrap().len(), 0);
+
+        // 2. Old mtime (> 10s ago): atomic rename keeping identical mtime & length still changes
+        //    inode/ctime_ns and invalidates the cache.
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let mut f2 = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        f2.write_all(pending_body.as_bytes()).unwrap();
+        f2.set_modified(old_mtime).unwrap();
+        drop(f2);
+        let stamp_a = file_stamp(&std::fs::metadata(&path).unwrap());
+        assert!(is_recent_stamp(stamp_a, std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+
+        let staging = adir.join("staging.tmp");
+        let fs_tmp = std::fs::File::create(&staging).unwrap();
+        (&fs_tmp).write_all(settled_body.as_bytes()).unwrap();
+        fs_tmp.set_modified(old_mtime).unwrap();
+        drop(fs_tmp);
+        std::fs::rename(&staging, &path).unwrap();
+        let stamp_b = file_stamp(&std::fs::metadata(&path).unwrap());
+        assert_eq!(stamp_a.modified_ns, stamp_b.modified_ns);
+        assert_eq!(stamp_a.len, stamp_b.len);
+        assert_ne!(stamp_a, stamp_b);
+        assert_eq!(query_approvals_in(&adir, false, Some("cachebot"), None, None).unwrap().len(), 0);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

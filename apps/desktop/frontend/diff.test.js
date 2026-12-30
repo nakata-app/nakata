@@ -143,8 +143,8 @@ test("diffLines reconstructs arbitrary random inputs accurately", () => {
 });
 
 test("diff handles 5,000-line inputs without quadratic blowup", () => {
-	const a = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n") + "\n";
-	const b = Array.from({ length: 5000 }, (_, i) => (i === 2500 ? "line 2500 edited" : `line ${i}`)).join("\n") + "\n";
+	const a = `${Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n")}\n`;
+	const b = `${Array.from({ length: 5000 }, (_, i) => (i === 2500 ? "line 2500 edited" : `line ${i}`)).join("\n")}\n`;
 	const res = unifiedDiffWithSummary("big.ts", a, b);
 	expect(res.added).toBe(1);
 	expect(res.removed).toBe(1);

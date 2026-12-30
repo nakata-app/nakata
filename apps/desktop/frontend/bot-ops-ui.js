@@ -188,7 +188,7 @@ export function setupBotOps({ invoke, i18n, botAvatar, showPanel, onTakeover }) 
 			if (!frame?.png_base64 || typeof frame.png_base64 !== "string" || frame.png_base64.length > 12_000_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(frame.png_base64)) {
 				throw new Error("SCREEN_CAPTURE_INVALID_FRAME");
 			}
-			screenImage.src = "data:image/png;base64," + frame.png_base64;
+			screenImage.src = `data:image/png;base64,${frame.png_base64}`;
 			screenImage.hidden = false;
 			screenStatus.textContent = i18n("Live · This Mac");
 			screenTimer = setTimeout(() => void captureScreen(mine), 1200);

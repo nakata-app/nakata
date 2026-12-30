@@ -459,7 +459,7 @@ export function createAnsiTerminal(opts = {}) {
 						seqStart = -1;
 					} else {
 						// ESC was not an ST; treat it as OSC content.
-						seq += "\u001b" + c;
+						seq += `\u001b${c}`;
 						mode = "osc";
 					}
 					break;

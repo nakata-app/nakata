@@ -133,7 +133,10 @@ const runOwners = new Map();
 const steeredSeen = new Map();
 function steeredFor(runId) {
 	let entry = steeredSeen.get(runId);
-	if (!entry) steeredSeen.set(runId, (entry = { fromEvents: [], fromResult: [] }));
+	if (!entry) {
+		entry = { fromEvents: [], fromResult: [] };
+		steeredSeen.set(runId, entry);
+	}
 	return entry;
 }
 
@@ -671,9 +674,11 @@ function clearLiveActivity(threadId, event) {
 	if (event.type === "tool_result" && cur.output?.id === event.id) liveActivity.set(threadId, { ...cur, output: undefined });
 }
 
+const ANSI_ESCAPE_RE = new RegExp("\\u001b\\[[0-9;?]*[A-Za-z]", "g");
+
 function liveOutputLines(text, max = 3) {
 	return String(text)
-		.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+		.replace(ANSI_ESCAPE_RE, "")
 		.split(/\r?\n|\r/)
 		.map((line) => line.trimEnd())
 		.filter((line) => line.trim())
@@ -984,7 +989,7 @@ function stepDetail(entry) {
 		// Tool output often carries terminal colour codes (Prettier, test
 		// runners); they are noise in a <pre>.
 		const text = (typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result))
-			.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+			.replace(ANSI_ESCAPE_RE, "");
 		pre.textContent = text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
 		box.append(pre);
 	}
@@ -1331,8 +1336,8 @@ function updateScrollLatestButton() {
 	if (!show) return;
 	// Keep the control inside the conversation's lower-right corner even
 	// when the editor, activity rail or window width changes.
-	scrollLatestButton.style.right = Math.max(12, window.innerWidth - rect.right + 22) + "px";
-	scrollLatestButton.style.bottom = Math.max(12, window.innerHeight - rect.bottom + 14) + "px";
+	scrollLatestButton.style.right = `${Math.max(12, window.innerWidth - rect.right + 22)}px`;
+	scrollLatestButton.style.bottom = `${Math.max(12, window.innerHeight - rect.bottom + 14)}px`;
 }
 
 function jumpToLatest(smooth = true) {
@@ -3524,9 +3529,9 @@ sessionsPanel = setupSessionsPanel({
 	renderThreadTabs();
 }
 
-navButtons.forEach((button) =>
-	button.addEventListener("click", () => showView(button.dataset.view)),
-);
+for (const button of navButtons) {
+	button.addEventListener("click", () => showView(button.dataset.view));
+}
 railPanes.syncTerminalUi();
 railPanes.setupWebPanes();
 setupMultiAgentStudio({ openChat: (url) => railPanes.openMultiChat(url), getWebUrl: () => railPanes.captureMultiChatUrl() });
