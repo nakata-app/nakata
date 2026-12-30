@@ -23,4 +23,11 @@ describe("secret output guard", () => {
 		const text = "Bearer short-token is an example, not a credential.";
 		expect(redactSecrets(text)).toEqual({ text, redacted: false });
 	});
+
+	test("redacts Google OAuth access tokens echoed in CLI stderr", () => {
+		const token = "ya29.a0ARr5M1testTokenBodyIsLongEnough12345";
+		const result = redactSecrets(`OAuth provider failed (1): access_token=${token} expired`);
+		expect(result.redacted).toBe(true);
+		expect(result.text).not.toContain(token);
+	});
 });

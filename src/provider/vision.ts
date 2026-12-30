@@ -14,6 +14,7 @@
 
 import type { ConversationMessage, } from "../types/core.ts";
 import { awaitWithSignal } from "../utils/abortable.ts";
+import { redactSecrets } from "../agent/secret-guard.ts";
 
 // ── Capability detection ────────────────────────────────────────────────────
 
@@ -421,7 +422,7 @@ async function callVisionProvider(
 		} catch {
 			/* ignore */
 		}
-		throw new Error(`HTTP ${res.status}${detail ? ` ${detail}` : ""}`);
+		throw new Error(`HTTP ${res.status}${detail ? ` ${redactSecrets(detail).text}` : ""}`);
 	}
 
 	const raw = await res.text();

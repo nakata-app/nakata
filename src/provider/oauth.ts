@@ -11,6 +11,7 @@ import type {
 } from "../types/core.ts";
 import type { LLMProvider, ProviderTransportCapabilities } from "./provider.ts";
 import { coerceToolInputBySchema } from "../tools/coerce-input.ts";
+import { redactSecrets } from "../agent/secret-guard.ts";
 
 type SvelkaEffort = CompletionRequest["reasoningEffort"];
 type OAuthEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -279,7 +280,7 @@ export class OAuthProvider implements LLMProvider {
 				const message = error instanceof Error ? error.message : String(error);
 				const missingCli = error instanceof OAuthCliMissingError;
 				if (process.env.NAKATA_TUI_ACTIVE !== "1" && !missingCli) {
-					process.stderr.write(`${JSON.stringify({ type: "OAUTH_PROVIDER_ERROR", model: this.model, attempt, willRetry: attempt < retries && !request.signal?.aborted, message: message.slice(0, 600) })}\n`);
+					process.stderr.write(`${JSON.stringify({ type: "OAUTH_PROVIDER_ERROR", model: this.model, attempt, willRetry: attempt < retries && !request.signal?.aborted, message: redactSecrets(message.slice(0, 600)).text })}\n`);
 				}
 				if (attempt >= retries || missingCli || request.signal?.aborted || message.startsWith("OAuth provider aborted")) throw error;
 			}
@@ -370,8 +371,8 @@ export class OAuthProvider implements LLMProvider {
 			const [code, stderr] = await Promise.all([proc.exited, stderrPromise]);
 			if (signal?.aborted) throw new Error("OAuth provider aborted");
 			if (stalled) throw new Error(`OAuth provider timed out (${stalled})`);
-			if (finalError) throw new Error(`OAuth provider failed: ${finalError.slice(0, 500)}`);
-			if (code !== 0 && finalText === null) throw new Error(`OAuth provider failed (${code}): ${stderr.slice(-500)}`);
+			if (finalError) throw new Error(`OAuth provider failed: ${redactSecrets(finalError.slice(0, 500)).text}`);
+			if (code !== 0 && finalText === null) throw new Error(`OAuth provider failed (${code}): ${redactSecrets(stderr.slice(-500)).text}`);
 			const text = (finalText ?? streamed).trim();
 			if (!text) throw new Error("OAuth provider returned empty output");
 			return text;
@@ -453,7 +454,7 @@ export class OAuthProvider implements LLMProvider {
 			if (timedOut) throw new Error(`OAuth provider timed out after ${timeoutMs}ms`);
 			if (code !== 0) {
 				throw new Error(
-					`OAuth provider failed (${code}): ${stderr.slice(-500)}`,
+					`OAuth provider failed (${code}): ${redactSecrets(stderr.slice(-500)).text}`,
 				);
 			}
 			const outputStats = await stat(output);

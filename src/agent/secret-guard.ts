@@ -28,6 +28,9 @@ const SECRET_PATTERNS: RegExp[] = [
 	/\bAKIA[0-9A-Z]{16}\b/g,
 	// Google API key
 	/\bAIza[0-9A-Za-z_-]{35}\b/g,
+	// Google OAuth access tokens (ya29.a0... and the newer ya29.-prefixed
+	// shapes); CLI stderr from OAuth helpers echoes these on auth failures.
+	/\bya29\.[A-Za-z0-9._-]{20,}\b/g,
 	// GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_) and fine-grained (github_pat_)
 	/\bgh[pousr]_[A-Za-z0-9]{36,}\b/g,
 	/\bgithub_pat_[A-Za-z0-9_]{60,}\b/g,
