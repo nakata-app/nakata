@@ -1,27 +1,38 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, type Stats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import { redactSecrets } from "../agent/secret-guard.ts";
+import { atomicWriteFile } from "../utils/atomic-write.ts";
 import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
 import { assertNoSymlinkAncestors } from "../utils/private-path.ts";
 import {
+	getCheckedSkillMdStamps,
 	injectableAgentSkills,
 	listAgentSkillsReadOnly,
 	parseAgentSkillInjectionMode,
 	primeAgentSkillsReadOnly,
 	recordSkillInjection,
 	recordSkillUse,
+	type AgentSkillInjectionMode,
 	type AgentSkillRecord,
 } from "../skills/store.ts";
 import {
+	lessonRollingRatio,
 	listAgentLessonsReadOnly,
 	primeAgentLessonsReadOnly,
 	recordLessonInjection,
 	recordLessonUse,
+	ROLLING_HARMFUL_RATIO,
 	type AgentLessonRecord,
 } from "./auto-lesson.ts";
-import { identifierTokens, injectableLessons, type LessonContext } from "./lesson-retrieval.ts";
+import {
+	identifierTokens,
+	isLessonApplicable,
+	isLessonTrialEligible,
+	type LessonContext,
+} from "./lesson-retrieval.ts";
+import { getRecordStamp, statStamp } from "./record-cache.ts";
 import {
 	activeGuardrailRecordsForInjection,
 	recordGuardrailEvidence,
@@ -45,13 +56,32 @@ export interface LearningExecutionReceipt {
 interface Candidate {
 	source: LearningSource;
 	name: string;
-	evidence: string;
 	body: string;
+	contentHash: string;
 	tokens: Set<string>;
 	quality: number;
 	successCount: number;
 	evidenceCount?: number;
 }
+
+interface SerializedCandidate {
+	source: "lesson" | "skill";
+	name: string;
+	body: string;
+	contentHash: string;
+	tokens: string[];
+	quality: number;
+	successCount: number;
+	evidenceCount?: number;
+}
+
+interface CandidatesDiskIndex {
+	version: number;
+	lessons: Record<string, { stamp: string; globallyInjectable: boolean; candidate: SerializedCandidate | null }>;
+	skills: Record<string, { recStamp: string; mdStamp: string; candidate: SerializedCandidate | null }>;
+}
+
+const CANDIDATES_INDEX_VERSION = 2;
 
 const GENERIC = new Set([
 	"the", "this", "that", "with", "from", "into", "then", "before", "after",
@@ -69,13 +99,41 @@ const GENERIC = new Set([
 	"nasil", "neden", "var", "yok", "ise", "kadar", "ayni", "tum", "hepsi", "sey",
 ]);
 
+const ASCII_ONLY_RE = /^[\x00-\x7F]*$/;
+const ASCII_IDENT_RE = /[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*/g;
+const ASCII_LOWER_IDENT_RE = /^[a-z0-9]+$/;
+const ASCII_ACRONYM_RE = /([A-Z])([A-Z][a-z])/g;
+const ASCII_CAMEL_RE = /([a-z0-9])([A-Z])/g;
 
 function hash(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
 }
 
 function tokens(value: string): Set<string> {
-	return new Set([...identifierTokens(value, 3)].filter((token) => !GENERIC.has(token)));
+	if (!ASCII_ONLY_RE.test(value)) {
+		return new Set([...identifierTokens(value, 3)].filter((token) => !GENERIC.has(token)));
+	}
+	const result = new Set<string>();
+	ASCII_IDENT_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = ASCII_IDENT_RE.exec(value)) !== null) {
+		const compound = match[0];
+		if (ASCII_LOWER_IDENT_RE.test(compound)) {
+			if (compound.length >= 3 && !GENERIC.has(compound)) result.add(compound);
+			continue;
+		}
+		const parts = compound
+			.replace(ASCII_ACRONYM_RE, "$1 $2")
+			.replace(ASCII_CAMEL_RE, "$1 $2")
+			.split(/[-_\s]+/);
+		const full = compound.toLowerCase();
+		if (parts.length > 1 && full.length >= 3 && !GENERIC.has(full)) result.add(full);
+		for (let i = 0; i < parts.length; i++) {
+			const part = parts[i]!.toLowerCase();
+			if (part.length >= 3 && !GENERIC.has(part)) result.add(part);
+		}
+	}
+	return result;
 }
 
 /** Neutral for no assessed outcomes; recent failures can temper lifetime wins. */
@@ -105,10 +163,34 @@ function skillPath(home: string, record: AgentSkillRecord): string {
 	return join(resolveNakataStateDir(home), "skills", record.name, "SKILL.md");
 }
 
-/** Reject symlinks in every ancestor and at the leaf before any prompt read. */
-function regularEvidenceStat(path: string): Stats | null {
-	try {
+function assertSafeAncestorsScoped(path: string, verifiedAncestors?: Set<string>): void {
+	if (!verifiedAncestors) {
 		assertNoSymlinkAncestors(path, "learning evidence");
+		return;
+	}
+	const resolved = resolve(path);
+	const parent = dirname(resolved);
+	const grandparent = dirname(parent);
+	if (!verifiedAncestors.has(grandparent)) {
+		assertNoSymlinkAncestors(grandparent, "learning evidence");
+		for (let cur = grandparent; ; cur = dirname(cur)) {
+			verifiedAncestors.add(cur);
+			const up = dirname(cur);
+			if (up === cur) break;
+		}
+	}
+	if (parent !== grandparent) {
+		const parentStat = lstatSync(parent, { throwIfNoEntry: false });
+		if (parentStat?.isSymbolicLink()) {
+			throw new Error(`learning evidence refuses symlink: ${parent}`);
+		}
+	}
+}
+
+/** Reject symlinks in every ancestor and at the leaf before any prompt read. */
+function regularEvidenceStat(path: string, verifiedAncestors?: Set<string>): Stats | null {
+	try {
+		assertSafeAncestorsScoped(path, verifiedAncestors);
 		const stat = lstatSync(path, { throwIfNoEntry: false });
 		return stat?.isFile() ? stat : null;
 	} catch {
@@ -116,8 +198,8 @@ function regularEvidenceStat(path: string): Stats | null {
 	}
 }
 
-function readEvidenceFile(path: string, maxBytes: number): string | null {
-	if (!regularEvidenceStat(path)) return null;
+function readEvidenceFile(path: string, maxBytes: number, skipStatCheck = false): string | null {
+	if (!skipStatCheck && !regularEvidenceStat(path)) return null;
 	let fd: number | undefined;
 	try {
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -135,8 +217,8 @@ function readEvidenceFile(path: string, maxBytes: number): string | null {
 	}
 }
 
-function skillBody(home: string, record: AgentSkillRecord): string | null {
-	const raw = readEvidenceFile(skillPath(home, record), MAX_SKILL_READ_BYTES);
+function skillBody(home: string, record: AgentSkillRecord, skipStatCheck = false): string | null {
+	const raw = readEvidenceFile(skillPath(home, record), MAX_SKILL_READ_BYTES, skipStatCheck);
 	if (raw === null) return null;
 	const match = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n?([\s\S]*)$/.exec(raw);
 	return (match?.[1] ?? raw).trim();
@@ -192,12 +274,17 @@ function usefulSnippet(value: string, matchedTokens: readonly string[], maxLengt
 	return picked.join(" ");
 }
 
-const lessonCandidateCache = new WeakMap<AgentLessonRecord, Candidate>();
+const lessonCandidateCache = new WeakMap<AgentLessonRecord, { globallyInjectable: boolean; candidate: Candidate | null }>();
 const skillCandidateCache = new WeakMap<AgentSkillRecord, { stamp: string; candidate: Candidate | null }>();
 
-function lessonCandidate(record: AgentLessonRecord): Candidate {
-	const cached = lessonCandidateCache.get(record);
-	if (cached) return cached;
+function isGloballyInjectableLesson(lesson: AgentLessonRecord): boolean {
+	if (!lesson.verified && !isLessonTrialEligible(lesson)) return false;
+	const rolling = lessonRollingRatio(lesson);
+	if (rolling !== null && rolling <= ROLLING_HARMFUL_RATIO) return false;
+	return true;
+}
+
+function buildLessonCandidate(record: AgentLessonRecord): Candidate {
 	const checks = record.applicability?.requiredChecks.length
 		? record.applicability.requiredChecks
 		: record.provenance.checks;
@@ -213,109 +300,465 @@ function lessonCandidate(record: AgentLessonRecord): Candidate {
 		...checks,
 		...(record.applicability?.triggerTokens ?? []),
 	].join(" ");
-	const candidate: Candidate = {
+	return {
 		source: "lesson",
 		name: record.name,
-		evidence,
 		body,
+		contentHash: hash(evidence),
 		tokens: tokens(evidence),
 		quality: empiricalQuality(record.successCount, record.failureCount, record.recentUses),
 		successCount: record.successCount,
 		evidenceCount: record.applicability?.supportingEpisodeIds.length,
 	};
-	lessonCandidateCache.set(record, candidate);
-	return candidate;
 }
 
-function skillCandidate(home: string, record: AgentSkillRecord): Candidate | null {
-	const stat = regularEvidenceStat(skillPath(home, record));
-	if (!stat) return null;
-	const stamp = `${stat.mtimeMs}:${stat.size}`;
-	const cached = skillCandidateCache.get(record);
-	if (cached?.stamp === stamp) return cached.candidate;
-	const body = skillBody(home, record);
-	let candidate: Candidate | null = null;
-	if (body) {
-		const evidence = [record.description, body, ...record.provenance.checks, ...(record.provenance.mutations ?? [])].join(" ");
-		candidate = {
-			source: "skill", name: record.name, evidence, body, tokens: tokens(evidence),
-			quality: Math.max(0.75, Math.min(1.25,
-				empiricalQuality(record.successCount, record.failureCount, record.recentUses)
-				+ Math.min(0.12, Math.max(0, (record.evidenceCount - 1) * 0.03)),
-			)),
-			successCount: record.successCount,
-			evidenceCount: record.evidenceCount,
-		};
+function buildSkillCandidate(home: string, record: AgentSkillRecord, skipStatCheck = false): Candidate | null {
+	const body = skillBody(home, record, skipStatCheck);
+	if (!body) return null;
+	const evidence = [
+		record.description,
+		body,
+		...record.provenance.checks,
+		...(record.provenance.mutations ?? []),
+	].join(" ");
+	return {
+		source: "skill",
+		name: record.name,
+		body,
+		contentHash: hash(evidence),
+		tokens: tokens(evidence),
+		quality: Math.max(
+			0.75,
+			Math.min(
+				1.25,
+				empiricalQuality(record.successCount, record.failureCount, record.recentUses) +
+					Math.min(0.12, Math.max(0, (record.evidenceCount - 1) * 0.03)),
+			),
+		),
+		successCount: record.successCount,
+		evidenceCount: record.evidenceCount,
+	};
+}
+
+function serializeCandidate(candidate: Candidate): SerializedCandidate {
+	return {
+		source: candidate.source as "lesson" | "skill",
+		name: candidate.name,
+		body: candidate.body,
+		contentHash: candidate.contentHash,
+		tokens: [...candidate.tokens],
+		quality: candidate.quality,
+		successCount: candidate.successCount,
+		...(candidate.evidenceCount !== undefined ? { evidenceCount: candidate.evidenceCount } : {}),
+	};
+}
+
+function deserializeCandidate(raw: unknown): Candidate | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const item = raw as Partial<SerializedCandidate>;
+	if (
+		(item.source !== "lesson" && item.source !== "skill") ||
+		typeof item.name !== "string" ||
+		typeof item.body !== "string" ||
+		typeof item.contentHash !== "string" ||
+		!Array.isArray(item.tokens) ||
+		typeof item.quality !== "number" ||
+		typeof item.successCount !== "number"
+	) {
+		return null;
 	}
-	skillCandidateCache.set(record, { stamp, candidate });
-	return candidate;
+	return {
+		source: item.source,
+		name: item.name,
+		body: item.body,
+		contentHash: item.contentHash,
+		tokens: new Set(item.tokens.filter((t): t is string => typeof t === "string")),
+		quality: item.quality,
+		successCount: item.successCount,
+		...(typeof item.evidenceCount === "number" ? { evidenceCount: item.evidenceCount } : {}),
+	};
+}
+
+function candidatesIndexPath(home: string): string {
+	return join(resolveNakataStateDir(home), "learning", "candidates.index.json");
+}
+
+function readCandidatesDiskIndex(
+	indexPath: string,
+	verifiedAncestors?: Set<string>,
+): CandidatesDiskIndex | null {
+	assertSafeAncestorsScoped(indexPath, verifiedAncestors);
+	const st = lstatSync(indexPath, { throwIfNoEntry: false });
+	if (!st) return null;
+	if (st.isSymbolicLink()) throw new Error(`learning evidence refuses symlink: ${indexPath}`);
+	if (!st.isFile()) return null;
+
+	let fd: number | undefined;
+	try {
+		fd = openSync(indexPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+		if (!fstatSync(fd).isFile()) return null;
+		const parsed = JSON.parse(readFileSync(fd, "utf8")) as Partial<CandidatesDiskIndex>;
+		if (
+			!parsed ||
+			typeof parsed !== "object" ||
+			parsed.version !== CANDIDATES_INDEX_VERSION ||
+			!parsed.lessons ||
+			typeof parsed.lessons !== "object" ||
+			Array.isArray(parsed.lessons) ||
+			!parsed.skills ||
+			typeof parsed.skills !== "object" ||
+			Array.isArray(parsed.skills)
+		) {
+			return null;
+		}
+		return parsed as CandidatesDiskIndex;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+			throw new Error(`learning evidence refuses symlink: ${indexPath}`);
+		}
+		return null;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+function writeCandidatesDiskIndex(indexPath: string, payload: CandidatesDiskIndex): void {
+	if (!existsSync(dirname(indexPath))) return;
+	try {
+		atomicWriteFile(indexPath, JSON.stringify(payload));
+	} catch (error) {
+		if (error instanceof Error && error.message.includes("symlink")) throw error;
+	}
+}
+
+type CompiledEntry =
+	| { kind: "lesson"; lesson: AgentLessonRecord; candidate: Candidate }
+	| { kind: "skill"; candidate: Candidate; mdStamp: string }
+	| { kind: "guardrail"; candidate: Candidate };
+
+interface HomeCompiledTable {
+	lessonsRef: readonly AgentLessonRecord[];
+	skillsRef: readonly AgentSkillRecord[];
+	skillMode: AgentSkillInjectionMode;
+	guardrailStamp: string;
+	guardrailCandidates: Candidate[];
+	skillMdStamps: Map<string, string>;
+	entries: CompiledEntry[];
+	invertedIndex: Map<string, CompiledEntry[]>;
+}
+
+const homeTableCache = new Map<string, HomeCompiledTable>();
+
+function addToInvertedIndex(index: Map<string, CompiledEntry[]>, entry: CompiledEntry): void {
+	for (const token of entry.candidate.tokens) {
+		let bucket = index.get(token);
+		if (!bucket) {
+			bucket = [entry];
+			index.set(token, bucket);
+		} else {
+			bucket.push(entry);
+		}
+	}
+}
+
+function getGuardrailSnapshot(
+	home: string,
+	verifiedAncestors: Set<string>,
+	previous?: HomeCompiledTable,
+): { stamp: string; candidates: Candidate[] } {
+	const guardrailsPath = join(resolveNakataStateDir(home), "failure-memory", "guardrails.json");
+	try {
+		assertSafeAncestorsScoped(guardrailsPath, verifiedAncestors);
+		const st = lstatSync(guardrailsPath, { throwIfNoEntry: false });
+		if (st?.isSymbolicLink()) {
+			throw new Error(`learning evidence refuses symlink: ${guardrailsPath}`);
+		}
+		const stamp = st?.isFile() ? statStamp(st) : "";
+		if (previous && previous.guardrailStamp === stamp) {
+			return { stamp, candidates: previous.guardrailCandidates };
+		}
+		if (!stamp) return { stamp: "", candidates: [] };
+		const guardrailCandidates = activeGuardrailRecordsForInjection(home).map((guardrail) => {
+			const body = `[ANTI-PATTERN]: ${guardrail.text}`;
+			return {
+				source: "guardrail" as const,
+				name: guardrail.id,
+				body,
+				contentHash: hash(guardrail.text),
+				tokens: tokens(guardrail.text),
+				quality: 1,
+				successCount: 0,
+			};
+		});
+		return { stamp, candidates: guardrailCandidates };
+	} catch {
+		// Advisory failure guardrails must never block candidate assembly
+		return { stamp: "err", candidates: [] };
+	}
+}
+
+function getOrBuildCompiledTable(home: string): HomeCompiledTable {
+	const lessons = listAgentLessonsReadOnly(home);
+	const skills = listAgentSkillsReadOnly(home);
+	const skillMode = parseAgentSkillInjectionMode(process.env.SVELKA_SKILL_EVIDENCE_MODE);
+	const cacheKey = `${resolve(home)}\0${skillMode}`;
+	const prev = homeTableCache.get(cacheKey);
+	const verifiedAncestors = new Set<string>();
+	const stateDir = resolveNakataStateDir(home);
+	const skillsDir = join(stateDir, "skills");
+
+	const guardrails = getGuardrailSnapshot(home, verifiedAncestors, prev);
+	const checkedMdStamps = getCheckedSkillMdStamps(home);
+	const indexPath = candidatesIndexPath(home);
+	assertSafeAncestorsScoped(indexPath, verifiedAncestors);
+	const idxStat = lstatSync(indexPath, { throwIfNoEntry: false });
+	if (idxStat?.isSymbolicLink()) {
+		throw new Error(`learning evidence refuses symlink: ${indexPath}`);
+	}
+
+	// Fast warm path: if underlying record arrays & guardrails & skill MD stats haven't changed, reuse!
+	if (
+		prev &&
+		prev.lessonsRef === lessons &&
+		prev.skillsRef === skills &&
+		prev.guardrailStamp === guardrails.stamp
+	) {
+		let skillsMatch = true;
+		for (const [name, expectedMdStamp] of prev.skillMdStamps) {
+			let actualMdStamp = checkedMdStamps?.get(name);
+			if (actualMdStamp === undefined) {
+				const st = regularEvidenceStat(join(skillsDir, name, "SKILL.md"), verifiedAncestors);
+				actualMdStamp = st ? statStamp(st) : "";
+			}
+			if (actualMdStamp !== expectedMdStamp) {
+				skillsMatch = false;
+				break;
+			}
+		}
+		if (skillsMatch) return prev;
+	}
+
+	// Cold / invalidated path: consult WeakMaps first, then candidates.index.json, then build.
+	let diskIndex: CandidatesDiskIndex | null | undefined;
+	let diskIndexLoaded = false;
+	const ensureDiskIndex = (): CandidatesDiskIndex | null => {
+		if (!diskIndexLoaded) {
+			diskIndexLoaded = true;
+			diskIndex = idxStat ? readCandidatesDiskIndex(indexPath, verifiedAncestors) : null;
+		}
+		return diskIndex ?? null;
+	};
+
+	const entries: CompiledEntry[] = [];
+	const invertedIndex = new Map<string, CompiledEntry[]>();
+	const skillMdStamps = new Map<string, string>();
+
+	const nextDiskLessons: CandidatesDiskIndex["lessons"] = {};
+	const nextDiskSkills: CandidatesDiskIndex["skills"] = {};
+	let diskDirty = false;
+	const seenLessonNames = new Set<string>();
+	const seenSkillNames = new Set<string>();
+
+	for (let i = 0; i < lessons.length; i++) {
+		const record = lessons[i]!;
+		seenLessonNames.add(record.name);
+		const recStamp = getRecordStamp(record);
+		let cached = lessonCandidateCache.get(record);
+
+		if (!cached && recStamp) {
+			const loaded = ensureDiskIndex();
+			const diskEntry = loaded?.lessons[record.name];
+			if (diskEntry && diskEntry.stamp === recStamp && typeof diskEntry.globallyInjectable === "boolean") {
+				if (!diskEntry.globallyInjectable) {
+					cached = { globallyInjectable: false, candidate: null };
+				} else {
+					const parsedCand = deserializeCandidate(diskEntry.candidate);
+					if (parsedCand) {
+						cached = { globallyInjectable: true, candidate: parsedCand };
+					}
+				}
+				if (cached) lessonCandidateCache.set(record, cached);
+			}
+		}
+
+		if (!cached) {
+			const globallyInjectable = isGloballyInjectableLesson(record);
+			const candidate = globallyInjectable ? buildLessonCandidate(record) : null;
+			cached = { globallyInjectable, candidate };
+			lessonCandidateCache.set(record, cached);
+			if (recStamp) diskDirty = true;
+		}
+
+		if (recStamp) {
+			nextDiskLessons[record.name] = {
+				stamp: recStamp,
+				globallyInjectable: cached.globallyInjectable,
+				candidate: cached.candidate ? serializeCandidate(cached.candidate) : null,
+			};
+		}
+
+		if (cached.globallyInjectable && cached.candidate) {
+			const entry: CompiledEntry = { kind: "lesson", lesson: record, candidate: cached.candidate };
+			entries.push(entry);
+			addToInvertedIndex(invertedIndex, entry);
+		}
+	}
+
+	const injectableSkills = injectableAgentSkills([...skills], skillMode);
+	for (let i = 0; i < injectableSkills.length; i++) {
+		const record = injectableSkills[i]!;
+		seenSkillNames.add(record.name);
+		const recStamp = getRecordStamp(record);
+		let mdStamp = checkedMdStamps?.get(record.name);
+		if (mdStamp === undefined) {
+			const mdStat = regularEvidenceStat(join(skillsDir, record.name, "SKILL.md"), verifiedAncestors);
+			mdStamp = mdStat ? statStamp(mdStat) : "";
+		}
+		skillMdStamps.set(record.name, mdStamp);
+
+		if (!mdStamp) {
+			if (recStamp) {
+				nextDiskSkills[record.name] = { recStamp, mdStamp: "", candidate: null };
+			}
+			continue;
+		}
+
+		const fullStamp = recStamp ? `${recStamp}|${mdStamp}` : mdStamp;
+		let candidate: Candidate | null | undefined;
+		const memHit = skillCandidateCache.get(record);
+		if (memHit && memHit.stamp === fullStamp) {
+			candidate = memHit.candidate;
+		}
+
+		if (candidate === undefined && recStamp) {
+			const loaded = ensureDiskIndex();
+			const diskEntry = loaded?.skills[record.name];
+			if (diskEntry && diskEntry.recStamp === recStamp && diskEntry.mdStamp === mdStamp) {
+				if (diskEntry.candidate === null) {
+					candidate = null;
+				} else {
+					const parsedCand = deserializeCandidate(diskEntry.candidate);
+					if (parsedCand) candidate = parsedCand;
+				}
+				if (candidate !== undefined) {
+					skillCandidateCache.set(record, { stamp: fullStamp, candidate });
+				}
+			}
+		}
+
+		if (candidate === undefined) {
+			candidate = buildSkillCandidate(home, record, true);
+			skillCandidateCache.set(record, { stamp: fullStamp, candidate });
+			if (recStamp) diskDirty = true;
+		}
+
+		if (recStamp) {
+			nextDiskSkills[record.name] = {
+				recStamp,
+				mdStamp,
+				candidate: candidate ? serializeCandidate(candidate) : null,
+			};
+		}
+
+		if (candidate) {
+			const entry: CompiledEntry = { kind: "skill", candidate, mdStamp };
+			entries.push(entry);
+			addToInvertedIndex(invertedIndex, entry);
+		}
+	}
+
+	for (let i = 0; i < guardrails.candidates.length; i++) {
+		const entry: CompiledEntry = { kind: "guardrail", candidate: guardrails.candidates[i]! };
+		entries.push(entry);
+		addToInvertedIndex(invertedIndex, entry);
+	}
+
+	if (!diskDirty && diskIndexLoaded) {
+		if (!diskIndex) {
+			if (lessons.length > 0 || injectableSkills.length > 0 || existsSync(indexPath)) {
+				diskDirty = true;
+			}
+		} else {
+			for (const name of Object.keys(diskIndex.lessons)) {
+				if (!seenLessonNames.has(name)) {
+					diskDirty = true;
+					break;
+				}
+			}
+			if (!diskDirty) {
+				for (const name of Object.keys(diskIndex.skills)) {
+					if (!seenSkillNames.has(name)) {
+						diskDirty = true;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	if (diskDirty && (lessons.length > 0 || injectableSkills.length > 0 || existsSync(indexPath))) {
+		writeCandidatesDiskIndex(indexPath, {
+			version: CANDIDATES_INDEX_VERSION,
+			lessons: nextDiskLessons,
+			skills: nextDiskSkills,
+		});
+	}
+
+	const compiled: HomeCompiledTable = {
+		lessonsRef: lessons,
+		skillsRef: skills,
+		skillMode,
+		guardrailStamp: guardrails.stamp,
+		guardrailCandidates: guardrails.candidates,
+		skillMdStamps,
+		entries,
+		invertedIndex,
+	};
+	homeTableCache.set(cacheKey, compiled);
+	return compiled;
 }
 
 export async function primeLearningCandidates(home: string): Promise<void> {
 	await Promise.all([primeAgentLessonsReadOnly(home), primeAgentSkillsReadOnly(home)]);
-	const lessons = injectableLessons([...listAgentLessonsReadOnly(home)]);
-	const skillMode = parseAgentSkillInjectionMode(process.env.SVELKA_SKILL_EVIDENCE_MODE);
-	const skills = injectableAgentSkills([...listAgentSkillsReadOnly(home)], skillMode);
-	const pause = () => new Promise((resolve) => setImmediate(resolve));
-	for (let i = 0; i < lessons.length; i++) {
-		lessonCandidate(lessons[i]!);
-		if (i % 50 === 49) await pause();
-	}
-	for (let i = 0; i < skills.length; i++) {
-		skillCandidate(home, skills[i]!);
-		if (i % 50 === 49) await pause();
-	}
+	getOrBuildCompiledTable(home);
 }
 
 function candidates(home: string, context?: LessonContext): Candidate[] {
-	const lessonCandidates = injectableLessons([...listAgentLessonsReadOnly(home)], context).map(lessonCandidate);
-	const skillMode = parseAgentSkillInjectionMode(process.env.SVELKA_SKILL_EVIDENCE_MODE);
-	const skillCandidates = injectableAgentSkills([...listAgentSkillsReadOnly(home)], skillMode).flatMap((record) => {
-		const candidate = skillCandidate(home, record);
-		return candidate ? [candidate] : [];
-	});
-	let guardrailCandidates: Candidate[] = [];
-	try {
-		guardrailCandidates = activeGuardrailRecordsForInjection(home).map((guardrail) => ({
-			source: "guardrail" as const,
-			name: guardrail.id,
-			evidence: guardrail.text,
-			body: `[ANTI-PATTERN]: ${guardrail.text}`,
-			tokens: tokens(guardrail.text),
-			quality: 1,
-			successCount: 0,
-		}));
-	} catch {
-		// Advisory failure guardrails must never block candidate assembly
+	const table = getOrBuildCompiledTable(home);
+	const out: Candidate[] = [];
+	for (let i = 0; i < table.entries.length; i++) {
+		const entry = table.entries[i]!;
+		if (entry.kind === "lesson" && !isLessonApplicable(entry.lesson, context)) continue;
+		out.push(entry.candidate);
 	}
-	return [...lessonCandidates, ...skillCandidates, ...guardrailCandidates];
+	return out;
 }
 
 /** Read fresh project evidence on every query, including within a running TUI.
  * Keep it out of the global lesson store: these patches have not been applied. */
-function developmentCandidates(cwd: string): Candidate[] {
+function developmentCandidates(cwd: string, verifiedAncestors?: Set<string>): Candidate[] {
 	let dir = resolve(cwd);
 	for (let depth = 0; depth < 64; depth += 1) {
 		const path = join(resolveNakataStateDir(dir), "learning", "development-lessons.md");
 		try {
-			assertNoSymlinkAncestors(path, "learning evidence");
+			assertSafeAncestorsScoped(path, verifiedAncestors);
 			const stat = lstatSync(path, { throwIfNoEntry: false });
 			// A missing file in a nested cwd is normal: look in the project root.
 			// A linked or non-file evidence path must never trigger parent fallback.
 			if (stat !== undefined) {
 				if (!stat.isFile()) return [];
-				const raw = readEvidenceFile(path, 16_384);
+				const raw = readEvidenceFile(path, 16_384, true);
 				if (raw === null) return [];
 				return raw.split(/^## /m).slice(1)
 				.filter(entry => entry.trim()).map((entry, index) => ({
 					source: "development" as const,
 					name: `${path}#${index + 1}`,
-					evidence: entry,
 					body: `Verified candidate only; not applied to the main checkout. ${[
 						entry.match(/^- Lesson: (.+)$/m)?.[1],
 						entry.match(/^- Goal: (.+)$/m)?.[1],
 						entry.trim(),
 					].filter(Boolean).join(" ").replace(/\s+/g, " ")}`,
+					contentHash: hash(entry),
 					tokens: tokens(entry),
 					quality: 1,
 					successCount: 0,
@@ -347,32 +790,60 @@ export function prepareLearningExecution(options: {
 		cwdDigest: hash(resolve(options.cwd)),
 		...(options.toolSchemaDigest ? { toolSchemaDigest: options.toolSchemaDigest } : {}),
 	};
-	const all = [...candidates(options.home, context), ...developmentCandidates(options.cwd)];
+	const table = getOrBuildCompiledTable(options.home);
+	const devCandidates = developmentCandidates(options.cwd, new Set<string>());
+
 	const documentFrequency = new Map<string, number>();
-	for (const candidate of all) {
-		for (const token of queryTokens) {
-			if (candidate.tokens.has(token)) {
-				documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
+	const matchedByCandidate = new Map<Candidate, string[]>();
+
+	for (const token of queryTokens) {
+		let df = 0;
+		const list = table.invertedIndex.get(token);
+		if (list) {
+			for (let i = 0; i < list.length; i++) {
+				const entry = list[i]!;
+				if (entry.kind === "lesson" && !isLessonApplicable(entry.lesson, context)) continue;
+				df += 1;
+				let matched = matchedByCandidate.get(entry.candidate);
+				if (!matched) {
+					matched = [token];
+					matchedByCandidate.set(entry.candidate, matched);
+				} else {
+					matched.push(token);
+				}
 			}
 		}
+		for (let i = 0; i < devCandidates.length; i++) {
+			const candidate = devCandidates[i]!;
+			if (!candidate.tokens.has(token)) continue;
+			df += 1;
+			let matched = matchedByCandidate.get(candidate);
+			if (!matched) {
+				matched = [token];
+				matchedByCandidate.set(candidate, matched);
+			} else {
+				matched.push(token);
+			}
+		}
+		if (df > 0) documentFrequency.set(token, df);
 	}
-	const ranked = all
-		.map((candidate) => {
-			const matchedTokens = [...queryTokens].filter((token) => candidate.tokens.has(token));
-			const score = matchedTokens.reduce(
-				(total, token) => total + 1 / (documentFrequency.get(token) ?? 1),
-				0,
-			);
-			return { candidate, matchedTokens, score: score * candidate.quality };
-		})
-		.filter((entry) => entry.score > 0)
-		.sort((a, b) =>
-			b.score - a.score ||
-			b.candidate.quality - a.candidate.quality ||
-			b.candidate.successCount - a.candidate.successCount ||
-			(b.candidate.evidenceCount ?? 0) - (a.candidate.evidenceCount ?? 0) ||
-			a.candidate.name.localeCompare(b.candidate.name),
-		);
+
+	const ranked: Array<{ candidate: Candidate; matchedTokens: string[]; score: number }> = [];
+	for (const [candidate, matchedTokens] of matchedByCandidate) {
+		let score = 0;
+		for (let i = 0; i < matchedTokens.length; i++) {
+			score += 1 / (documentFrequency.get(matchedTokens[i]!) ?? 1);
+		}
+		score *= candidate.quality;
+		if (score > 0) ranked.push({ candidate, matchedTokens, score });
+	}
+	ranked.sort((a, b) =>
+		b.score - a.score ||
+		b.candidate.quality - a.candidate.quality ||
+		b.candidate.successCount - a.candidate.successCount ||
+		(b.candidate.evidenceCount ?? 0) - (a.candidate.evidenceCount ?? 0) ||
+		a.candidate.name.localeCompare(b.candidate.name),
+	);
 	const strongest = ranked[0]?.score ?? 0;
 	const selected = ranked
 		.filter((entry) => entry.score >= strongest * 0.5)
@@ -405,7 +876,7 @@ export function prepareLearningExecution(options: {
 	const frozenSelections = Object.freeze(kept.map(({ candidate, matchedTokens }) => Object.freeze({
 		source: candidate.source,
 		name: candidate.name,
-		contentHash: hash(candidate.evidence),
+		contentHash: candidate.contentHash,
 		matchedTokens: Object.freeze([...matchedTokens]),
 	})));
 	return Object.freeze({
@@ -477,7 +948,7 @@ export function applyLearningOutcome(options: {
 	);
 	for (const item of options.receipt.selected) {
 		const current = currentByIdentity.get(`${item.source}:${item.name}`);
-		if (!current || hash(current.evidence) !== item.contentHash) continue;
+		if (!current || current.contentHash !== item.contentHash) continue;
 		if (!item.matchedTokens.some((token) => evidenceTokens.has(token))) continue;
 		if (item.source === "lesson") {
 			recordLessonUse({

@@ -16,7 +16,11 @@ import { runtimeHome } from "../profile/runtime.ts";
 import { atomicWriteFile } from "../utils/atomic-write.ts";
 import { withDirLock } from "../utils/dir-lock.ts";
 import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
-import { primeJsonRecordsCache, readJsonRecordsCached, type RecordCache } from "./record-cache.ts";
+import {
+	createIndexedRecordCache,
+	primeJsonRecordsIndexed,
+	readJsonRecordsIndexed,
+} from "./record-cache.ts";
 
 export type LessonKind = "do" | "avoid";
 
@@ -221,19 +225,32 @@ function readRecord(path: string): AgentLessonRecord {
 	return parseRecord(readFileSync(path, "utf8"));
 }
 
-const readOnlyLessonCache: RecordCache<AgentLessonRecord> = new Map();
+const readOnlyLessonCache = createIndexedRecordCache<AgentLessonRecord>();
 
 export function listAgentLessonsReadOnly(home: string = runtimeHome()): readonly AgentLessonRecord[] {
 	const paths = lessonLearningPaths(home);
 	assertLessonPathsSafe(paths);
-	if (!existsSync(paths.records)) return [];
-	return readJsonRecordsCached(paths.records, readRecord, readOnlyLessonCache);
+	return readJsonRecordsIndexed({
+		dir: paths.records,
+		indexPath: join(paths.root, "records.index.json"),
+		read: readRecord,
+		cache: readOnlyLessonCache,
+		rejectSymlinkEntries: true,
+		symlinkErrorPrefix: "lesson store",
+	});
 }
 
 export function primeAgentLessonsReadOnly(home: string = runtimeHome()): Promise<void> {
 	const paths = lessonLearningPaths(home);
 	assertLessonPathsSafe(paths);
-	return primeJsonRecordsCache(paths.records, parseRecord, readOnlyLessonCache);
+	return primeJsonRecordsIndexed({
+		dir: paths.records,
+		indexPath: join(paths.root, "records.index.json"),
+		read: readRecord,
+		cache: readOnlyLessonCache,
+		rejectSymlinkEntries: true,
+		symlinkErrorPrefix: "lesson store",
+	});
 }
 
 export function listAgentLessons(home: string = runtimeHome()): AgentLessonRecord[] {

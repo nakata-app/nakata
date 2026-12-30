@@ -2,7 +2,20 @@
 // reads only flat `key: value` pairs, which is all skill frontmatter
 // uses (name + description). Bodies are read lazily on invocation, not here.
 
-import { closeSync, type Dirent, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	type Dirent,
+	existsSync,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +23,16 @@ import type { SkillMeta, SkillSource } from "./types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { legacySvelkaStateHome, nakataStateHome } from "../compat/nakata-storage.ts";
-import { checkedSkill } from "./defense.ts";
+import { statStamp } from "../harness/record-cache.ts";
+import { atomicWriteFile } from "../utils/atomic-write.ts";
+import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
+import {
+	checkedSkillWithContext,
+	createSkillCheckContext,
+	DEFENSE_POLICY_VERSION,
+	type SkillCheckContext,
+	skillPinStamp,
+} from "./defense.ts";
 import { embeddedBuiltinSkills } from "./builtin.ts";
 
 // This module's own directory locates builtin source files for development.
@@ -108,8 +130,89 @@ function readFrontmatterFields(file: string): Record<string, string> | undefined
 	}
 }
 
+interface DiscoveryCacheEntry {
+	stamp: string;
+	name: string;
+	description: string;
+}
+
+interface DiscoveryDiskIndex {
+	version: number;
+	policyVersion: number;
+	entries: Record<string, DiscoveryCacheEntry>;
+}
+
+const DISCOVERY_INDEX_VERSION = 2;
+const DISCOVERY_PERSIST_MIN_ENTRIES = 8;
+const discoveryMemCache = new Map<string, DiscoveryCacheEntry>();
+
+function parseFrontmatterFieldsOnly(text: string): Record<string, string> {
+	const open = OPEN_FENCE_RE.exec(text);
+	if (!open) return {};
+	const afterOpen = text.slice(open[0].length);
+	const close = CLOSE_FENCE_RE.exec(afterOpen);
+	if (!close) return {};
+	return parseFrontmatterBlock(afterOpen.slice(0, close.index));
+}
+
+function discoveryIndexPath(): string {
+	return join(resolveNakataStateDir(runtimeHome()), "skills-discovery.index.json");
+}
+
+function readDiscoveryDiskIndex(indexPath: string): DiscoveryDiskIndex | null {
+	const st = lstatSync(indexPath, { throwIfNoEntry: false });
+	if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+	let fd: number | undefined;
+	try {
+		fd = openSync(indexPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+		if (!fstatSync(fd).isFile()) return null;
+		const parsed = JSON.parse(readFileSync(fd, "utf8")) as Partial<DiscoveryDiskIndex>;
+		if (
+			!parsed ||
+			typeof parsed !== "object" ||
+			parsed.version !== DISCOVERY_INDEX_VERSION ||
+			parsed.policyVersion !== DEFENSE_POLICY_VERSION ||
+			!parsed.entries ||
+			typeof parsed.entries !== "object" ||
+			Array.isArray(parsed.entries)
+		) {
+			return null;
+		}
+		return parsed as DiscoveryDiskIndex;
+	} catch {
+		return null;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+function writeDiscoveryDiskIndex(indexPath: string, entries: Record<string, DiscoveryCacheEntry>): void {
+	try {
+		atomicWriteFile(
+			indexPath,
+			JSON.stringify({
+				version: DISCOVERY_INDEX_VERSION,
+				policyVersion: DEFENSE_POLICY_VERSION,
+				entries,
+			}),
+		);
+	} catch {
+		// Best-effort cache write; read-only homes must still discover skills.
+	}
+}
+
 /** Scan one skills root for `<dir>/SKILL.md` entries. Missing root → []. */
-function scanRoot(root: string, source: SkillSource): SkillMeta[] {
+function scanRoot(
+	root: string,
+	source: SkillSource,
+	ctx?: SkillCheckContext,
+	diskState?: {
+		getDisk: () => DiscoveryDiskIndex | null;
+		nextEntries: Record<string, DiscoveryCacheEntry>;
+		markDirty: () => void;
+		scannedRoots: string[];
+	},
+): SkillMeta[] {
 	let entries: Dirent[];
 	try {
 		// Sorted so a same-name collision within one root resolves deterministically.
@@ -119,28 +222,93 @@ function scanRoot(root: string, source: SkillSource): SkillMeta[] {
 	} catch {
 		return [];
 	}
+	let rootReal = root;
+	try {
+		rootReal = realpathSync(root);
+	} catch {
+		/* keep unresolved */
+	}
+	if (diskState) diskState.scannedRoots.push(root.endsWith("/") ? root : `${root}/`);
+
 	const out: SkillMeta[] = [];
 	for (const entry of entries) {
 		const dir = join(root, entry.name);
-		if (!entry.isDirectory()) {
+		let dirReal: string;
+		if (entry.isDirectory()) {
+			dirReal = join(rootReal, entry.name);
+		} else {
 			if (!entry.isSymbolicLink()) continue;
 			try {
 				if (!statSync(dir).isDirectory()) continue;
+				dirReal = realpathSync(dir);
 			} catch {
 				continue;
 			}
 		}
 		const file = join(dir, "SKILL.md");
-		let fields;
+		if (source === "builtin") {
+			let fields: Record<string, string> | undefined;
+			try {
+				fields = readFrontmatterFields(file);
+			} catch {
+				continue;
+			}
+			if (!fields) continue;
+			const name = (fields.name || entry.name).trim();
+			const description = (fields.description || "(no description)").trim();
+			if (!name) continue;
+			out.push({ name, description, path: file, source });
+			continue;
+		}
+
+		const mdStat = lstatSync(file, { throwIfNoEntry: false });
+		if (!mdStat || !mdStat.isFile()) continue;
+
+		const checkCtx = ctx ?? createSkillCheckContext();
+		const pinStamp = skillPinStamp(dir, checkCtx);
+		const stamp = `${dirReal}|${statStamp(mdStat)}|${pinStamp}`;
+
+		const memHit = discoveryMemCache.get(file);
+		if (memHit && memHit.stamp === stamp) {
+			if (diskState) diskState.nextEntries[file] = memHit;
+			out.push({ name: memHit.name, description: memHit.description, path: file, source });
+			continue;
+		}
+
+		if (diskState) {
+			const diskIndex = diskState.getDisk();
+			const diskHit = diskIndex?.entries[file];
+			if (
+				diskHit &&
+				diskHit.stamp === stamp &&
+				typeof diskHit.name === "string" &&
+				typeof diskHit.description === "string"
+			) {
+				discoveryMemCache.set(file, diskHit);
+				diskState.nextEntries[file] = diskHit;
+				out.push({ name: diskHit.name, description: diskHit.description, path: file, source });
+				continue;
+			}
+		}
+
+		let fields: Record<string, string>;
 		try {
-			fields = source === "builtin" ? readFrontmatterFields(file) : parseFrontmatter(checkedSkill(file, true)).fields;
-		} catch { continue; }
-		if (!fields) continue;
+			const text = checkedSkillWithContext(file, true, checkCtx, dirReal);
+			fields = parseFrontmatterFieldsOnly(text);
+		} catch {
+			continue;
+		}
 		// name falls back to the directory name; a malformed/description-less skill
 		// still surfaces (a silent drop would confuse the user more than a stub line).
 		const name = (fields.name || entry.name).trim();
 		const description = (fields.description || "(no description)").trim();
 		if (!name) continue;
+		const cached: DiscoveryCacheEntry = { stamp, name, description };
+		discoveryMemCache.set(file, cached);
+		if (diskState) {
+			diskState.nextEntries[file] = cached;
+			diskState.markDirty();
+		}
 		out.push({ name, description, path: file, source });
 	}
 	return out;
@@ -221,12 +389,56 @@ export function loadSkills(cwd: string): SkillMeta[] {
 				return null;
 			}
 		});
+	const ctx = createSkillCheckContext();
+	const indexPath = discoveryIndexPath();
+	let diskLoaded = false;
+	let diskIndex: DiscoveryDiskIndex | null = null;
+	let diskDirty = false;
+	const nextEntries: Record<string, DiscoveryCacheEntry> = {};
+	const scannedRoots: string[] = [];
+	const diskState = {
+		getDisk: () => {
+			if (!diskLoaded) {
+				diskLoaded = true;
+				diskIndex = readDiscoveryDiskIndex(indexPath);
+			}
+			return diskIndex;
+		},
+		nextEntries,
+		markDirty: () => {
+			diskDirty = true;
+		},
+		scannedRoots,
+	};
+
+	let nonBuiltinCount = 0;
 	for (let i = 0; i < resolved.length; i++) {
 		const item = resolved[i];
 		if (!item || lastIndexByReal.get(item.real) !== i) continue;
-		for (const meta of scanRoot(item.root, item.source)) {
+		const metas = scanRoot(item.root, item.source, ctx, diskState);
+		nonBuiltinCount += metas.length;
+		for (const meta of metas) {
 			byName.set(meta.name, meta);
 		}
 	}
+
+	if (
+		diskDirty &&
+		(nonBuiltinCount >= DISCOVERY_PERSIST_MIN_ENTRIES || existsSync(indexPath)) &&
+		existsSync(resolveNakataStateDir(runtimeHome()))
+	) {
+		const disk = diskState.getDisk();
+		const merged: Record<string, DiscoveryCacheEntry> = {};
+		if (disk) {
+			for (const [k, v] of Object.entries(disk.entries)) {
+				if (!scannedRoots.some((r) => k.startsWith(r))) {
+					merged[k] = v;
+				}
+			}
+		}
+		Object.assign(merged, nextEntries);
+		writeDiscoveryDiskIndex(indexPath, merged);
+	}
+
 	return [...byName.values()];
 }

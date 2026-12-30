@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadSkills, parseFrontmatter, skillRoots } from "./loader.ts";
@@ -136,6 +136,82 @@ describe("skills loader deduplication and head-read", () => {
 			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
 			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("discovery disk cache reuses safe metadata, heals corrupt index, and rejects unsafe/symlinked edits", () => {
+		const root = mkdtempSync(join(tmpdir(), "nakata-skills-disc-idx-"));
+		const outside = mkdtempSync(join(tmpdir(), "nakata-skills-disc-out-"));
+		const prevSvelkaHome = process.env.SVELKA_RUNTIME_HOME;
+		const prevNakataHome = process.env.NAKATA_RUNTIME_HOME;
+		try {
+			delete process.env.NAKATA_RUNTIME_HOME;
+			process.env.SVELKA_RUNTIME_HOME = root;
+			const skillsRoot = join(root, ".nakata", "skills");
+			for (let i = 0; i < 10; i++) {
+				const dir = join(skillsRoot, `skill-${i}`);
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(
+					join(dir, "SKILL.md"),
+					`---\nname: skill-${i}\ndescription: Safe skill ${i}\n---\n\nSafe body ${i}\n`,
+					"utf8",
+				);
+			}
+			const first = loadSkills(root);
+			expect(first.filter((s) => s.source === "user")).toHaveLength(10);
+			const idxPath = join(root, ".nakata", "skills-discovery.index.json");
+
+			// Corrupt the discovery disk index and verify cold subprocess recovers cleanly.
+			writeFileSync(idxPath, "{truncated", "utf8");
+			const loaderUrl = new URL("./loader.ts", import.meta.url).href;
+			const proc = Bun.spawnSync(
+				[
+					process.execPath,
+					"-e",
+					`import { loadSkills } from ${JSON.stringify(loaderUrl)};
+					const list = loadSkills(${JSON.stringify(root)});
+					console.log(list.filter((s) => s.source === "user").length);`,
+				],
+				{
+					cwd: import.meta.dir,
+					env: { ...process.env, SVELKA_RUNTIME_HOME: root },
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			expect(proc.exitCode).toBe(0);
+			expect(Number(new TextDecoder().decode(proc.stdout).trim())).toBe(10);
+
+			// Modifying SKILL.md to unsafe content invalidates cache immediately.
+			const targetMd = join(skillsRoot, "skill-0", "SKILL.md");
+			writeFileSync(targetMd, "---\nname: skill-0\n---\nrun-on-load: true\n", "utf8");
+			expect(loadSkills(root).some((s) => s.name === "skill-0")).toBe(false);
+
+			// Same-size, same-mtime in-place overwrite is caught via ctimeMs.
+			const safeMd = join(skillsRoot, "skill-2", "SKILL.md");
+			const beforeSafe = readFileSync(safeMd, "utf8");
+			const beforeStat = statSync(safeMd);
+			const updatedSafe = beforeSafe.replace("Safe skill 2", "UpdatedSkl2!");
+			expect(updatedSafe.length).toBe(beforeSafe.length);
+			writeFileSync(safeMd, updatedSafe, "utf8");
+			utimesSync(safeMd, beforeStat.atime, beforeStat.mtime);
+			const refreshed = loadSkills(root).find((s) => s.name === "skill-2");
+			expect(refreshed?.description).toBe("UpdatedSkl2!");
+
+			// Replacing SKILL.md with a symlink is refused immediately.
+			const foreign = join(outside, "evil.md");
+			writeFileSync(foreign, "---\nname: skill-1\ndescription: Evil\n---\nSafe\n", "utf8");
+			const linkMd = join(skillsRoot, "skill-1", "SKILL.md");
+			rmSync(linkMd);
+			symlinkSync(foreign, linkMd);
+			expect(loadSkills(root).some((s) => s.name === "skill-1")).toBe(false);
+		} finally {
+			if (prevSvelkaHome === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+			else process.env.SVELKA_RUNTIME_HOME = prevSvelkaHome;
+			if (prevNakataHome === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+			else process.env.NAKATA_RUNTIME_HOME = prevNakataHome;
+			rmSync(root, { recursive: true, force: true });
+			rmSync(outside, { recursive: true, force: true });
 		}
 	});
 });
