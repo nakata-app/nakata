@@ -21,7 +21,7 @@
 
 import type { EpisodeOutcome } from "../evolution/types.ts";
 import { observeEvolution } from "../evolution/controller.ts";
-import { readEpisodeOutcomes } from "../evolution/store.ts";
+import { readRecentEpisodeOutcomes } from "../evolution/store.ts";
 import type { FailureCluster, EvolutionRecord } from "../evolution/self-improvement.ts";
 import type { AgentLessonRecord } from "./auto-lesson.ts";
 import { darwinRulesForInjection } from "./darwin-rules.ts";
@@ -183,7 +183,9 @@ export function runSelfImprovingPipeline(options: {
   // holdouts out of every mining input. This is observational only; the bounded
   // scheduler above remains the sole foreground-to-lab bridge.
   try {
-    const durableEpisodes = readEpisodeOutcomes(home === undefined ? undefined : { home }).slice(-50);
+    const durableEpisodes = readRecentEpisodeOutcomes(
+      home === undefined ? { limit: 50 } : { home, limit: 50 },
+    );
     const byId = new Map(durableEpisodes.map((item) => [item.episodeId, item]));
     byId.set(episode.episodeId, episode);
     for (const item of otherEpisodes) byId.set(item.episodeId, item);
