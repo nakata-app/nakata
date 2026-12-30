@@ -118,6 +118,12 @@ export class ToolRegistry {
 		return undefined;
 	}
 
+	/** Coerce raw model arguments using the registered tool's schema before gate/execution. */
+	normalizeInput(toolName: string, input: Record<string, unknown>): Record<string, unknown> {
+		const tool = this.get(toolName);
+		return tool ? coerceToolInputBySchema(tool.inputSchema, input) : input;
+	}
+
 	/** Return all registered tools in insertion order. */
 	all(): Tool[] {
 		return Array.from(this._tools.values());

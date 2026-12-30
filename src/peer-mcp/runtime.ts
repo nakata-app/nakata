@@ -204,6 +204,11 @@ export class PeerRuntime {
 			undefined,
 			undefined,
 			this.model,
+			undefined,
+			undefined,
+			{
+				normalizeInput: (name, input) => this.registry.normalizeInput(name, input),
+			},
 		);
 		this.runner = gated;
 	}

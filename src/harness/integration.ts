@@ -36,6 +36,7 @@ import {
   type Guardrail,
 } from "./failure-memory.ts";
 import {
+  calibrateNoiseFloor,
   recordEpisode,
   generateProposals,
   reviewProposals,
@@ -157,10 +158,21 @@ export function runSelfImprovingPipeline(options: {
   // Close the proposal loop on every episode when holdout checks did not fail:
   // without explicit Sleep held-out evidence, accepted proposals remain strictly "scoped".
   const holdoutFailed = result.regressionGate?.holdout?.verdict === "FAIL";
+  const empiricalNoiseFloor = calibrateNoiseFloor([episode, ...holdoutEpisodes, ...otherEpisodes]);
+  const withNoiseFloor = (ev: PromotionEvidence): PromotionEvidence =>
+    ev.noiseFloor === undefined && empiricalNoiseFloor !== undefined
+      ? { ...ev, noiseFloor: empiricalNoiseFloor }
+      : ev;
   const promotionOptions = options.promotionEvidence
     ? "proposalHash" in options.promotionEvidence
-      ? { defaultPromotion: options.promotionEvidence as PromotionEvidence }
-      : { promotionByProposalId: options.promotionEvidence as Record<string, PromotionEvidence> }
+      ? { defaultPromotion: withNoiseFloor(options.promotionEvidence as PromotionEvidence) }
+      : {
+          promotionByProposalId: Object.fromEntries(
+            Object.entries(options.promotionEvidence as Record<string, PromotionEvidence>).map(
+              ([id, ev]) => [id, withNoiseFloor(ev)],
+            ),
+          ),
+        }
     : undefined;
   result.proposalReview =
     holdoutFailed && !promotionOptions

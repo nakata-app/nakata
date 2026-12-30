@@ -125,3 +125,19 @@ export function coerceToolInputBySchema(
 	if (!schema || !isPlainObject(input)) return input;
 	return coerceObjectProps(schema, input, 0);
 }
+
+/**
+ * Coerce a tool call's arguments against the schema carried in ToolDefinition[],
+ * allowing runner gates to evaluate the exact normalized arguments executeTool will run.
+ */
+export function normalizeToolInputByDefinitions(
+	tools: ReadonlyArray<{ name: string; parametersJsonSchema: Record<string, unknown> }> | (() => ReadonlyArray<{ name: string; parametersJsonSchema: Record<string, unknown> }>),
+	toolName: string,
+	input: Record<string, unknown>,
+): Record<string, unknown> {
+	if (!isPlainObject(input)) return input;
+	const list = typeof tools === "function" ? tools() : tools;
+	const lower = toolName.toLowerCase();
+	const def = list.find((t) => t.name === toolName) ?? list.find((t) => t.name.toLowerCase() === lower);
+	return def ? coerceToolInputBySchema(def.parametersJsonSchema, input) : input;
+}

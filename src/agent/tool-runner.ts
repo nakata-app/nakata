@@ -13,8 +13,14 @@ import {
 import { clearModeOverride, getModeOverride } from "../permission/mode.ts";
 import { redactSecrets } from "./secret-guard.ts";
 import { isExternalToolName, wrapUntrustedContent } from "./input-guard.ts";
+import { checkTaskRuleViolation, type TaskConstraintRule } from "./task-intent.ts";
 import { classifyToolCallStake } from "../shadow/world-forge.ts";
 import type { ExecutionGuardSession } from "./execution-guard.ts";
+
+export interface ToolRunnerRuntimeGuards {
+	normalizeInput?: (toolName: string, input: Record<string, unknown>) => Record<string, unknown>;
+	taskRules?: TaskConstraintRule;
+}
 
 export interface ToolRunnerPermission {
 	config: PermissionConfig;
@@ -90,9 +96,61 @@ export function buildGatedToolRunner(
 	model?: string,
 	provider?: string,
 	executionGuard?: ExecutionGuardSession,
+	runtimeGuards?: ToolRunnerRuntimeGuards,
 ): { gate: (call: ToolCall) => Promise<GateOutcome>; exec: ToolExecutor } {
+	const normalizeCallInput = (call: ToolCall): void => {
+		if (!runtimeGuards?.normalizeInput) return;
+		if (!call.input || typeof call.input !== "object" || Array.isArray(call.input)) return;
+		const normalized = runtimeGuards.normalizeInput(call.name, call.input as Record<string, unknown>);
+		if (normalized !== call.input) call.input = normalized;
+	};
+	const runFinalBoundaryChecks = async (call: ToolCall): Promise<GateOutcome | null> => {
+		if (executionGuard) {
+			const guardCheck = await executionGuard.checkToolAllowed(
+				call.name,
+				(call.input ?? {}) as Record<string, unknown>,
+			);
+			if (!guardCheck.allowed) {
+				return {
+					approved: false,
+					result: {
+						content: guardCheck.reason ?? "Blocked by Execution Guard security boundary.",
+						isError: true,
+					},
+				};
+			}
+		}
+		if (isExternalToolName(call.name)) {
+			const serializedInput = stableCallInput(call.input);
+			if (redactSecrets(serializedInput).redacted) {
+				const fingerprint = createHash("sha256").update(serializedInput).digest("hex").slice(0, 16);
+				process.stderr.write("[blue-team] blocked credential-shaped data from outbound tool " + call.name + " (input sha256=" + fingerprint + ")");
+				process.stderr.write(String.fromCharCode(10));
+				return {
+					approved: false,
+					result: {
+						content: "Blocked by Nakata Blue Team: credential-shaped data cannot be sent to an external tool. Remove the secret or use a secure reference.",
+						isError: true,
+					},
+				};
+			}
+		}
+		const ruleViolation = checkTaskRuleViolation(
+			runtimeGuards?.taskRules,
+			call.name,
+			call.input as Record<string, unknown> | undefined,
+		);
+		if (ruleViolation) {
+			return {
+				approved: false,
+				result: { content: ruleViolation, isError: true },
+			};
+		}
+		return null;
+	};
 	const provenanceFor = (call: ToolCall) => ({ model: call.runtimeModel ?? model, provider: call.runtimeProvider ?? provider });
 	const exec: ToolExecutor = async call => {
+		normalizeCallInput(call);
 		const startedAt = performance.now();
 		const result = await executeTool(call);
 		if (executionGuard) {
@@ -129,36 +187,12 @@ export function buildGatedToolRunner(
 		return result;
 	};
 	const gate = async (call: ToolCall): Promise<GateOutcome> => {
-		if (executionGuard) {
-			const guardCheck = await executionGuard.checkToolAllowed(
-				call.name,
-				(call.input ?? {}) as Record<string, unknown>,
-			);
-			if (!guardCheck.allowed) {
-				return {
-					approved: false,
-					result: {
-						content: guardCheck.reason ?? "Blocked by Execution Guard security boundary.",
-						isError: true,
-					},
-				};
-			}
-		}
-		if (isExternalToolName(call.name)) {
-			const serializedInput = stableCallInput(call.input);
-			if (redactSecrets(serializedInput).redacted) {
-				const fingerprint = createHash("sha256").update(serializedInput).digest("hex").slice(0, 16);
-				process.stderr.write("[blue-team] blocked credential-shaped data from outbound tool " + call.name + " (input sha256=" + fingerprint + ")");
-				process.stderr.write(String.fromCharCode(10));
-				return {
-					approved: false,
-					result: {
-						content: "Blocked by Nakata Blue Team: credential-shaped data cannot be sent to an external tool. Remove the secret or use a secure reference.",
-						isError: true,
-					},
-				};
-			}
-		}
+		// Coerce schema-typed JSON strings BEFORE any security, rule, hook, or permission check
+		// so every gate inspects the same canonical input structure that executeTool runs.
+		normalizeCallInput(call);
+		const initialRejection = await runFinalBoundaryChecks(call);
+		if (initialRejection) return initialRejection;
+
 		let hookApproved = false;
 		if (hooks) {
 			const pre = await hooks.run("PreToolUse", { tool_name: call.name, tool_input: call.input, ...provenanceFor(call) }, call.name);
@@ -168,6 +202,11 @@ export function buildGatedToolRunner(
 			}
 			if (pre.updatedInput && call.input && typeof call.input === "object" && !Array.isArray(call.input)) {
 				call.input = { ...(call.input as Record<string, unknown>), ...pre.updatedInput };
+				// Re-coerce and re-run every security/Cyrene check against FINAL mutated arguments
+				// so a PreToolUse rewrite cannot smuggle secrets, guard tampers, or forbidden targets.
+				normalizeCallInput(call);
+				const postHookRejection = await runFinalBoundaryChecks(call);
+				if (postHookRejection) return postHookRejection;
 			}
 			hookApproved = pre.approved;
 		}

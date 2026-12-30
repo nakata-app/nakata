@@ -72,6 +72,8 @@ import {
 	type ExecutionGuardOptions,
 } from "./execution-guard.ts";
 import { buildGatedToolRunner, type ToolRunnerPermission } from "./tool-runner.ts";
+import { extractTaskRules } from "./task-intent.ts";
+import { normalizeToolInputByDefinitions } from "../tools/coerce-input.ts";
 import { createProviderAutoModeClassifier } from "../permission/auto-mode-llm.ts";
 import { userRequestText } from "./user-request.ts";
 import {
@@ -589,6 +591,10 @@ export async function* runQuery(
 			opts.model,
 			opts.provider.type,
 			guardSession ?? undefined,
+			{
+				normalizeInput: (name, input) => normalizeToolInputByDefinitions(opts.tools, name, input),
+				taskRules: extractTaskRules(messages),
+			},
 		),
 		isConcurrencySafe: opts.toolIsConcurrencySafe ?? (() => false),
 	};

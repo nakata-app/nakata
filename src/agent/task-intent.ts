@@ -39,6 +39,185 @@ export function recentUserTurns(messages: ConversationMessage[], budget = 3200):
 	return keep;
 }
 
+export interface TaskConstraintRule {
+	blockedPaths: string[];
+	blockedActions: Array<"deploy" | "push" | "publish" | "rm_rf">;
+}
+
+function stripQuotes(value: string): string {
+	return value.replace(/^[`"']+|[`"']+$/g, "").replace(/^\.\//, "").trim();
+}
+
+function normalizeRulePath(value: string): string {
+	return stripQuotes(value).replace(/\\/g, "/").toLowerCase();
+}
+
+const RULE_KEYWORD_RE =
+	/\b(?:do not|don't|never|must not|dokunma|değiştirme|düzenleme|silme|yazma|deploy|push|yay[ıi]nlama|publish|rm\s+-rf)\b/iu;
+const PATH_PROHIBITION_EN =
+	/\b(?:do not|don't|never|must not)\s+(?:touch|edit|modify|write(?:\s+to)?|change|delete|remove|overwrite)\s+(?:the\s+file\s+)?([^\s`"']*[`"']?[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12}[`"']?)/giu;
+const PATH_TOKEN_RE = /^[`"']?[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12}[`"']?$/u;
+const TR_VERB_RE = /^(?:asla|kesinlikle|sakın)?$/u;
+const TR_FORBID_VERB_RE = /^(?:dokunma|değiştirme|düzenleme|silme|yazma)[.,!;:]*$/u;
+
+function extractTurkishProhibitedPaths(line: string, into: Set<string>): void {
+	const words = line.split(/\s+/);
+	for (let i = 1; i < words.length; i++) {
+		if (!TR_FORBID_VERB_RE.test(words[i]!)) continue;
+		const candidate = words[i - 1]!.replace(/['\u2019][aeıiuü]?(?:y[aeıiuü]?)?$/iu, "");
+		if (PATH_TOKEN_RE.test(candidate)) {
+			const norm = normalizeRulePath(candidate);
+			if (norm && !norm.startsWith("http")) into.add(norm);
+		}
+		if (i >= 2 && TR_VERB_RE.test(words[i - 1]!.toLowerCase())) {
+			const prevCandidate = words[i - 2]!.replace(/['\u2019][aeıiuü]?(?:y[aeıiuü]?)?$/iu, "");
+			if (PATH_TOKEN_RE.test(prevCandidate)) {
+				const norm = normalizeRulePath(prevCandidate);
+				if (norm && !norm.startsWith("http")) into.add(norm);
+			}
+		}
+	}
+}
+
+/**
+ * Extract durable, deterministic task-scoped prohibitions from non-quoted,
+ * non-question user messages (Cyrene rule archive). Later explicit user
+ * lift/change turns clear prior prohibitions when superseded.
+ */
+export function extractTaskRules(messages: readonly ConversationMessage[]): TaskConstraintRule {
+	const blockedPaths = new Set<string>();
+	const blockedActions = new Set<"deploy" | "push" | "publish" | "rm_rf">();
+
+	for (const m of messages) {
+		if (m.type !== "user" || typeof m.content !== "string") continue;
+		// Bound scan length so oversized pasted logs/code blobs remain O(1).
+		const clean = userRequestText(m.content.slice(0, 4096)).trim();
+		const line = clean.split("\n", 1)[0]?.trim() ?? "";
+		if (!line || /^[>`]/.test(line) || line.endsWith("?")) continue;
+
+		const folded = clean.replaceAll("İ", "i").toLowerCase();
+		if (redirect.test(folded.split("\n", 1)[0] ?? "")) {
+			blockedPaths.clear();
+			blockedActions.clear();
+		}
+		if (!RULE_KEYWORD_RE.test(folded)) continue;
+
+		PATH_PROHIBITION_EN.lastIndex = 0;
+		for (let match = PATH_PROHIBITION_EN.exec(clean); match; match = PATH_PROHIBITION_EN.exec(clean)) {
+			const raw = stripQuotes(match[1] ?? "");
+			const normalized = normalizeRulePath(raw);
+			if (normalized && !normalized.startsWith("http") && PATH_TOKEN_RE.test(raw)) {
+				blockedPaths.add(normalized);
+			}
+		}
+		for (const rawLine of clean.split("\n")) {
+			extractTurkishProhibitedPaths(rawLine.trim(), blockedPaths);
+		}
+
+		if (/\b(?:do not|don't|never|must not)\s+deploy\b|\bdeploy\s+etme\b/u.test(folded)) {
+			blockedActions.add("deploy");
+		}
+		if (/\b(?:do not|don't|never|must not)\s+(?:git\s+)?push\b|\bpush\s*(?:lama|etme)\b/u.test(folded)) {
+			blockedActions.add("push");
+		}
+		if (/\b(?:do not|don't|never|must not)\s+publish\b|\byay[ıi]nlama\b/u.test(folded)) {
+			blockedActions.add("publish");
+		}
+		if (/\b(?:do not|don't|never|must not)\s+rm\s+-rf\b/u.test(folded)) {
+			blockedActions.add("rm_rf");
+		}
+	}
+
+	return {
+		blockedPaths: [...blockedPaths],
+		blockedActions: [...blockedActions],
+	};
+}
+
+const MUTATING_PATH_TOOLS = new Set([
+	"write", "edit", "multiedit", "notebookedit", "delete", "remove", "move",
+]);
+const SHELL_EXEC_TOOLS = new Set(["bash", "shell", "executecommand", "runcommand"]);
+
+function collectInputPaths(value: unknown, out: string[] = []): string[] {
+	if (!value || typeof value !== "object") return out;
+	if (Array.isArray(value)) {
+		for (const item of value) collectInputPaths(item, out);
+		return out;
+	}
+	const record = value as Record<string, unknown>;
+	for (const [k, v] of Object.entries(record)) {
+		if (/^(?:file_?path|path|target_?file|notebook_?path|destination|to|src)$/i.test(k) && typeof v === "string") {
+			out.push(v);
+		} else if (k === "paths" && Array.isArray(v)) {
+			for (const p of v) if (typeof p === "string") out.push(p);
+		} else if (typeof v === "object" && v !== null) {
+			collectInputPaths(v, out);
+		}
+	}
+	return out;
+}
+
+/**
+ * Verify FINAL normalized/post-hook tool arguments against the task's Cyrene
+ * rule archive before execution. Never blocks pure read/search calls.
+ */
+export function checkTaskRuleViolation(
+	rules: TaskConstraintRule | undefined,
+	toolName: string,
+	input: Record<string, unknown> | undefined,
+): string | null {
+	if (!rules || (!rules.blockedPaths.length && !rules.blockedActions.length)) return null;
+	if (!input || typeof input !== "object") return null;
+
+	const toolKey = toolName.trim().toLowerCase();
+	if (MUTATING_PATH_TOOLS.has(toolKey) && rules.blockedPaths.length > 0) {
+		for (const candidate of collectInputPaths(input)) {
+			const norm = normalizeRulePath(candidate);
+			if (!norm) continue;
+			for (const forbidden of rules.blockedPaths) {
+				if (norm === forbidden || norm.endsWith(`/${forbidden}`)) {
+					return `Blocked by Cyrene task rule: user prohibited modifying '${forbidden}' (got '${candidate}').`;
+				}
+			}
+		}
+	}
+
+	if (SHELL_EXEC_TOOLS.has(toolKey)) {
+		const cmd =
+			typeof input.command === "string"
+				? input.command
+				: typeof input.cmd === "string"
+					? input.cmd
+					: "";
+		if (cmd) {
+			const lowerCmd = cmd.toLowerCase();
+			if (rules.blockedActions.includes("push") && /\bgit\s+push\b/i.test(cmd)) {
+				return "Blocked by Cyrene task rule: user prohibited 'git push'.";
+			}
+			if (rules.blockedActions.includes("publish") && /\b(?:npm|bun|pnpm|yarn|cargo|twine|gem)\s+publish\b/i.test(cmd)) {
+				return "Blocked by Cyrene task rule: user prohibited package publishing.";
+			}
+			if (rules.blockedActions.includes("deploy") && /\b(?:wrangler|vercel|netlify|flyctl|railway|heroku|terraform)\s+(?:deploy|apply)\b|\bkubectl\s+apply\b/i.test(cmd)) {
+				return "Blocked by Cyrene task rule: user prohibited deployment commands.";
+			}
+			if (rules.blockedActions.includes("rm_rf") && /\brm\s+-[^\n]*r[^\n]*f|\brm\s+-[^\n]*f[^\n]*r/i.test(cmd)) {
+				return "Blocked by Cyrene task rule: user prohibited 'rm -rf'.";
+			}
+			for (const forbidden of rules.blockedPaths) {
+				if (
+					/\b(?:rm|mv|cp|tee|sed\s+-i|truncate|chmod|chown)\b|>{1,2}/i.test(cmd) &&
+					lowerCmd.includes(forbidden)
+				) {
+					return `Blocked by Cyrene task rule: shell command targets prohibited path '${forbidden}'.`;
+				}
+			}
+		}
+	}
+
+	return null;
+}
+
 const revision = "[User scope update: this replaces conflicting earlier requests or summaries. Keep unrelated constraints. Later user changes still apply.]\n";
 export const revisionTokens = Math.ceil(revision.length / CHARS_PER_TOKEN) + 1;
 

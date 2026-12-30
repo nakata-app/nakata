@@ -16,7 +16,10 @@ import {
 	acceptProposal,
 	analyzePatterns,
 	acceptedImprovementsForInjection,
+	calibrateNoiseFloor,
+	computeRsiVerificationTax,
 	evaluatePromotion,
+	formatMetaImprovementSummary,
 	generateProposals,
 	listAppliedProposals,
 	recordEpisode,
@@ -433,4 +436,25 @@ test("CLS-RSI: evaluatePromotion and acceptProposal prevent unverified permanent
 	expect(finalApplied.find((p) => p.id === first!.id)?.promotionTier).toBe("permanent");
 	expect(finalApplied.find((p) => p.id === first!.id)?.verificationTokens).toBe(600);
 	expect(finalApplied.some((p) => p.id === second!.id)).toBe(false);
+
+	const tax = computeRsiVerificationTax(h);
+	expect(tax.totalVerificationTokens).toBe(920);
+	expect(tax.permanentCount).toBe(1);
+	expect(tax.rejectedCount).toBe(1);
+	expect(tax.acceptedCount).toBe(finalApplied.length);
+	expect(tax.tokensPerAccepted).toBe(Math.round(920 / finalApplied.length));
+	expect(tax.episodeTotalTokens).toBeGreaterThan(0);
+	expect(tax.verificationShare).toBeGreaterThan(0);
+	expect(formatMetaImprovementSummary(h)).toContain("verification tokens: 920");
+
+	expect(calibrateNoiseFloor([failedEpisode("a"), failedEpisode("b")])).toBeUndefined();
+	const calibrated = calibrateNoiseFloor([
+		{ ...failedEpisode("c1"), outcome: "VERIFIED", checks: [{ name: "t", status: "passed", required: true, durationMs: 1 }] },
+		{ ...failedEpisode("c2"), checks: [{ name: "t", status: "failed", required: true, durationMs: 1 }] },
+		{ ...failedEpisode("c3"), outcome: "VERIFIED", checks: [{ name: "t", status: "passed", required: true, durationMs: 1 }] },
+		{ ...failedEpisode("c4"), checks: [{ name: "t", status: "failed", required: true, durationMs: 1 }] },
+	]);
+	expect(calibrated).toBeDefined();
+	expect(calibrated!).toBeGreaterThanOrEqual(0.01);
+	expect(calibrated!).toBeLessThanOrEqual(0.25);
 });

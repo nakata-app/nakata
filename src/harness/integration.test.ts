@@ -250,6 +250,36 @@ describe("runSelfImprovingPipeline", () => {
 			expect(promoted.proposalReview?.accepted.length).toBeGreaterThan(0);
 			expect(promoted.report).toContain("tier=permanent");
 			expect(promoted.report).toContain("verificationTokens=777");
+
+			// Seed checked outcomes and confirm omitted noiseFloor calibrates automatically without crashing
+			const calibrated = runSelfImprovingPipeline({
+				episode: baseEpisode({
+					episodeId: "ok-5",
+					outcome: "VERIFIED",
+					toolTrace: [tool("Edit", false)],
+					checks: [check("unit", "passed")],
+					stopReason: "stop",
+				}),
+				otherEpisodes: [
+					baseEpisode({ episodeId: "cal-1", outcome: "VERIFIED", checks: [check("unit", "passed")] }),
+					baseEpisode({ episodeId: "cal-2", outcome: "FAILED", checks: [check("unit", "failed")] }),
+				],
+				holdoutEpisodes: [baseEpisode({
+					episodeId: "holdout-good-2",
+					outcome: "VERIFIED",
+					checks: [check("unit", "passed")],
+				})],
+				promotionEvidence: {
+					proposalHash: "prop-int-2",
+					baselineHash: "base-int-2",
+					fixed: 2,
+					negativeFlips: 0,
+					heldOutDelta: -0.02,
+					verificationTokens: 120,
+				},
+				home: isolated,
+			});
+			expect(calibrated.report).toContain("verification tokens:");
 		} finally {
 			rmSync(isolated, { recursive: true, force: true });
 		}

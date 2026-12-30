@@ -965,6 +965,101 @@ export function acceptedImprovementsForInjection(
   return lines;
 }
 
+export interface RsiVerificationTax {
+  totalVerificationTokens: number;
+  acceptedCount: number;
+  permanentCount: number;
+  scopedCount: number;
+  rejectedCount: number;
+  tokensPerAccepted: number;
+  medianVerificationTokens: number;
+  p90VerificationTokens: number;
+  episodeTotalTokens: number;
+  verificationShare: number;
+}
+
+/**
+ * Calibrate held-out evaluation noise floor from recent verified/failed episode
+ * outcomes (binomial standard error over checked episodes). Returns undefined
+ * when fewer than 3 checked episodes exist so uncalibrated guesses never override.
+ */
+export function calibrateNoiseFloor(
+  episodes: readonly EpisodeOutcome[],
+  minFloor = 0.01,
+  maxFloor = 0.25,
+): number | undefined {
+  const checked = episodes.filter((ep) => ep.checks.length > 0 && ep.outcome !== "INCONCLUSIVE");
+  if (checked.length < 3) return undefined;
+  const passes = checked.filter((ep) => ep.outcome === "VERIFIED").length;
+  const p = passes / checked.length;
+  const se = Math.sqrt(Math.max(0, p * (1 - p)) / checked.length);
+  return Math.min(maxFloor, Math.max(minFloor, Number(se.toFixed(4))));
+}
+
+function quantile(sorted: readonly number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1));
+  return sorted[idx]!;
+}
+
+/** Measure real RSI verification token tax distribution without blind fixed cutoffs. */
+export function computeRsiVerificationTax(
+  home: string = runtimeHome(),
+  episodes?: readonly EpisodeOutcome[],
+): RsiVerificationTax {
+  const paths = metaPaths(home);
+  const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+  const applied = readJsonArray<ImprovementProposal>(paths.applied);
+  const tokenSamples = proposals
+    .map((p) => p.verificationTokens)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  const totalVerificationTokens = proposals.reduce(
+    (sum, p) => sum + (typeof p.verificationTokens === "number" && Number.isFinite(p.verificationTokens) ? p.verificationTokens : 0),
+    0,
+  );
+  const acceptedCount = applied.length;
+  const permanentCount = applied.filter((p) => p.promotionTier === "permanent").length;
+  const scopedCount = acceptedCount - permanentCount;
+  const rejectedCount = proposals.filter((p) => p.status === "rejected").length;
+  const tokensPerAccepted = acceptedCount > 0 ? Math.round(totalVerificationTokens / acceptedCount) : 0;
+
+  let episodeTotalTokens = 0;
+  if (episodes && episodes.length > 0) {
+    episodeTotalTokens = episodes.reduce(
+      (sum, ep) => sum + (ep.tokens?.input ?? 0) + (ep.tokens?.output ?? 0),
+      0,
+    );
+  } else if (existsSync(paths.episodes)) {
+    try {
+      const summaries = readJsonLines<EpisodeSummary>(paths.episodes);
+      episodeTotalTokens = summaries.reduce(
+        (sum, ep) => sum + (ep.tokens?.input ?? 0) + (ep.tokens?.output ?? 0),
+        0,
+      );
+    } catch {
+      episodeTotalTokens = 0;
+    }
+  }
+  const verificationShare =
+    episodeTotalTokens > 0
+      ? Number((totalVerificationTokens / episodeTotalTokens).toFixed(4))
+      : 0;
+
+  return {
+    totalVerificationTokens,
+    acceptedCount,
+    permanentCount,
+    scopedCount,
+    rejectedCount,
+    tokensPerAccepted,
+    medianVerificationTokens: quantile(tokenSamples, 0.5),
+    p90VerificationTokens: quantile(tokenSamples, 0.9),
+    episodeTotalTokens,
+    verificationShare,
+  };
+}
+
 /**
  * Format meta-improvement summary for telemetry.
  */
@@ -972,6 +1067,7 @@ export function formatMetaImprovementSummary(home: string = runtimeHome()): stri
   const paths = metaPaths(home);
   const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
   const applied = readJsonArray<ImprovementProposal>(paths.applied);
+  const tax = computeRsiVerificationTax(home);
 
   const byStatus = new Map<string, number>();
   for (const p of proposals) {
@@ -982,7 +1078,8 @@ export function formatMetaImprovementSummary(home: string = runtimeHome()): stri
     `## Meta-Improvement`,
     ``,
     `- total proposals: ${proposals.length}`,
-    `- applied: ${applied.length}`,
+    `- applied: ${applied.length} (permanent: ${tax.permanentCount}, scoped: ${tax.scopedCount})`,
+    `- verification tokens: ${tax.totalVerificationTokens} (per accepted: ${tax.tokensPerAccepted}, p50: ${tax.medianVerificationTokens}, p90: ${tax.p90VerificationTokens})`,
   ];
 
   for (const [status, count] of byStatus) {
