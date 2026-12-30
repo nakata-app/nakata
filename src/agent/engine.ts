@@ -34,6 +34,7 @@ import {
 	prepareProviderWorkingSet,
 	resolveEngineRunLimits,
 } from "./engine-working-set.ts";
+import { truncateWithDiagnostics } from "./compaction-trim.ts";
 import type {
 	LifecycleEvent,
 	ProviderAttemptMetadata,
@@ -214,6 +215,22 @@ export interface RunAgentOptions {
 		stopReason?: string;
 		additionalContext?: string;
 	}>;
+}
+
+/**
+ * Append-time tool-result cap. Truncating aged results LATER (in
+ * prepareProviderWorkingSet) rewrites the conversation prefix and kills the
+ * provider KV/prompt cache on every cap crossing (see ~/.svelka/cache-breaks.jsonl:
+ * "message prefix rewritten" dominates). Cutting ONCE at append time keeps the
+ * stored history final: later trims find nothing to change and the prefix
+ * hash stays stable across turns. Aligned with the default aged cap (60K).
+ */
+const APPEND_TOOL_RESULT_CHARS = Number(process.env.NAKATA_APPEND_TOOL_RESULT_CHARS) || 60_000;
+
+function capToolResult(result: ToolResult): ToolResult {
+	return result.content.length > APPEND_TOOL_RESULT_CHARS
+		? { ...result, content: truncateWithDiagnostics(result.content, APPEND_TOOL_RESULT_CHARS) }
+		: result;
 }
 
 export async function* runAgent(
@@ -508,8 +525,8 @@ export async function* runAgent(
 				for (const ref of guard.asyncPending.operations) settled[ref.index] = await operationManager.wait(ref.operationId);
 				noteToolSampleMs(Date.now() - guard.asyncPending.startedAt);
 				for (let index = 0; index < guard.asyncPending.calls.length; index++) {
-					const call = guard.asyncPending.calls[index];
-					const result = settled[index];
+					const call = guard.asyncPending.calls[index]!;
+					const result = capToolResult(settled[index]!);
 					messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...result });
 					yield { type: "tool_result", toolResult: { toolCallId: call.id, content: result.content, isError: result.isError, images: result.images } };
 					await yieldToUi();
@@ -679,7 +696,7 @@ export async function* runAgent(
 					for (let k = 0; k < pendingCalls.length; k++) {
 						const call = pendingCalls[k];
 						if (turnResults[k]) {
-							messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...turnResults[k] });
+							messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...capToolResult(turnResults[k]) });
 						}
 					}
 				}
@@ -712,8 +729,8 @@ export async function* runAgent(
 			stopAfterTools = postGuard.stopAfterTools;
 
 			for (let k = 0; k < pendingCalls.length; k++) {
-				const call = pendingCalls[k];
-				messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...turnResults[k] });
+					const call = pendingCalls[k]!;
+					messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...capToolResult(turnResults[k]!) });
 			}
 			if (deferredSteering?.length) {
 				messages.push(...deferredSteering);
