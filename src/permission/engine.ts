@@ -146,13 +146,12 @@ function resolvedRealPath(p: string, cwd: string): string | undefined {
 		}
 	}
 	if (globIdx === -1) {
-		// No glob: a genuine new file. Resolve parent dir + literal basename so a
-		// symlinked PARENT directory is still caught for create-writes.
-		try {
-			return `${realpathSync(posix.dirname(abs))}/${posix.basename(abs)}`;
-		} catch {
-			return undefined;
-		}
+		// No glob: a genuine new file. Resolve the deepest existing ancestor and
+		// re-append the missing tail so a symlinked parent FEW LEVELS UP is still
+		// caught for create-writes (cwd/leak -> /etc, write cwd/leak/sub/deep.txt
+		// where /etc/sub does not exist yet: realpath(dirname) alone throws and
+		// the deny rule would be skipped).
+		return resolveExistingAncestor(abs);
 	}
 	const literalPrefix = segs.slice(0, globIdx).join("/") || "/";
 	const tail = segs.slice(globIdx).join("/");
@@ -161,6 +160,29 @@ function resolvedRealPath(p: string, cwd: string): string | undefined {
 		return tail ? `${base}/${tail}` : base;
 	} catch {
 		return undefined;
+	}
+}
+
+/**
+ * Resolve the longest existing ancestor of `abs` and re-append the segments that
+ * do not exist yet. This follows symlinks in every existing component (so a
+ * cwd-internal `leak -> /etc` is canonicalized even when the leaf and its
+ * parent are both missing) and never throws. Returns undefined only when even
+ * the filesystem root cannot be resolved.
+ */
+function resolveExistingAncestor(abs: string): string | undefined {
+	let cursor = abs;
+	const missing: string[] = [];
+	while (true) {
+		try {
+			const real = realpathSync(cursor);
+			return missing.length === 0 ? real : `${real}/${missing.reverse().join("/")}`;
+		} catch {
+			const parent = posix.dirname(cursor);
+			if (parent === cursor) return undefined;
+			missing.push(posix.basename(cursor));
+			cursor = parent;
+		}
 	}
 }
 

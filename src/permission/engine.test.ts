@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { checkPermission } from "./engine.ts";
 import type { PermissionConfig, PermissionContext } from "./types.ts";
 
@@ -25,6 +28,37 @@ describe("permission plan mode", () => {
 		for (const tool of ["Read", "Glob", "Grep", "LS"]) {
 			const decision = checkPermission(tool, inputFor(tool), config("plan"), ctx);
 			expect(decision.behavior).toBe("allow");
+		}
+	});
+});
+
+describe("deny rule through a symlink with a not-yet-created nested target", () => {
+	test("denies a deep missing path whose existing ancestor is a symlink into the denied tree", () => {
+		const root = mkdtempSync(join(tmpdir(), "nk-deny-"));
+		try {
+			const cwd = join(root, "cwd");
+			const secret = join(root, "secret");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(secret, { recursive: true });
+			symlinkSync(secret, join(cwd, "leak"));
+
+			const cfg: PermissionConfig = { deny: [`Edit(${secret}/**)`] } as PermissionConfig;
+			// Two levels that do not exist yet: realpath(dirname) used to throw and
+			// the deny rule was skipped ("ask" instead of "deny").
+			const decision = checkPermission(
+				"Edit",
+				{
+					file_path: join(cwd, "leak", "sub", "deep.txt"),
+					old_string: "a",
+					new_string: "b",
+				},
+				cfg,
+				{ cwd } as PermissionContext,
+			);
+			expect(decision.behavior).toBe("deny");
+			expect(decision.reason).toContain("Denied by rule");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
 		}
 	});
 });
