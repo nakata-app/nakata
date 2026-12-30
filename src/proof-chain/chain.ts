@@ -448,3 +448,145 @@ export function verifyChain(
 	}
 	return { valid: true, total, verifiedCount, headHash };
 }
+
+export interface VerifyTipOptions {
+	expectedSeq: number;
+	expectedHash: string;
+	expectedCommitHash: string;
+	expectedSignerKeyId?: string;
+	requireSignedV2?: boolean;
+}
+
+/**
+ * Cryptographically verifies a single tip receipt in O(1) against expected
+ * head metadata (schema, seq, genesis invariants, v2 hash + signer binding,
+ * and Ed25519 signature). Does NOT replace full-chain link verification when
+ * the underlying chain file may have been modified out of band.
+ */
+export function verifyTipReceipt(
+	receipt: unknown,
+	options: VerifyTipOptions,
+): VerifyResult {
+	const fail = (
+		reason: VerifyReason,
+		expected: string,
+		got: string,
+	): VerifyResult => ({
+		valid: false,
+		total: 1,
+		failAt: options.expectedSeq,
+		brokenIndex: options.expectedSeq,
+		reason,
+		verifiedCount: 0,
+		headHash: GENESIS_PREV,
+		expected,
+		got,
+	});
+
+	if (!isReceiptPayload(receipt)) {
+		return fail("malformed_receipt", "receipt payload", "invalid receipt schema");
+	}
+	const { hash, signature, signerPublicKey, signerKeyId, ...payload } = receipt;
+	if (
+		!Number.isSafeInteger(options.expectedSeq) ||
+		options.expectedSeq < 0 ||
+		receipt.seq !== options.expectedSeq
+	) {
+		return fail(
+			"invalid_sequence",
+			String(options.expectedSeq),
+			String(receipt.seq),
+		);
+	}
+	if (receipt.seq === 0) {
+		if (receipt.prevProofHash !== GENESIS_PREV) {
+			return fail("broken_link", GENESIS_PREV, receipt.prevProofHash);
+		}
+		if (receipt.commitHash !== GENESIS_HASH) {
+			return fail("invalid_genesis", GENESIS_HASH, receipt.commitHash);
+		}
+	}
+	if (receipt.commitHash !== options.expectedCommitHash) {
+		return fail(
+			"anchor_mismatch",
+			options.expectedCommitHash,
+			receipt.commitHash,
+		);
+	}
+	if (receipt.hashVersion !== undefined && receipt.hashVersion !== 2) {
+		return fail(
+			"unsupported_hash_version",
+			"legacy or 2",
+			String(receipt.hashVersion),
+		);
+	}
+
+	const isV2 = receipt.hashVersion === 2;
+	const signed =
+		signature !== undefined ||
+		signerPublicKey !== undefined ||
+		signerKeyId !== undefined;
+	if (signed) {
+		if (
+			typeof signature !== "string" ||
+			!signature ||
+			typeof signerPublicKey !== "string" ||
+			!signerPublicKey ||
+			typeof signerKeyId !== "string" ||
+			!signerKeyId
+		) {
+			return fail(
+				"partial_signature",
+				"complete signature",
+				"partial signature",
+			);
+		}
+		const actualKeyId = createHash("sha256")
+			.update(signerPublicKey)
+			.digest("hex");
+		if (
+			actualKeyId !== signerKeyId ||
+			(options.expectedSignerKeyId !== undefined &&
+				actualKeyId !== options.expectedSignerKeyId)
+		) {
+			return fail(
+				"signer_mismatch",
+				options.expectedSignerKeyId ?? signerKeyId,
+				actualKeyId,
+			);
+		}
+	} else if (
+		options.expectedSignerKeyId !== undefined ||
+		(options.requireSignedV2 && isV2)
+	) {
+		return fail("unsigned_receipt", "signed receipt", "unsigned receipt");
+	}
+
+	let recomputed: string;
+	try {
+		const payloadHash = receiptPayloadHash(payload);
+		recomputed =
+			isV2 && signerKeyId !== undefined
+				? bindProofSigner(payloadHash, signerKeyId)
+				: payloadHash;
+	} catch {
+		return fail(
+			"malformed_receipt",
+			"hashable receipt payload",
+			"invalid receipt payload",
+		);
+	}
+	if (recomputed !== hash) return fail("hash_mismatch", recomputed, hash);
+	if (hash !== options.expectedHash) {
+		return fail("anchor_mismatch", options.expectedHash, hash);
+	}
+	if (signed && !verifyProofSignature(hash, signature!, signerPublicKey!)) {
+		return fail(
+			"invalid_signature",
+			"valid Ed25519 signature",
+			"invalid signature",
+		);
+	}
+
+	return { valid: true, total: 1, verifiedCount: 1, headHash: hash };
+}

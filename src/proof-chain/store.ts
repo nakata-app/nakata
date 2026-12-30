@@ -7,15 +7,18 @@ import {
 	fchmodSync,
 	fstatSync,
 	fsyncSync,
+	ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
 	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -27,7 +30,12 @@ import type {
 	ProofChainSettings,
 	ToolOp,
 } from "./types.ts";
-import { createCommitReceipt, createGenesis, verifyChain } from "./chain.ts";
+import {
+	createCommitReceipt,
+	createGenesis,
+	verifyChain,
+	verifyTipReceipt,
+} from "./chain.ts";
 import { GENESIS_PREV } from "./types.ts";
 import {
 	PROOF_KEY_FILES,
@@ -38,6 +46,7 @@ import {
 const LOCK_WAIT_MS = 5_000;
 const LOCK_OWNERLESS_STALE_MS = 4_000;
 export const COMMIT_INTENT_TTL_MS = 10 * 60_000;
+const MAX_FAST_TAIL_BYTES = 16 * 1024 * 1024;
 
 interface LockOwner {
 	pid: number;
@@ -49,10 +58,70 @@ interface FileSnapshot {
 	content: string;
 }
 
-interface TransactionWal {
+interface TransactionWalV1 {
 	version: 1;
 	originalState: FileSnapshot;
 	originalChain: FileSnapshot;
+}
+
+interface TransactionWalV2 {
+	version: 2;
+	originalState: FileSnapshot;
+	chainExisted: boolean;
+	originalChainSize: number;
+}
+
+type TransactionWal = TransactionWalV1 | TransactionWalV2;
+
+interface VerifiedChainStamp {
+	dev: string;
+	ino: string;
+	size: number;
+	mtimeNs: string;
+	ctimeNs: string;
+	headSeq: number;
+	headHash: string;
+	headCommitHash: string;
+	totalCommits: number;
+	signerKeyId?: string;
+	tailOffset: number;
+}
+
+interface ChainFileStat {
+	dev: bigint;
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+interface ReconciledTip {
+	tip?: CommitReceipt;
+	stamp?: VerifiedChainStamp;
+	chainExisted: boolean;
+	chainSize: number;
+	endsWithNewline: boolean;
+}
+
+interface LoadedState {
+	state: ChainState;
+	stamp?: VerifiedChainStamp;
+	raw?: string;
+}
+
+// In-process fallback cache for read-only callers (e.g. repeated readState on a
+// legacy state.json that lacks _verifiedChainStamp). Always validated against
+// exact live chain.jsonl (dev, ino, size, mtimeNs, ctimeNs) + O(1) tip verify.
+const MAX_VERIFIED_STAMP_CACHE = 256;
+const verifiedStampCache = new Map<string, VerifiedChainStamp>();
+
+function cacheVerifiedStamp(dir: string, stamp: VerifiedChainStamp): void {
+	if (verifiedStampCache.has(dir)) verifiedStampCache.delete(dir);
+	else if (verifiedStampCache.size >= MAX_VERIFIED_STAMP_CACHE) {
+		const oldest = verifiedStampCache.keys().next().value;
+		if (oldest !== undefined) verifiedStampCache.delete(oldest);
+	}
+	verifiedStampCache.set(dir, stamp);
 }
 
 function defaultStorePath(): string {
@@ -219,14 +288,48 @@ function writeAtomic(path: string, content: string): void {
 	}
 }
 
-function snapshotFile(path: string): FileSnapshot {
-	const content = readRegularFile(path);
-	return { existed: content !== undefined, content: content ?? "" };
-}
-
 function restoreFile(path: string, snapshot: FileSnapshot): void {
 	if (snapshot.existed) writeAtomic(path, snapshot.content);
 	else removeRegularFile(path);
+}
+
+function restoreChainV2(
+	path: string,
+	chainExisted: boolean,
+	originalChainSize: number,
+): void {
+	if (!chainExisted) {
+		removeRegularFile(path);
+		return;
+	}
+	let fd: number;
+	try {
+		fd = openSync(
+			path,
+			constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ELOOP")
+			throw new Error(`proof-chain symlink refused: ${path}`);
+		throw error;
+	}
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile())
+			throw new Error(`proof-chain path is not a file: ${path}`);
+		if (stat.size < originalChainSize) {
+			throw new Error(
+				`proof-chain transaction rollback failed: chain shorter than WAL size (${stat.size} < ${originalChainSize})`,
+			);
+		}
+		if (stat.size > originalChainSize) {
+			ftruncateSync(fd, originalChainSize);
+			fsyncSync(fd);
+		}
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function parseWal(raw: string): TransactionWal {
@@ -235,23 +338,41 @@ function parseWal(raw: string): TransactionWal {
 		isObject(value) &&
 		typeof value.existed === "boolean" &&
 		typeof value.content === "string";
-	if (
-		!isObject(parsed) ||
-		parsed.version !== 1 ||
-		!validSnapshot(parsed.originalState) ||
-		!validSnapshot(parsed.originalChain)
-	) {
+	if (!isObject(parsed) || !validSnapshot(parsed.originalState)) {
 		throw new Error("proof-chain transaction WAL is corrupt");
 	}
-	return parsed as unknown as TransactionWal;
+	if (parsed.version === 1) {
+		if (!validSnapshot(parsed.originalChain)) {
+			throw new Error("proof-chain transaction WAL is corrupt");
+		}
+		return parsed as unknown as TransactionWalV1;
+	}
+	if (parsed.version === 2) {
+		if (
+			typeof parsed.chainExisted !== "boolean" ||
+			typeof parsed.originalChainSize !== "number" ||
+			!Number.isSafeInteger(parsed.originalChainSize) ||
+			parsed.originalChainSize < 0 ||
+			(!parsed.chainExisted && parsed.originalChainSize !== 0)
+		) {
+			throw new Error("proof-chain transaction WAL is corrupt");
+		}
+		return parsed as unknown as TransactionWalV2;
+	}
+	throw new Error("proof-chain transaction WAL is corrupt");
 }
 
 function rollbackWalUnlocked(dir: string, wal: TransactionWal): void {
+	verifiedStampCache.delete(dir);
 	// Check both destinations before restoring either one.
 	regularStat(statePath(dir));
 	regularStat(chainPath(dir));
 	restoreFile(statePath(dir), wal.originalState);
-	restoreFile(chainPath(dir), wal.originalChain);
+	if (wal.version === 1) {
+		restoreFile(chainPath(dir), wal.originalChain);
+	} else {
+		restoreChainV2(chainPath(dir), wal.chainExisted, wal.originalChainSize);
+	}
 }
 
 function recoverTransactionUnlocked(dir: string): void {
@@ -477,7 +598,41 @@ function validLegacyCommitIntent(value: unknown): boolean {
 	return validCommitIntentBase(value) && value.model === undefined;
 }
 
-function parseState(raw: string): { state: ChainState; migrated: boolean } {
+function validChainStamp(value: unknown): value is VerifiedChainStamp {
+	if (!isObject(value)) return false;
+	return (
+		typeof value.dev === "string" &&
+		value.dev.length > 0 &&
+		typeof value.ino === "string" &&
+		value.ino.length > 0 &&
+		typeof value.size === "number" &&
+		Number.isSafeInteger(value.size) &&
+		value.size > 0 &&
+		typeof value.mtimeNs === "string" &&
+		value.mtimeNs.length > 0 &&
+		typeof value.ctimeNs === "string" &&
+		value.ctimeNs.length > 0 &&
+		typeof value.headSeq === "number" &&
+		Number.isSafeInteger(value.headSeq) &&
+		value.headSeq >= 0 &&
+		typeof value.headHash === "string" &&
+		typeof value.headCommitHash === "string" &&
+		typeof value.totalCommits === "number" &&
+		Number.isSafeInteger(value.totalCommits) &&
+		value.totalCommits === (value.headSeq as number) + 1 &&
+		(value.signerKeyId === undefined || typeof value.signerKeyId === "string") &&
+		typeof value.tailOffset === "number" &&
+		Number.isSafeInteger(value.tailOffset) &&
+		value.tailOffset >= 0 &&
+		value.tailOffset < value.size
+	);
+}
+
+function parseState(raw: string): {
+	state: ChainState;
+	stamp?: VerifiedChainStamp;
+	migrated: boolean;
+} {
 	const parsed = JSON.parse(raw);
 	if (
 		!isObject(parsed) ||
@@ -507,35 +662,58 @@ function parseState(raw: string): { state: ChainState; migrated: boolean } {
 		parsed.commitIntents === undefined ||
 		(Array.isArray(parsed.commitIntents) &&
 			parsed.commitIntents.some(validLegacyCommitIntent));
+	const { _verifiedChainStamp, ...rest } = parsed;
+	const stamp = validChainStamp(_verifiedChainStamp)
+		? { ..._verifiedChainStamp }
+		: undefined;
 	const state = {
-		...parsed,
+		...rest,
 		pendingOps: parsed.pendingOps.map((op) =>
 			validLegacyToolOp(op) ? migrateLegacyToolOp(op) : op,
 		),
 		commitIntents: (parsed.commitIntents ?? []).filter(validCommitIntent),
 		commitments: Array.isArray(parsed.commitments) ? parsed.commitments : [],
 	} as unknown as ChainState;
-	return { state, migrated };
+	return { state, stamp, migrated };
 }
 
-function readStateUnlocked(dir: string): ChainState {
+function readStateAndStampUnlocked(dir: string): LoadedState {
 	const path = statePath(dir);
 	try {
 		const raw = readRegularFile(path);
-		if (raw === undefined) return emptyState();
+		if (raw === undefined) return { state: emptyState() };
 		const parsed = parseState(raw);
-		if (parsed.migrated)
-			writeAtomic(path, JSON.stringify(parsed.state, null, 2) + "\n");
-		return parsed.state;
+		if (parsed.migrated) {
+			const serialized = serializeState(parsed.state, parsed.stamp);
+			writeAtomic(path, serialized);
+			return { state: parsed.state, stamp: parsed.stamp, raw: serialized };
+		}
+		return { state: parsed.state, stamp: parsed.stamp, raw };
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(`proof-chain state is corrupt: ${message}`);
 	}
 }
 
-function writeStateUnlocked(state: ChainState, dir: string): void {
-	parseState(JSON.stringify(state));
-	writeAtomic(statePath(dir), JSON.stringify(state, null, 2) + "\n");
+function serializeState(
+	state: ChainState,
+	stamp?: VerifiedChainStamp,
+): string {
+	const persisted =
+		stamp !== undefined && state.lastSeq >= 0
+			? { ...state, _verifiedChainStamp: stamp }
+			: state;
+	return JSON.stringify(persisted, null, 2) + "\n";
+}
+
+function writeStateUnlocked(
+	state: ChainState,
+	dir: string,
+	stamp?: VerifiedChainStamp,
+): void {
+	const serialized = serializeState(state, stamp);
+	parseState(serialized);
+	writeAtomic(statePath(dir), serialized);
 }
 
 function parseChain(raw: string): CommitReceipt[] {
@@ -560,30 +738,135 @@ function parseChain(raw: string): CommitReceipt[] {
 	return receipts;
 }
 
-function readChainUnlocked(dir: string): CommitReceipt[] {
-	const raw = readRegularFile(chainPath(dir));
-	return raw === undefined ? [] : parseChain(raw);
+function buildChainStamp(
+	stat: ChainFileStat,
+	tip: CommitReceipt,
+	totalCommits: number,
+	tailOffset: number,
+): VerifiedChainStamp | undefined {
+	if (stat.size <= 0n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+		return undefined;
+	}
+	const size = Number(stat.size);
+	if (tailOffset < 0 || tailOffset >= size) return undefined;
+	return {
+		dev: stat.dev.toString(),
+		ino: stat.ino.toString(),
+		size,
+		mtimeNs: stat.mtimeNs.toString(),
+		ctimeNs: stat.ctimeNs.toString(),
+		headSeq: tip.seq,
+		headHash: tip.hash,
+		headCommitHash: tip.commitHash,
+		totalCommits,
+		...(tip.signerKeyId !== undefined ? { signerKeyId: tip.signerKeyId } : {}),
+		tailOffset,
+	};
 }
 
-function reconcileUnlocked(dir: string, state: ChainState): CommitReceipt[] {
-	const chain = readChainUnlocked(dir);
-	if (state.lastSeq === -1) {
-		if (
-			chain.length !== 0 ||
-			state.totalCommits !== 0 ||
-			state.lastHash !== GENESIS_PREV ||
-			state.lastCommitHash !== ""
-		) {
-			throw new Error(
-				"proof-chain state/chain mismatch: uncommitted state has receipt history",
-			);
-		}
-		return chain;
+function stampMatchesStatAndState(
+	stamp: VerifiedChainStamp,
+	stat: ChainFileStat,
+	state: ChainState,
+): boolean {
+	if (stat.size <= 0n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+		return false;
 	}
-	if (chain.length === 0)
-		throw new Error(
-			"proof-chain state/chain mismatch: receipt chain is missing",
+	return (
+		stamp.dev === stat.dev.toString() &&
+		stamp.ino === stat.ino.toString() &&
+		stamp.size === Number(stat.size) &&
+		stamp.mtimeNs === stat.mtimeNs.toString() &&
+		stamp.ctimeNs === stat.ctimeNs.toString() &&
+		stamp.headSeq === state.lastSeq &&
+		stamp.headHash === state.lastHash &&
+		stamp.headCommitHash === state.lastCommitHash &&
+		stamp.totalCommits === state.totalCommits &&
+		stamp.tailOffset >= 0 &&
+		stamp.tailOffset < stamp.size
+	);
+}
+
+function computeTailInfo(buf: Buffer): {
+	tailOffset: number;
+	endsWithNewline: boolean;
+} {
+	const endsWithNewline = buf.length > 0 && buf[buf.length - 1] === 0x0a;
+	const end = endsWithNewline ? buf.length - 1 : buf.length;
+	const prevNl = end > 0 ? buf.lastIndexOf(0x0a, end - 1) : -1;
+	return {
+		tailOffset: prevNl === -1 ? 0 : prevNl + 1,
+		endsWithNewline,
+	};
+}
+
+function readVerifiedTailFromFd(
+	fd: number,
+	stamp: VerifiedChainStamp,
+	state: ChainState,
+): { tip: CommitReceipt; endsWithNewline: boolean } | undefined {
+	const readStart = stamp.tailOffset > 0 ? stamp.tailOffset - 1 : 0;
+	const readLen = stamp.size - readStart;
+	if (readLen <= 0 || readLen > MAX_FAST_TAIL_BYTES) return undefined;
+	const buf = Buffer.allocUnsafe(readLen);
+	let offset = 0;
+	while (offset < readLen) {
+		const count = readSync(
+			fd,
+			buf,
+			offset,
+			readLen - offset,
+			readStart + offset,
 		);
+		if (count === 0) return undefined;
+		offset += count;
+	}
+	if (stamp.tailOffset > 0 && buf[0] !== 0x0a) return undefined;
+	const lineStart = stamp.tailOffset > 0 ? 1 : 0;
+	let lineEnd = buf.length;
+	const endsWithNewline = lineEnd > lineStart && buf[lineEnd - 1] === 0x0a;
+	if (endsWithNewline) lineEnd--;
+	if (lineEnd <= lineStart) return undefined;
+	const lineBytes = buf.subarray(lineStart, lineEnd);
+	if (lineBytes.indexOf(0x0a) !== -1) return undefined;
+
+	let tip: CommitReceipt;
+	try {
+		const lineText = new TextDecoder("utf-8", {
+			fatal: true,
+			ignoreBOM: true,
+		}).decode(lineBytes);
+		tip = JSON.parse(lineText) as CommitReceipt;
+	} catch {
+		return undefined;
+	}
+
+	const check = verifyTipReceipt(tip, {
+		expectedSeq: state.lastSeq,
+		expectedHash: state.lastHash,
+		expectedCommitHash: state.lastCommitHash,
+		expectedSignerKeyId: stamp.signerKeyId,
+		requireSignedV2: true,
+	});
+	if (!check.valid) return undefined;
+	return { tip, endsWithNewline };
+}
+
+function verifyChainBufferAndReconcile(
+	dir: string,
+	state: ChainState,
+	buf: Buffer,
+	stat: ChainFileStat,
+): { chain: CommitReceipt[]; reconciled: ReconciledTip } {
+	const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+		buf,
+	);
+	const chain = parseChain(raw);
+	if (state.lastSeq === -1) {
+		throw new Error(
+			"proof-chain state/chain mismatch: uncommitted state has receipt history",
+		);
+	}
 	const last = chain.at(-1)!;
 	if (
 		last.seq !== state.lastSeq ||
@@ -593,7 +876,192 @@ function reconcileUnlocked(dir: string, state: ChainState): CommitReceipt[] {
 	) {
 		throw new Error("proof-chain state/chain head mismatch");
 	}
-	return chain;
+	const { tailOffset, endsWithNewline } = computeTailInfo(buf);
+	const stamp =
+		stat.size === BigInt(buf.length)
+			? buildChainStamp(stat, last, chain.length, tailOffset)
+			: undefined;
+	if (stamp) cacheVerifiedStamp(dir, stamp);
+	else verifiedStampCache.delete(dir);
+	return {
+		chain,
+		reconciled: {
+			tip: last,
+			stamp,
+			chainExisted: true,
+			chainSize: buf.length,
+			endsWithNewline,
+		},
+	};
+}
+
+function openChainForRead(path: string): number | undefined {
+	try {
+		return openSync(
+			path,
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return undefined;
+		if (code === "ELOOP")
+			throw new Error(`proof-chain symlink refused: ${path}`);
+		throw error;
+	}
+}
+
+function reconcileFullUnlocked(
+	dir: string,
+	state: ChainState,
+): { chain: CommitReceipt[]; reconciled: ReconciledTip } {
+	const path = chainPath(dir);
+	const fd = openChainForRead(path);
+	if (fd === undefined) {
+		verifiedStampCache.delete(dir);
+		if (state.lastSeq === -1) {
+			if (
+				state.totalCommits !== 0 ||
+				state.lastHash !== GENESIS_PREV ||
+				state.lastCommitHash !== ""
+			) {
+				throw new Error(
+					"proof-chain state/chain mismatch: uncommitted state has receipt history",
+				);
+			}
+			return {
+				chain: [],
+				reconciled: {
+					chainExisted: false,
+					chainSize: 0,
+					endsWithNewline: true,
+				},
+			};
+		}
+		throw new Error(
+			"proof-chain state/chain mismatch: receipt chain is missing",
+		);
+	}
+	try {
+		const stat = fstatSync(fd, { bigint: true });
+		if (!stat.isFile())
+			throw new Error(`proof-chain path is not a file: ${path}`);
+		const buf = readFileSync(fd);
+		return verifyChainBufferAndReconcile(dir, state, buf, stat);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function reconcileTipUnlocked(
+	dir: string,
+	state: ChainState,
+	persistedStamp?: VerifiedChainStamp,
+): ReconciledTip {
+	const path = chainPath(dir);
+	const fd = openChainForRead(path);
+	if (fd === undefined) {
+		verifiedStampCache.delete(dir);
+		if (state.lastSeq === -1) {
+			if (
+				state.totalCommits !== 0 ||
+				state.lastHash !== GENESIS_PREV ||
+				state.lastCommitHash !== ""
+			) {
+				throw new Error(
+					"proof-chain state/chain mismatch: uncommitted state has receipt history",
+				);
+			}
+			return {
+				chainExisted: false,
+				chainSize: 0,
+				endsWithNewline: true,
+			};
+		}
+		throw new Error(
+			"proof-chain state/chain mismatch: receipt chain is missing",
+		);
+	}
+	try {
+		const stat = fstatSync(fd, { bigint: true });
+		if (!stat.isFile())
+			throw new Error(`proof-chain path is not a file: ${path}`);
+
+		if (state.lastSeq >= 0) {
+			const candidate = persistedStamp ?? verifiedStampCache.get(dir);
+			if (candidate && stampMatchesStatAndState(candidate, stat, state)) {
+				const fast = readVerifiedTailFromFd(fd, candidate, state);
+				if (fast) {
+					cacheVerifiedStamp(dir, candidate);
+					return {
+						tip: fast.tip,
+						stamp: candidate,
+						chainExisted: true,
+						chainSize: candidate.size,
+						endsWithNewline: fast.endsWithNewline,
+					};
+				}
+			}
+		}
+
+		// Stamp miss, legacy state, empty state with unexpected chain file, or
+		// out-of-band modification: fall back to full fail-closed verification.
+		verifiedStampCache.delete(dir);
+		const buf = readFileSync(fd);
+		return verifyChainBufferAndReconcile(dir, state, buf, stat).reconciled;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function appendChainUnlocked(
+	path: string,
+	content: string,
+	expectedOffset: number,
+	existed: boolean,
+): ChainFileStat {
+	const bytes = Buffer.from(content, "utf8");
+	let fd: number;
+	try {
+		const flags =
+			constants.O_WRONLY |
+			constants.O_NOFOLLOW |
+			(existed ? 0 : constants.O_CREAT | constants.O_EXCL);
+		fd = openSync(path, flags, 0o600);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ELOOP")
+			throw new Error(`proof-chain symlink refused: ${path}`);
+		throw error;
+	}
+	let postStat: ChainFileStat;
+	try {
+		const preStat = fstatSync(fd, { bigint: true });
+		if (!preStat.isFile())
+			throw new Error(`proof-chain path is not a file: ${path}`);
+		if (preStat.size !== BigInt(expectedOffset)) {
+			throw new Error(
+				`proof-chain size changed unexpectedly before append (${preStat.size} !== ${expectedOffset})`,
+			);
+		}
+		let written = 0;
+		while (written < bytes.length) {
+			const count = writeSync(
+				fd,
+				bytes,
+				written,
+				bytes.length - written,
+				expectedOffset + written,
+			);
+			if (count <= 0) throw new Error("proof-chain short write");
+			written += count;
+		}
+		fsyncSync(fd);
+		postStat = fstatSync(fd, { bigint: true });
+	} finally {
+		closeSync(fd);
+	}
+	if (!existed) syncDirectory(dirname(path));
+	return postStat;
 }
 
 function pruneCommitIntents(state: ChainState, now = Date.now()): boolean {
@@ -607,9 +1075,11 @@ function pruneCommitIntents(state: ChainState, now = Date.now()): boolean {
 
 export function readState(settings?: ProofChainSettings): ChainState {
 	return withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		reconcileUnlocked(dir, state);
-		if (pruneCommitIntents(state)) writeStateUnlocked(state, dir);
+		const { state, stamp } = readStateAndStampUnlocked(dir);
+		const reconciled = reconcileTipUnlocked(dir, state, stamp);
+		if (pruneCommitIntents(state)) {
+			writeStateUnlocked(state, dir, reconciled.stamp);
+		}
 		return state;
 	});
 }
@@ -618,13 +1088,16 @@ export function writeState(
 	state: ChainState,
 	settings?: ProofChainSettings,
 ): void {
-	withStoreLock(settings, (dir) => writeStateUnlocked(state, dir));
+	withStoreLock(settings, (dir) => {
+		verifiedStampCache.delete(dir);
+		writeStateUnlocked(state, dir);
+	});
 }
 
 export function readChain(settings?: ProofChainSettings): CommitReceipt[] {
 	return withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		return reconcileUnlocked(dir, state);
+		const { state } = readStateAndStampUnlocked(dir);
+		return reconcileFullUnlocked(dir, state).chain;
 	});
 }
 
@@ -637,11 +1110,11 @@ export function appendReceipt(
 
 export function pushOp(op: ToolOp, settings?: ProofChainSettings): void {
 	withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		reconcileUnlocked(dir, state);
+		const { state, stamp } = readStateAndStampUnlocked(dir);
+		const reconciled = reconcileTipUnlocked(dir, state, stamp);
 		state.pendingOps.push(op);
 		state.totalOps++;
-		writeStateUnlocked(state, dir);
+		writeStateUnlocked(state, dir, reconciled.stamp);
 	});
 }
 
@@ -650,8 +1123,8 @@ export function recordCommitIntent(
 	settings?: ProofChainSettings,
 ): void {
 	withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		reconcileUnlocked(dir, state);
+		const { state, stamp } = readStateAndStampUnlocked(dir);
+		const reconciled = reconcileTipUnlocked(dir, state, stamp);
 		pruneCommitIntents(state);
 		state.commitIntents = state.commitIntents.filter(
 			(item) =>
@@ -660,7 +1133,7 @@ export function recordCommitIntent(
 				item.repoCwd !== intent.repoCwd,
 		);
 		state.commitIntents.push(intent);
-		writeStateUnlocked(state, dir);
+		writeStateUnlocked(state, dir, reconciled.stamp);
 	});
 }
 export function takeCommitIntent(
@@ -670,8 +1143,8 @@ export function takeCommitIntent(
 	settings?: ProofChainSettings,
 ): CommitIntent | undefined {
 	return withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		reconcileUnlocked(dir, state);
+		const { state, stamp } = readStateAndStampUnlocked(dir);
+		const reconciled = reconcileTipUnlocked(dir, state, stamp);
 		const pruned = pruneCommitIntents(state);
 		const matches = (item: CommitIntent) =>
 			item.sessionId === sessionId &&
@@ -681,7 +1154,7 @@ export function takeCommitIntent(
 		const remaining = state.commitIntents.filter((item) => !matches(item));
 		if (pruned || remaining.length !== state.commitIntents.length) {
 			state.commitIntents = remaining;
-			writeStateUnlocked(state, dir);
+			writeStateUnlocked(state, dir, reconciled.stamp);
 		}
 		return intent;
 	});
@@ -704,8 +1177,9 @@ export function commitOps(
 	settings?: ProofChainSettings,
 ): CommitReceipt | null {
 	return withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		const currentChain = reconcileUnlocked(dir, state);
+		const loaded = readStateAndStampUnlocked(dir);
+		const state = loaded.state;
+		const reconciled = reconcileTipUnlocked(dir, state, loaded.stamp);
 		for (const target of [statePath(dir), chainPath(dir), walPath(dir)]) {
 			regularStat(`${target}.tmp`);
 		}
@@ -715,7 +1189,7 @@ export function commitOps(
 		const ops = params.commitOp ? [...matchedOps, params.commitOp] : matchedOps;
 		const remainingOps = state.pendingOps.filter((op) => !matchesCommit(op));
 		const identity = loadOrCreateProofIdentity(dir);
-		const previousSigner = currentChain.at(-1)?.signerKeyId;
+		const previousSigner = reconciled.tip?.signerKeyId;
 		if (previousSigner !== undefined && previousSigner !== identity.keyId) {
 			throw new Error(
 				"proof-chain signing key does not match the receipt chain",
@@ -775,22 +1249,49 @@ export function commitOps(
 			totalCommits: nextTotalCommits + 1,
 			totalOps: state.totalOps + (params.commitOp ? 1 : 0),
 		};
-		const nextChain = [...currentChain, ...receipts];
-		const wal: TransactionWal = {
-			version: 1,
-			originalState: snapshotFile(statePath(dir)),
-			originalChain: snapshotFile(chainPath(dir)),
+		const wal: TransactionWalV2 = {
+			version: 2,
+			originalState: {
+				existed: loaded.raw !== undefined,
+				content: loaded.raw ?? "",
+			},
+			chainExisted: reconciled.chainExisted,
+			originalChainSize: reconciled.chainSize,
 		};
 		const walRaw = JSON.stringify(wal) + "\n";
 
+		const prefix =
+			reconciled.chainSize > 0 && !reconciled.endsWithNewline ? "\n" : "";
+		const serializedLines = receipts.map((item) => JSON.stringify(item));
+		const appendText = prefix + serializedLines.join("\n") + "\n";
+		const lastLineStartWithinAppend =
+			Buffer.byteLength(prefix, "utf8") +
+			(serializedLines.length > 1
+				? Buffer.byteLength(
+						serializedLines.slice(0, -1).join("\n") + "\n",
+						"utf8",
+					)
+				: 0);
+		const newTailOffset = reconciled.chainSize + lastLineStartWithinAppend;
+
 		writeAtomic(walPath(dir), walRaw);
 		try {
-			writeAtomic(
+			const postStat = appendChainUnlocked(
 				chainPath(dir),
-				nextChain.map((item) => JSON.stringify(item)).join("\n") + "\n",
+				appendText,
+				reconciled.chainSize,
+				reconciled.chainExisted,
+			);
+			const nextStamp = buildChainStamp(
+				postStat,
+				receipt,
+				nextState.totalCommits,
+				newTailOffset,
 			);
 			if (settings?._testCrashAfterChain) process.kill(process.pid, "SIGKILL");
-			writeStateUnlocked(nextState, dir);
+			writeStateUnlocked(nextState, dir, nextStamp);
+			if (nextStamp) cacheVerifiedStamp(dir, nextStamp);
+			else verifiedStampCache.delete(dir);
 			unlinkSync(walPath(dir));
 			syncDirectory(dir);
 		} catch (error) {
@@ -816,21 +1317,22 @@ export function takeSessionCommitments(
 	settings?: ProofChainSettings,
 ): string[] {
 	return withStoreLock(settings, (dir) => {
-		const state = readStateUnlocked(dir);
-		reconcileUnlocked(dir, state);
+		const { state, stamp } = readStateAndStampUnlocked(dir);
+		const reconciled = reconcileTipUnlocked(dir, state, stamp);
 		const hashes = state.commitments
 			.filter((c) => c.sessionId === sessionId)
 			.map((c) => c.hash);
 		state.commitments = state.commitments.filter(
 			(c) => c.sessionId !== sessionId,
 		);
-		writeStateUnlocked(state, dir);
+		writeStateUnlocked(state, dir, reconciled.stamp);
 		return hashes;
 	});
 }
 
 export function resetChain(settings?: ProofChainSettings): void {
 	withStoreLock(settings, (dir) => {
+		verifiedStampCache.delete(dir);
 		const paths = [chainPath(dir), statePath(dir), walPath(dir)];
 		for (const path of paths) regularStat(path);
 		for (const path of paths) removeRegularFile(path);
