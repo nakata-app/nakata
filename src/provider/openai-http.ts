@@ -574,15 +574,21 @@ export class OpenAICompatClient {
 
 		const headers = collectLowerHeaders(res.headers);
 		if (!res.ok) {
-			externalSignal?.removeEventListener("abort", onExternalAbort);
+			// Keep the abort listener attached: res.text() below must remain
+			// interruptible; removing it first lets a stalled error body hang the
+			// read forever even after the user aborted.
 			const rawBody = await res.text().catch(() => "");
+			externalSignal?.removeEventListener("abort", onExternalAbort);
+			if (externalSignal?.aborted) throw makeAbortError(externalSignal.reason);
 			throw buildApiError(res.status, rawBody, headers, res.statusText);
 		}
 
 		const contentType = headers["content-type"] ?? "";
 		if (contentType.toLowerCase().includes("application/json")) {
-			externalSignal?.removeEventListener("abort", onExternalAbort);
+			// Same as the error path: the body read stays abortable.
 			const rawBody = await res.text().catch(() => "");
+			externalSignal?.removeEventListener("abort", onExternalAbort);
+			if (externalSignal?.aborted) throw makeAbortError(externalSignal.reason);
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(rawBody);

@@ -266,6 +266,44 @@ describe("OpenAICompatClient (hand-rolled HTTP + SSE)", () => {
 		expect(err?.retryable).toBe(false);
 	});
 
+	test("abort during non-OK error-body read surfaces AbortError, not the HTTP error", async () => {
+		// Server sends 500 headers, then dribbles the body slowly. The user
+		// aborts mid-read: the request must come back as a non-retryable
+		// AbortError instead of surfacing the retryable 500.
+		const baseURL = startServer(() => {
+			const body = new ReadableStream({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode("slow error body"));
+					// never close: the body read stalls until abort
+				},
+			});
+			return new Response(body, { status: 500, headers: { "content-type": "text/plain" } });
+		});
+		const ac = new AbortController();
+		setTimeout(() => ac.abort(), 120);
+
+		const provider = new OpenAIProvider({
+			type: "openai",
+			apiKey: "k",
+			baseUrl: baseURL,
+			model: "m",
+		});
+		const events: CompletionEvent[] = [];
+		for await (const ev of provider.complete({
+			model: "m",
+			systemPrompt: "",
+			messages: [{ type: "user", content: "hi" }],
+			tools: [],
+			maxTokens: 32,
+			signal: ac.signal,
+		})) {
+			events.push(ev);
+		}
+		const err = events.find((e) => e.type === "error");
+		expect(err).toBeDefined();
+		expect(err?.retryable).toBe(false);
+	});
+
 	test("models.list() calls GET /models and powers healthCheck() / listModels()", async () => {
 		let seenPath = "";
 		let seenMethod = "";
