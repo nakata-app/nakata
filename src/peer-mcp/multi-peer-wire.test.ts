@@ -42,7 +42,8 @@ function fixtureRepo(): string {
 }
 
 function textBlock(result: Awaited<ReturnType<McpClient["callTool"]>>): string {
-	return result.content?.find((block) => block.type === "text")?.text ?? "";
+	const blocks = Array.isArray(result.content) ? result.content : [];
+	return blocks.find((block) => block.type === "text")?.text ?? "";
 }
 
 test("two MCP peers receive distinct identities, worktrees, and writable filesystems", async () => {

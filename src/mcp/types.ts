@@ -88,7 +88,8 @@ export interface McpContentBlock {
 }
 
 export interface McpToolResult {
-	content?: McpContentBlock[];
+	/** Servers may legally answer with a plain string instead of block array. */
+	content?: McpContentBlock[] | string;
 	isError?: boolean;
 	[k: string]: unknown;
 }

@@ -8,6 +8,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandContext } from "../src/commands/types.ts";
 import { McpClient } from "../src/mcp/client.ts";
+import type { McpContentBlock } from "../src/mcp/types.ts";
+
+// MCP tool results may carry content as a plain string instead of a block array.
+function contentText(content: McpContentBlock[] | string | undefined): string {
+	if (typeof content === "string") return content;
+	return content?.map((c) => c.text).join("") ?? "";
+}
+
 import { addMcpServer, loadMcpServers } from "../src/mcp/config.ts";
 import { McpManager } from "../src/mcp/manager.ts";
 import type { ToolContext } from "../src/tools/types.ts";
@@ -183,12 +191,12 @@ async function main(): Promise<void> {
 			const tools = await client.listTools();
 			check("tools/list returns echo", tools.some((t) => t.name === "echo"));
 			const res = await client.callTool("echo", { text: "hi" });
-			const text = res.content?.map((c) => c.text).join("") ?? "";
+			const text = contentText(res.content);
 			check("tools/call echoes input", text === "echo: hi");
 			const resources = await client.listResources();
 			check("resources/list returns greeting", resources.some((r) => r.uri === "mock://greeting"));
 			const read = await client.readResource("mock://greeting");
-			const rtext = read.contents?.map((c) => c.text).join("") ?? "";
+			const rtext = contentText(read.contents);
 			check("resources/read returns content", rtext === "hello from mock resource");
 
 			// Wire-framing robustness: the "noisy" mock tool emits a malformed JSON
@@ -200,13 +208,13 @@ async function main(): Promise<void> {
 			// echo round-trip above only ever fed the client clean, one-per-line
 			// frames, so none of those skip branches were exercised until now.
 			const noisy = await client.callTool("noisy", {});
-			const ntext = noisy.content?.map((c) => c.text).join("") ?? "";
+			const ntext = contentText(noisy.content);
 			check("noisy: malformed/notification/empty/unknown-id lines are skipped, real reply still resolves", ntext === "survived the noise");
 			// And the stream is not wedged by the garbage: a normal call afterward
 			// (the stray unknown-id response must not have consumed or corrupted the
 			// pending map) still resolves correctly.
 			const afterNoise = await client.callTool("echo", { text: "after" });
-			const atext = afterNoise.content?.map((c) => c.text).join("") ?? "";
+			const atext = contentText(afterNoise.content);
 			check("noisy: transport not wedged, a following echo still resolves", atext === "echo: after");
 		} finally {
 			client.close();

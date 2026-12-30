@@ -12,8 +12,9 @@ afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function parseToolText(result: { content?: Array<{ text?: string }> }): any {
-	return JSON.parse(result.content?.[0]?.text ?? "{}");
+function parseToolText(result: { content?: unknown }): any {
+	const blocks = Array.isArray(result.content) ? result.content : [];
+	return JSON.parse((blocks[0] as { text?: string } | undefined)?.text ?? "{}");
 }
 
 test(

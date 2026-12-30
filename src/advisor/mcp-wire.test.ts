@@ -58,7 +58,7 @@ afterEach(() => {
 
 async function callText(name: string, args: Record<string, unknown>): Promise<string> {
 	const res = await client.callTool(name, args);
-	return (res.content ?? []).map((c) => c.text ?? "").join("");
+	return (Array.isArray(res.content) ? res.content : []).map((c) => c.text ?? "").join("");
 }
 
 describe("inbound advisor MCP — REAL wire round-trip", () => {

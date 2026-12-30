@@ -28,7 +28,11 @@ function flattenContent(blocks: McpContentBlock[] | string | undefined): string 
 	if (!Array.isArray(blocks) || blocks.length === 0) return "";
 	const parts: string[] = [];
 	for (const b of blocks) {
-		if (typeof b.text === "string") parts.push(b.text);
+		if (typeof b === "string") {
+			// Wrapped by flattenPromptMessages when a server sends a bare string
+			// content block; keep it instead of dropping it as a non-object.
+			parts.push(b);
+		} else if (typeof b.text === "string") parts.push(b.text);
 		else if (b.type === "resource" && typeof b.uri === "string")
 			parts.push(`[resource ${b.uri}]`);
 		else if (b.type) parts.push(`[${b.type} content]`);

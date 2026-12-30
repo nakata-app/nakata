@@ -55,11 +55,11 @@ test("real MCP wire lets the ChatGPT peer operate with Svelka native tools", asy
 
 		const context = await client.callTool("PeerContext", { query: "read peer.txt" });
 		expect(context.isError).not.toBe(true);
-		expect(context.content?.[0]?.text).toContain(root);
+		expect((Array.isArray(context.content) ? context.content[0]?.text : "") ?? "").toContain(root);
 
 		const read = await client.callTool("Read", { file_path: join(root, "peer.txt") });
 		expect(read.isError).not.toBe(true);
-		expect(read.content?.[0]?.text).toContain("peer inside svelka");
+		expect((Array.isArray(read.content) ? read.content[0]?.text : "") ?? "").toContain("peer inside svelka");
 
 		// Two pipelined calls arrive without awaiting the first result. The peer
 		// MCP server preserves arrival order so dependent mutations cannot race.

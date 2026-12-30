@@ -504,7 +504,7 @@ describe("McpClient transport hardening", () => {
 		await client.start();
 		for (let i = 0; i < 5; i++) {
 			const res = await client.callTool("big", {});
-			expect(res.content?.[0]?.text?.length).toBe(64 * 1024);
+			expect(Array.isArray(res.content) ? res.content[0]?.text?.length : 0).toBe(64 * 1024);
 		}
 		expect((client as unknown as { bufferBytes: number }).bufferBytes).toBe(0);
 	});
@@ -544,7 +544,7 @@ describe("McpClient transport hardening", () => {
 		const client = trackClient(new McpClient(config, 3_000));
 		await client.start();
 		const res = await client.callTool("greet", {});
-		expect(res.content?.[0]?.text).toBe("merhaba 🌍🚀");
+		expect(Array.isArray(res.content) ? res.content[0]?.text : "").toBe("merhaba 🌍🚀");
 	});
 
 	test("handles multi-megabyte 1 KiB-chunked UTF-8 JSON-RPC response and resets bufferBytes", async () => {
