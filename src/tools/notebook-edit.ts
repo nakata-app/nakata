@@ -57,7 +57,10 @@ function mtimeMs(path: string): number {
 // the safer default (reference behavior).
 
 function parseCellId(id: string): number | undefined {
-	const m = id.match(/^cell-(\d+)$/);
+	// Canonical index only: "cell-01" would otherwise silently resolve to index 1
+	// and edit the second cell, the wrong-cell hazard bare numerics are rejected
+	// to avoid.
+	const m = id.match(/^cell-(0|[1-9]\d*)$/);
 	if (m?.[1]) {
 		const index = Number.parseInt(m[1], 10);
 		return Number.isNaN(index) ? undefined : index;
@@ -186,7 +189,12 @@ async function executeNotebookEdit(
 					isError: true,
 				};
 			}
-			if (!notebook.cells[parsed]) {
+			// Replace at one-past-the-end is promoted to insert below, so index
+			// === cells.length is legal for replace. Insert and delete still need
+			// an existing cell.
+			const pastTheEndReplace =
+				editMode === "replace" && parsed === notebook.cells.length;
+			if (!notebook.cells[parsed] && !pastTheEndReplace) {
 				return {
 					content: `Cell with index ${parsed} does not exist in notebook.`,
 					isError: true,
