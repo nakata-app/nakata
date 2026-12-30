@@ -115,10 +115,15 @@ impl TermRegistry {
 /// ~/.zshrc, so the CLI would fatal with "Missing credentials" and produce no
 /// structured output. We ask a login+interactive zsh for its env once and
 /// apply it to every CLI child.
-#[derive(Default)]
-struct ShellEnv {
-    vars: Vec<(String, String)>,
-    captured: bool,
+fn capture_shell_env_with_defaults() -> Vec<(String, String)> {
+    let mut vars = capture_shell_env();
+    // Desktop agent turns may add account-wide Mnemonics from the same
+    // authenticated Nakata session used by chat sync. A user can explicitly
+    // opt out in their shell with NAKATA_CLOUD_MEMORY=0.
+    if !vars.iter().any(|(key, _)| key == "NAKATA_CLOUD_MEMORY") {
+        vars.push(("NAKATA_CLOUD_MEMORY".to_string(), "1".to_string()));
+    }
+    vars
 }
 
 /// Run `zsh -lic env` (interactive login sources ~/.zshrc, which is where the
@@ -168,7 +173,7 @@ struct RunRegistry {
     /// the registry so run_svelka / list_sessions resolve the same executable
     /// the user pinned, without touching process env.
     bin_override: Arc<Mutex<Option<PathBuf>>>,
-    shell_env: Arc<Mutex<ShellEnv>>,
+    shell_env: Arc<std::sync::OnceLock<Vec<(String, String)>>>,
     /// At most one kept-alive CLI child, reused across turns of the same
     /// session. A fresh `nakata -p` process pays a ~10s cold start every turn
     /// (connect + prompt-cache warm-up) before its first token; the interactive
@@ -205,22 +210,28 @@ struct WarmRun {
 }
 
 impl RunRegistry {
-    /// The user's shell env, captured once on the first call (a spawned CLI
-    /// command blocks ~200ms that one time). Later calls are instant.
+    fn shell_env_cell(&self) -> Arc<std::sync::OnceLock<Vec<(String, String)>>> {
+        Arc::clone(&self.shell_env)
+    }
+
+    fn resolve_shell_env(cell: &std::sync::OnceLock<Vec<(String, String)>>) -> Vec<(String, String)> {
+        cell.get_or_init(capture_shell_env_with_defaults).clone()
+    }
+
+    fn warm_shell_env(&self) {
+        if self.shell_env.get().is_some() {
+            return;
+        }
+        let cell = Arc::clone(&self.shell_env);
+        std::thread::spawn(move || {
+            let _ = cell.get_or_init(capture_shell_env_with_defaults);
+        });
+    }
+
+    /// The user's shell env, captured once on the first call (or pre-warmed at
+    /// startup in the background). Later calls are lock-free and instant.
     fn shell_env(&self) -> Vec<(String, String)> {
-        let mut guard = self.shell_env.lock().unwrap();
-        if !guard.captured {
-            guard.vars = capture_shell_env();
-            guard.captured = true;
-        }
-        let mut vars = guard.vars.clone();
-        // Desktop agent turns may add account-wide Mnemonics from the same
-        // authenticated Nakata session used by chat sync. A user can explicitly
-        // opt out in their shell with NAKATA_CLOUD_MEMORY=0.
-        if !vars.iter().any(|(key, _)| key == "NAKATA_CLOUD_MEMORY") {
-            vars.push(("NAKATA_CLOUD_MEMORY".to_string(), "1".to_string()));
-        }
-        vars
+        Self::resolve_shell_env(&self.shell_env)
     }
 }
 
@@ -3213,9 +3224,10 @@ fn git_branch_blocking(cwd: String, worktree: Option<String>) -> Result<String, 
 async fn list_sessions(state: State<'_, RunRegistry>, cwd: String) -> Result<Vec<SessionInfo>, String> {
     let workspace = resolve_workspace(&cwd)?;
     let executable = resolve_executable(&state);
-    let shell_env = state.shell_env();
+    let shell_env_cell = state.shell_env_cell();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<SessionInfo>, String> {
+        let shell_env = RunRegistry::resolve_shell_env(&shell_env_cell);
         let output = Command::new(executable)
             .args(["--output-format", "json", "-p", "/sessions --json"])
             .envs(shell_env)
@@ -3260,9 +3272,10 @@ async fn list_sessions(state: State<'_, RunRegistry>, cwd: String) -> Result<Vec
 async fn ctx_breakdown(state: State<'_, RunRegistry>, cwd: String) -> Result<CtxBreakdown, String> {
     let workspace = resolve_workspace(&cwd)?;
     let executable = resolve_executable(&state);
-    let shell_env = state.shell_env();
+    let shell_env_cell = state.shell_env_cell();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<CtxBreakdown, String> {
+        let shell_env = RunRegistry::resolve_shell_env(&shell_env_cell);
         let output = Command::new(executable)
             .args(["--output-format", "json", "-p", "/ctx --json"])
             .envs(shell_env)
@@ -3328,6 +3341,44 @@ fn read_session(path: String) -> Result<String, String> {
         .map_err(|error| format!("Could not read session: {}", error))
 }
 
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    // Pick an anchor byte from `needle`: prefer a non-alphanumeric or rare byte
+    // (or the last byte) so slice::iter().position skips long runs fast.
+    let anchor_idx = needle
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric() && *b != b' ')
+        .unwrap_or(needle.len() - 1);
+    let anchor_lo = needle[anchor_idx];
+    let anchor_hi = anchor_lo.to_ascii_uppercase();
+    let max_start = haystack.len() - needle.len();
+    let mut pos = anchor_idx;
+    let end_anchor = max_start + anchor_idx;
+    while pos <= end_anchor {
+        let rel = if anchor_lo == anchor_hi {
+            haystack[pos..=end_anchor].iter().position(|&b| b == anchor_lo)
+        } else {
+            haystack[pos..=end_anchor]
+                .iter()
+                .position(|&b| b == anchor_lo || b == anchor_hi)
+        };
+        let Some(offset) = rel else {
+            return false;
+        };
+        let start = pos + offset - anchor_idx;
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        pos = pos + offset + 1;
+    }
+    false
+}
+
 /// Full-text search over past conversations: which of these session files
 /// mention `query` in a user or assistant message (case-insensitive). Only
 /// `.jsonl` files under the size cap are read; tool output is ignored so a
@@ -3338,6 +3389,8 @@ async fn search_sessions(paths: Vec<String>, query: String) -> Result<Vec<String
     if needle.chars().count() < 2 {
         return Ok(Vec::new());
     }
+    let plain_ascii = needle.is_ascii() && !needle.contains('"') && !needle.contains('\\');
+    let needle_bytes = needle.as_bytes().to_vec();
     tauri::async_runtime::spawn_blocking(move || {
         let home = std::env::var("HOME").unwrap_or_default();
         let mut hits = Vec::new();
@@ -3354,11 +3407,23 @@ async fn search_sessions(paths: Vec<String>, query: String) -> Result<Vec<String
             if !meta.is_file() || meta.len() > MAX_READ_BYTES {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&target) else { continue };
-            if !text.to_lowercase().contains(&needle) {
+            let Ok(bytes) = std::fs::read(&target) else { continue };
+            if plain_ascii {
+                if !contains_ignore_ascii_case(&bytes, &needle_bytes) {
+                    continue;
+                }
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            if !plain_ascii && !text.to_lowercase().contains(&needle) {
                 continue; // cheap reject before parsing
             }
             let said = text.lines().any(|line| {
+                if plain_ascii
+                    && (!contains_ignore_ascii_case(line.as_bytes(), &needle_bytes)
+                        || (!line.contains("\"user\"") && !line.contains("\"assistant\"")))
+                {
+                    return false;
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
                 let role = v.get("type").or_else(|| v.get("role")).and_then(|r| r.as_str());
                 if !matches!(role, Some("user") | Some("assistant")) {
@@ -3376,7 +3441,11 @@ async fn search_sessions(paths: Vec<String>, query: String) -> Result<Vec<String
                     .split("\n\n[hook context]")
                     .next()
                     .unwrap_or("");
-                shown.to_lowercase().contains(&needle)
+                if plain_ascii {
+                    contains_ignore_ascii_case(shown.as_bytes(), &needle_bytes)
+                } else {
+                    shown.to_lowercase().contains(&needle)
+                }
             });
             if said {
                 hits.push(path);
@@ -4604,6 +4673,9 @@ fn main() {
             let _ = app.emit("nakata://menu", event.id().0.as_str());
         })
         .setup(|app| {
+            // Pre-warm the user's login shell env off the main thread during
+            // webview startup so first CLI invocations never stall 900ms+.
+            app.state::<RunRegistry>().warm_shell_env();
             // The original desktop webview intercepts Finder drag events on
             // macOS. Bridge them to the existing frontend attachment pipeline.
             if let Some(main_webview) = app.get_webview("main") {
@@ -5807,5 +5879,26 @@ mod tests {
             vars.iter().map(|(k, _)| k.as_str()).collect();
         assert!(keys.contains("HOME"), "HOME missing: {keys:?}");
         assert!(keys.contains("PATH"), "PATH missing: {keys:?}");
+    }
+
+    #[test]
+    fn search_sessions_ignores_tool_results_and_model_context() {
+        let tmp = std::env::temp_dir().join(format!("test-search-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p_tool = tmp.join("tool-only.jsonl");
+        let p_ctx = tmp.join("ctx-only.jsonl");
+        let p_hit = tmp.join("real-hit.jsonl");
+        std::fs::write(&p_tool, "{\"type\":\"tool_result\",\"content\":\"SecretToken\"}\n").unwrap();
+        std::fs::write(&p_ctx, "{\"type\":\"user\",\"content\":\"hello\\n\\n[compiled task context]SecretToken\"}\n").unwrap();
+        std::fs::write(&p_hit, "{\"type\":\"assistant\",\"content\":\"Found SecretToken in log\"}\n").unwrap();
+        let paths = vec![
+            p_tool.to_string_lossy().to_string(),
+            p_ctx.to_string_lossy().to_string(),
+            p_hit.to_string_lossy().to_string(),
+        ];
+        let hits = tauri::async_runtime::block_on(search_sessions(paths, "secrettoken".into())).unwrap();
+        assert_eq!(hits, vec![p_hit.to_string_lossy().to_string()]);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

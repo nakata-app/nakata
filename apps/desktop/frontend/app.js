@@ -42,7 +42,7 @@ import {
 	isImagePath,
 	extractSavedImagePaths,
 } from "./artifacts.js";
-import { diffSummary, unifiedDiff } from "./diff.js";
+import { unifiedDiffWithSummary } from "./diff.js";
 import { editDiff, isEditTool } from "./edit-diff.js";
 import {
 	activityState,
@@ -133,7 +133,10 @@ const runOwners = new Map();
 const steeredSeen = new Map();
 function steeredFor(runId) {
 	let entry = steeredSeen.get(runId);
-	if (!entry) steeredSeen.set(runId, (entry = { fromEvents: [], fromResult: [] }));
+	if (!entry) {
+		entry = { fromEvents: [], fromResult: [] };
+		steeredSeen.set(runId, entry);
+	}
 	return entry;
 }
 
@@ -671,9 +674,11 @@ function clearLiveActivity(threadId, event) {
 	if (event.type === "tool_result" && cur.output?.id === event.id) liveActivity.set(threadId, { ...cur, output: undefined });
 }
 
+const ANSI_ESCAPE_RE = new RegExp("\\u001b\\[[0-9;?]*[A-Za-z]", "g");
+
 function liveOutputLines(text, max = 3) {
 	return String(text)
-		.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+		.replace(ANSI_ESCAPE_RE, "")
 		.split(/\r?\n|\r/)
 		.map((line) => line.trimEnd())
 		.filter((line) => line.trim())
@@ -984,7 +989,7 @@ function stepDetail(entry) {
 		// Tool output often carries terminal colour codes (Prettier, test
 		// runners); they are noise in a <pre>.
 		const text = (typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result))
-			.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+			.replace(ANSI_ESCAPE_RE, "");
 		pre.textContent = text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
 		box.append(pre);
 	}
@@ -1331,8 +1336,8 @@ function updateScrollLatestButton() {
 	if (!show) return;
 	// Keep the control inside the conversation's lower-right corner even
 	// when the editor, activity rail or window width changes.
-	scrollLatestButton.style.right = Math.max(12, window.innerWidth - rect.right + 22) + "px";
-	scrollLatestButton.style.bottom = Math.max(12, window.innerHeight - rect.bottom + 14) + "px";
+	scrollLatestButton.style.right = `${Math.max(12, window.innerWidth - rect.right + 22)}px`;
+	scrollLatestButton.style.bottom = `${Math.max(12, window.innerHeight - rect.bottom + 14)}px`;
 }
 
 function jumpToLatest(smooth = true) {
@@ -1865,7 +1870,7 @@ function artifactCard(path) {
 	// Diff review body: shown once both snapshots exist and differ.
 	const entry = review.get(path);
 	if (entry && reviewable(review, path)) {
-		const { added, removed } = diffSummary(entry.before, entry.after);
+		const { diff: diffText, added, removed } = unifiedDiffWithSummary(path, entry.before, entry.after);
 		const body = document.createElement("div");
 		body.className = "artifact-body";
 
@@ -1882,7 +1887,7 @@ function artifactCard(path) {
 
 		const diff = document.createElement("pre");
 		diff.className = "artifact-diff";
-		diff.textContent = unifiedDiff(path, entry.before, entry.after);
+		diff.textContent = diffText;
 		body.append(diff);
 
 		const actions = document.createElement("div");
@@ -2480,7 +2485,11 @@ function handleStreamedEvent(event, meta) {
 	// Every other event (tool call/result, steer, result, error) is a state
 	// boundary that must land immediately, so it flushes the queue first.
 	if (event.type === "text") {
-		requestPaint({ conversation: true, artifacts: true, timeline: true });
+		requestPaint({
+			conversation: true,
+			artifacts: Boolean(patch.artifacts || patch.artifactLinks),
+			timeline: true,
+		});
 	} else {
 		flushPaint();
 		renderTimeline();
@@ -3037,6 +3046,10 @@ async function closeThreadTab(id) {
 	}
 	if (!(await releaseThreadWorktree(tab))) return;
 	saveActiveThread();
+	for (const key of editSnapshots.keys()) {
+		if (key.startsWith(`${id}:`)) editSnapshots.delete(key);
+	}
+	liveToolFrom.delete(id);
 	threads = removeThread(threads, id);
 	activeThreadId = threads.activeId;
 	if (threads.tabs.length === 0) {
@@ -3516,9 +3529,9 @@ sessionsPanel = setupSessionsPanel({
 	renderThreadTabs();
 }
 
-navButtons.forEach((button) =>
-	button.addEventListener("click", () => showView(button.dataset.view)),
-);
+for (const button of navButtons) {
+	button.addEventListener("click", () => showView(button.dataset.view));
+}
 railPanes.syncTerminalUi();
 railPanes.setupWebPanes();
 setupMultiAgentStudio({ openChat: (url) => railPanes.openMultiChat(url), getWebUrl: () => railPanes.captureMultiChatUrl() });
@@ -3763,7 +3776,6 @@ renderArtifacts();
 renderStatusBar();
 void loadRoot();
 void loadSessions();
-explorerEditor.initEditor();
 syncSuggestionPills();
 railPanes.setupResizers();
 settingsChrome.setupCtxPopover();

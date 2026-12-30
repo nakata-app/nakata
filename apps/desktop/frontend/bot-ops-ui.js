@@ -34,6 +34,7 @@ export function setupBotOps({ invoke, i18n, botAvatar, showPanel, onTakeover }) 
 	let selected = null; // run id shown in the detail pane
 	let liveTimer = null;
 	let eventsFrom = 0;
+	let eventsOffset = 0;
 	let events = [];
 
 	// ---- Approval queue -------------------------------------------------
@@ -187,7 +188,7 @@ export function setupBotOps({ invoke, i18n, botAvatar, showPanel, onTakeover }) 
 			if (!frame?.png_base64 || typeof frame.png_base64 !== "string" || frame.png_base64.length > 12_000_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(frame.png_base64)) {
 				throw new Error("SCREEN_CAPTURE_INVALID_FRAME");
 			}
-			screenImage.src = "data:image/png;base64," + frame.png_base64;
+			screenImage.src = `data:image/png;base64,${frame.png_base64}`;
 			screenImage.hidden = false;
 			screenStatus.textContent = i18n("Live · This Mac");
 			screenTimer = setTimeout(() => void captureScreen(mine), 1200);
@@ -279,6 +280,7 @@ export function setupBotOps({ invoke, i18n, botAvatar, showPanel, onTakeover }) 
 		stopLive();
 		if (selected !== id) {
 			eventsFrom = 0;
+			eventsOffset = 0;
 			events = [];
 		}
 		selected = id;
@@ -291,14 +293,16 @@ export function setupBotOps({ invoke, i18n, botAvatar, showPanel, onTakeover }) 
 		const mine = generation;
 		let detail;
 		try {
-			detail = await invoke("bot_run_detail", { name: current.name, id: selected, from: eventsFrom });
+			detail = await invoke("bot_run_detail", { name: current.name, id: selected, from: eventsFrom, offset: eventsOffset });
 		} catch (err) {
 			if (mine === generation) detailEl.replaceChildren(el("p", "bs-error", typeof err === "string" ? err : i18n("Could not read the run")));
 			return;
 		}
 		if (mine !== generation) return;
+		if (detail.truncated) events = [];
 		events = events.concat(detail.events ?? []);
 		eventsFrom = detail.next ?? eventsFrom;
+		if (typeof detail.offset === "number") eventsOffset = detail.offset;
 		const run = detail.record;
 		const status = runStatus(run);
 		const live = run.status === "running";

@@ -177,3 +177,95 @@ test("save/restore cursor across a styled write", () => {
 	// write abcd (col 4), save, ef (col 6), restore to col 4, XY overwrite e,f
 	expect(t.text).toBe("abcdXY");
 });
+
+test("syncDom incrementally updates dirty, appended, and trimmed lines", () => {
+	function makeFakeNode(tag, doc) {
+		return {
+			tagName: tag,
+			className: "",
+			childNodes: [],
+			ownerDocument: doc,
+			_html: "",
+			_text: "",
+			get firstChild() {
+				return this.childNodes[0] ?? null;
+			},
+			get lastChild() {
+				return this.childNodes[this.childNodes.length - 1] ?? null;
+			},
+			set innerHTML(val) {
+				this._html = val;
+				if (this.tagName === "pre") {
+					this.childNodes = [];
+					const matches = val.matchAll(/<span class="term-line">([\s\S]*?)<\/span>(?=<span class="term-line">|$)/g);
+					for (const m of matches) {
+						const span = makeFakeNode("span", doc);
+						span.className = "term-line";
+						span.innerHTML = m[1];
+						this.childNodes.push(span);
+					}
+				}
+				this._text = val.replace(/<[^>]+>/g, "")
+					.replaceAll("&lt;", "<")
+					.replaceAll("&gt;", ">")
+					.replaceAll("&amp;", "&")
+					.replaceAll("&quot;", '"')
+					.replaceAll("&#39;", "'");
+			},
+			get innerHTML() {
+				return this._html;
+			},
+			set textContent(val) {
+				this._text = val;
+				this._html = val;
+			},
+			get textContent() {
+				return this.childNodes.length
+					? this.childNodes.map((c) => c.textContent).join("")
+					: this._text;
+			},
+			appendChild(node) {
+				if (node.tagName === "#fragment") {
+					for (const c of node.childNodes) this.childNodes.push(c);
+				} else {
+					this.childNodes.push(node);
+				}
+			},
+			remove() {
+				const idx = container.childNodes.indexOf(this);
+				if (idx !== -1) container.childNodes.splice(idx, 1);
+			},
+		};
+	}
+	const doc = {
+		createElement: (tag) => makeFakeNode(tag, doc),
+		createDocumentFragment: () => makeFakeNode("#fragment", doc),
+	};
+	const container = makeFakeNode("pre", doc);
+	const t = buf({ maxLines: 3 });
+
+	t.push("l1\nl2");
+	t.syncDom(container);
+	expect(container.childNodes).toHaveLength(2);
+	expect(container.textContent).toBe("l1\nl2");
+
+	// Overwrite line 2 via \r — line 1 node must remain untouched.
+	const firstNodeRef = container.childNodes[0];
+	t.push("\r\u001b[32mok\u001b[0m");
+	t.syncDom(container);
+	expect(container.childNodes[0]).toBe(firstNodeRef);
+	expect(container.textContent).toBe("l1\nok");
+	expect(container.childNodes[1].innerHTML).toContain('style="color:#0dbc79"');
+
+	// Scrollback trim drops l1 and keeps line 0 without leading newline.
+	t.push("\nl3\nl4");
+	t.syncDom(container);
+	expect(container.childNodes).toHaveLength(3);
+	expect(container.textContent).toBe("ok\nl3\nl4");
+
+	// Erase display clears container cleanly.
+	t.push("\u001b[2Jfresh");
+	t.syncDom(container);
+	expect(container.childNodes).toHaveLength(1);
+	expect(container.textContent).toBe("fresh");
+});

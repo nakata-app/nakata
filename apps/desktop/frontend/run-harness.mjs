@@ -20,11 +20,7 @@ if (!existsSync(chrome)) {
 	process.exit(2);
 }
 
-if (process.env.NAKATA_HARNESS_DIST) {
-	execFileSync("bun", ["build", "./frontend/index.html", "--outdir", dist, "--minify"], { cwd: appDir, stdio: "inherit" });
-} else {
-	execFileSync("bun", ["run", "frontend:build"], { cwd: appDir, stdio: "inherit" });
-}
+execFileSync("bun", ["build", "./frontend/index.html", "--outdir", dist, "--minify"], { cwd: appDir, stdio: "inherit" });
 execFileSync("bun", ["frontend/make-harness.mjs"], { cwd: appDir, stdio: "inherit" });
 
 // Browser automation runs headlessly with real time via isolated CDP, not

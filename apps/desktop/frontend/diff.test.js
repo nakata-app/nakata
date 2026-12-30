@@ -5,6 +5,7 @@ import {
 	diffSummary,
 	splitLines,
 	unifiedDiff,
+	unifiedDiffWithSummary,
 } from "./diff.js";
 
 test("splitLines keeps a trailing slot for a final newline", () => {
@@ -97,4 +98,56 @@ test("unifiedDiff handles a brand-new file (empty before)", () => {
 test("diffSummary counts added and removed lines", () => {
 	expect(diffSummary("a\nb\n", "a\nc\nd\n")).toEqual({ added: 2, removed: 1 });
 	expect(diffSummary("a\n", "a\n")).toEqual({ added: 0, removed: 0 });
+});
+
+test("unifiedDiffWithSummary matches diffSummary and unifiedDiff", () => {
+	const a = "one\ntwo\nthree\nfour\n";
+	const b = "one\ntwo-edited\nthree\nfour\nfive\n";
+	const combined = unifiedDiffWithSummary("src/a.ts", a, b);
+	expect(combined.diff).toBe(unifiedDiff("src/a.ts", a, b));
+	expect({ added: combined.added, removed: combined.removed }).toEqual(diffSummary(a, b));
+	expect(unifiedDiffWithSummary("src/a.ts", a, a)).toEqual({ diff: "", added: 0, removed: 0 });
+});
+
+test("diffLines reconstructs arbitrary random inputs accurately", () => {
+	let seed = 1337;
+	const rand = () => {
+		seed = (seed * 1664525 + 1013904223) >>> 0;
+		return seed;
+	};
+	const vocab = ["a", "b", "c", "d", "e", "f", ""];
+	for (let t = 0; t < 120; t++) {
+		const n = rand() % 40;
+		const m = rand() % 40;
+		const before = Array.from({ length: n }, () => vocab[rand() % vocab.length]);
+		const after = Array.from({ length: m }, () => vocab[rand() % vocab.length]);
+		const ops = diffLines(before, after);
+		const recBefore = [];
+		const recAfter = [];
+		for (const op of ops) {
+			if (op.type === "equal") {
+				recBefore.push(op.line);
+				recAfter.push(op.line);
+			} else if (op.type === "remove") {
+				recBefore.push(op.line);
+			} else {
+				recAfter.push(op.line);
+			}
+		}
+		expect(recBefore).toEqual(before);
+		expect(recAfter).toEqual(after);
+		const sum = diffSummary(before.join("\n"), after.join("\n"));
+		const combined = unifiedDiffWithSummary("f.txt", before.join("\n"), after.join("\n"));
+		expect({ added: combined.added, removed: combined.removed }).toEqual(sum);
+	}
+});
+
+test("diff handles 5,000-line inputs without quadratic blowup", () => {
+	const a = `${Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n")}\n`;
+	const b = `${Array.from({ length: 5000 }, (_, i) => (i === 2500 ? "line 2500 edited" : `line ${i}`)).join("\n")}\n`;
+	const res = unifiedDiffWithSummary("big.ts", a, b);
+	expect(res.added).toBe(1);
+	expect(res.removed).toBe(1);
+	expect(res.diff).toContain("-line 2500");
+	expect(res.diff).toContain("+line 2500 edited");
 });
