@@ -239,7 +239,7 @@ function credentialSourceFor(type: ProviderType, apiKey: string, baseUrl?: strin
 	if (GATEWAY_ELIGIBLE_TYPES.has(type) && gatewayRouteFor(type)) return "gateway-oauth";
 	if (process.env.SVELKA_PROFILE) return "profile";
 	const primaryEnv = PRIMARY_KEY_ENV[type];
-	if (process.env.SVELKA_PROVIDER_KEY || process.env.SVELKA_PROVIDER_KEYS || (primaryEnv && process.env[primaryEnv]) || credentialEnvKeys(type).some((k) => Boolean(process.env[k]))) return "env";
+	if (splitCredentialKeys(process.env.SVELKA_PROVIDER_KEY).length > 0 || splitCredentialKeys(process.env.SVELKA_PROVIDER_KEYS).length > 0 || (primaryEnv && process.env[primaryEnv]) || credentialEnvKeys(type).some((k) => Boolean(process.env[k]))) return "env";
 	if (keystoreKeys(type).length > 0) return "keystore";
 	return "opaque";
 }
@@ -472,7 +472,10 @@ export function resolveApiKeys(type: ProviderType): string[] {
 	if (profileKeys !== null) return [...new Set([...profileKeys, ...storedKeys])];
 	const poolOverride = splitCredentialKeys(process.env.SVELKA_PROVIDER_KEYS);
 	if (poolOverride.length > 0) return poolOverride;
-	if (process.env.SVELKA_PROVIDER_KEY) return [process.env.SVELKA_PROVIDER_KEY];
+	// Trim like SVELKA_PROVIDER_KEYS above: a whitespace-only value must not
+	// become a blank Bearer credential that masks the real onboarding error.
+	const singleKey = splitCredentialKeys(process.env.SVELKA_PROVIDER_KEY);
+	if (singleKey.length > 0) return singleKey;
 
 	const explicitEnvGateway = process.env.SVELKA_GATEWAY_BASE_URL?.trim();
 	if (GATEWAY_ELIGIBLE_TYPES.has(type) && explicitEnvGateway) {
@@ -497,7 +500,7 @@ function resolveApiKey(type: ProviderType): string {
 	// An active profile is fail-closed: absence from credentialEnv must not fall
 	// through to the operator's global provider credentials or OAuth state.
 	if (process.env.SVELKA_PROFILE) return "";
-	const override = process.env.SVELKA_PROVIDER_KEY;
+	const override = splitCredentialKeys(process.env.SVELKA_PROVIDER_KEY)[0] ?? "";
 	if (override) return override;
 	// Gateway mode: authenticate inference with the stored OAuth access token
 	// instead of a raw provider key. The token is sent as a Bearer by the

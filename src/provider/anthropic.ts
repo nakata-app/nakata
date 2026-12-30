@@ -249,14 +249,33 @@ export class AnthropicProvider implements LLMProvider {
 		};
 		if (betas.length > 0) h["anthropic-beta"] = betas.join(",");
 		// Native Anthropic authenticates with x-api-key; the MiniMax-compatible host
-		// (proven) authenticates with a Bearer token. Pick by host so each gets the
-		// header it actually accepts instead of sending both and risking a conflict.
-		if (this.baseUrl.includes("api.anthropic.com")) {
+		// (proven) authenticates with a Bearer token. Pick by exact hostname so a
+		// spoofable substring (e.g. https://api.anthropic.com.evil.example) cannot
+		// steer the auth style; each host gets the header it actually accepts.
+		let host = "";
+		try {
+			host = new URL(this.baseUrl).hostname;
+		} catch {
+			// Malformed base URL: fall through to Bearer, same as any non-Anthropic host.
+		}
+		if (host === "api.anthropic.com") {
 			h["x-api-key"] = this.apiKey;
 		} else {
 			h.authorization = `Bearer ${this.apiKey}`;
 		}
 		return h;
+	}
+
+	private isNativeAnthropicHost(): boolean {
+		// Native Anthropic authenticates with x-api-key and is the only host
+		// proven to accept the native knobs (extended cache TTL, adaptive
+		// thinking, effort). Match by exact hostname: a spoofable substring
+		// (https://api.anthropic.com.evil.example) must not steer these decisions.
+		try {
+			return new URL(this.baseUrl).hostname === "api.anthropic.com";
+		} catch {
+			return false;
+		}
 	}
 
 	async *complete(
@@ -272,7 +291,7 @@ export class AnthropicProvider implements LLMProvider {
 		// `extended-cache-ttl-2025-04-11`). Anthropic-compatible proxies (MiniMax)
 		// are not proven to accept `ttl` or unknown beta headers, so they keep the
 		// GA 5-minute cache and receive no beta header at all.
-		const extendedTtl = this.baseUrl.includes("api.anthropic.com");
+		const extendedTtl = this.isNativeAnthropicHost();
 		const cacheMark = (): { type: "ephemeral"; ttl?: string } =>
 			extendedTtl ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
 		const body: Record<string, unknown> = {
@@ -326,7 +345,7 @@ export class AnthropicProvider implements LLMProvider {
 		// Haiku 5.5 / Claude 5+ and Opus 4.7+ use adaptive thinking, not
 		// enabled + budget_tokens. They reject non-default sampling temperature.
 		// MiniMax's Anthropic-compatible endpoint must NOT get native knobs.
-		const nativeAnthropic = this.baseUrl.includes("api.anthropic.com");
+		const nativeAnthropic = this.isNativeAnthropicHost();
 		const adaptive = nativeAnthropic && usesAdaptiveThinking(request.model);
 		if (request.temperature !== undefined && !adaptive) body.temperature = request.temperature;
 		const effort = request.reasoningEffort ?? this.configEffort;
