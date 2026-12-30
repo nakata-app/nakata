@@ -117,9 +117,7 @@ function markMessageTail(
 }
 
 /**
- * Mark up to the two newest non-empty messages with rolling `cache_control`
- * breakpoints (newest turn + previous turn boundary) so parallel tool-call
- * turns do not overrun Anthropic's automatic look-back window.
+ * Anchor the latest request and keep the previous request within reach.
  */
 export function applyRollingMessageCacheBreakpoints(
 	messages: { role: string; content: string | Record<string, unknown>[] }[],
@@ -128,7 +126,16 @@ export function applyRollingMessageCacheBreakpoints(
 	if (!Array.isArray(messages) || messages.length === 0) return;
 	let marked = 0;
 	for (let i = messages.length - 1; i >= 0 && marked < 2; i -= 1) {
-		if (markMessageTail(messages[i], makeMark)) {
+		const msg = messages[i]!;
+		// The previous request ended before the assistant response. A marker
+		// on its last block only looks back 19 more positions, so for a wide
+		// response reuse the previous request boundary directly.
+		if (marked === 1 && msg.role === "assistant" && Array.isArray(msg.content) &&
+			msg.content.length >= 20 && messages[i - 1]?.role === "user" &&
+			markMessageTail(messages[i - 1], makeMark)) {
+			break;
+		}
+		if (markMessageTail(msg, makeMark)) {
 			marked += 1;
 		}
 	}

@@ -365,17 +365,23 @@ export class OpenAIProvider implements LLMProvider {
 						}
 					}
 					if (chunk.usage) {
-						const rawUsage = chunk.usage as unknown as {
-							prompt_cache_miss_tokens?: number;
-						};
-						const cacheHit = extractCacheHit(chunk.usage);
 						const input = chunk.usage.prompt_tokens;
+						const reportedHit = extractCacheHit(chunk.usage);
+						// Some gateways fill the legacy miss field with zero even
+						// on partial hits. The standard total already includes hits.
+						const cacheHit = reportedHit !== undefined && Number.isSafeInteger(reportedHit) &&
+							reportedHit >= 0 && reportedHit <= input ? reportedHit : undefined;
+						const rawMiss = chunk.usage.prompt_cache_miss_tokens;
+						const reportedMiss = rawMiss !== undefined && Number.isSafeInteger(rawMiss) &&
+							rawMiss >= 0 && rawMiss <= input ? rawMiss : undefined;
+						const cacheMiss = cacheHit !== undefined &&
+							(reportedMiss === undefined || (reportedMiss === 0 && cacheHit < input))
+							? input - cacheHit : reportedMiss;
 						capturedUsage = {
 							input,
 							output: chunk.usage.completion_tokens,
 							cacheHit,
-							cacheMiss: rawUsage.prompt_cache_miss_tokens ??
-								(cacheHit !== undefined && cacheHit >= 0 && cacheHit <= input ? input - cacheHit : undefined),
+							cacheMiss,
 						};
 					}
 					const delta = chunk.choices?.[0]?.delta;
@@ -546,9 +552,10 @@ export class OpenAIProvider implements LLMProvider {
 					checkCacheBreak(
 						cacheGuardKey,
 						capturedUsage.cacheHit,
-						capturedUsage.cacheMiss ?? 0,
+						0,
 						request.isKeepalive,
 						requestId,
+						capturedUsage.cacheMiss,
 					);
 				}
 				yield {

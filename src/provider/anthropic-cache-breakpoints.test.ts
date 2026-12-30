@@ -109,3 +109,18 @@ describe("applyRollingMessageCacheBreakpoints", () => {
 		expect(uBlocks[0]!.cache_control).toEqual({ type: "ephemeral" });
 	});
 });
+
+test("wide assistant turns keep the preceding request boundary within reach", () => {
+	for (const size of [19, 20, 32]) {
+		const calls = Array.from({ length: size }, (_, i) => ({ type: "tool_use", id: "t" + i }));
+		const msgs: { role: string; content: string | Record<string, unknown>[] }[] = [
+			{ role: "user", content: "review these files" },
+			{ role: "assistant", content: calls },
+			{ role: "user", content: calls.map(c => ({ type: "tool_result", tool_use_id: c.id, content: "ok" })) },
+		];
+		applyRollingMessageCacheBreakpoints(msgs, () => ({ type: "ephemeral" }));
+		expect(countAnthropicCacheBreakpoints({ messages: msgs })).toBe(2);
+		expect(Array.isArray(msgs[0]!.content)).toBe(size >= 20);
+		expect("cache_control" in calls.at(-1)!).toBe(size < 20);
+	}
+});

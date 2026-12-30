@@ -360,6 +360,7 @@ export class AnthropicProvider implements LLMProvider {
 			thinking: body.thinking,
 			temperature: body.temperature,
 			firstMessage: request.messages[0]?.content,
+			sessionId: request.cacheSessionId,
 			systemChars: request.systemPrompt.length,
 			messages: request.messages,
 			isKeepalive: request.isKeepalive,
@@ -461,7 +462,10 @@ export class AnthropicProvider implements LLMProvider {
 								// Cache-guard phase 2: a >5% and >2k drop in cache reads vs the
 								// previous call of this conversation is a confirmed cache break;
 								// logged to the ledger with its cause.
-								checkCacheBreak(cacheGuardKey, usageCacheRead, usageCacheCreate, request.isKeepalive, requestId);
+								checkCacheBreak(
+									cacheGuardKey, usageCacheRead, usageCacheCreate,
+									request.isKeepalive, requestId, usageIn - usageCacheRead,
+								);
 								break;
 							}
 							case "content_block_start": {
@@ -599,7 +603,7 @@ export class AnthropicProvider implements LLMProvider {
 						input: usageIn,
 						output: usageOut,
 						cacheHit: usageCacheRead,
-						cacheMiss: usageCacheCreate,
+						cacheMiss: usageIn - usageCacheRead,
 					},
 				};
 			}

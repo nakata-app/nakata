@@ -397,11 +397,12 @@ export function checkCacheBreak(
 	cacheCreationTokens: number,
 	isKeepalive = false,
 	requestId?: string,
+	cacheMissTokens = cacheCreationTokens,
 ): string | null {
 	const state = tracked.get(key);
 	appendTelemetry({
 		ts: new Date().toISOString(), phase: "usage", requestId, key,
-		cacheRead: cacheReadTokens, cacheMiss: cacheCreationTokens,
+		cacheRead: cacheReadTokens, cacheMiss: cacheMissTokens,
 		keepalive: isKeepalive || undefined,
 	});
 	if (!state) return null;

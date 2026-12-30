@@ -315,6 +315,8 @@ test("preserves reported misses, zero hits and absent cache counters", async () 
 	const usage = [
 		{ prompt_cache_hit_tokens: 8, prompt_cache_miss_tokens: 2 },
 		{ prompt_tokens_details: { cached_tokens: 0 } },
+		{ prompt_tokens_details: { cached_tokens: 12 }, prompt_cache_miss_tokens: 0 },
+		{ prompt_tokens_details: { cached_tokens: 99 }, prompt_cache_miss_tokens: -1 },
 		{},
 	];
 	const baseUrl = startServer(() => {
@@ -324,14 +326,15 @@ test("preserves reported misses, zero hits and absent cache counters", async () 
 	});
 	const provider = new OpenAIProvider({ type: "openai", apiKey: "test", baseUrl, model: "gpt-4o" });
 	const seen = [];
-	for (let i = 0; i < 3; i++) {
+	const count = usage.length;
+	for (let i = 0; i < count; i++) {
 		for await (const event of provider.complete({
 			model: "gpt-4o", systemPrompt: "", messages: [{ type: "user", content: "count" }], tools: [], maxTokens: 8,
 		})) {
 			if (event.type === "done") seen.push([event.usage?.cacheHit, event.usage?.cacheMiss]);
 		}
 	}
-	expect(seen).toEqual([[8, 2], [0, 12], [undefined, undefined]]);
+	expect(seen).toEqual([[8, 2], [0, 12], [12, 0], [undefined, undefined], [undefined, undefined]]);
 });
 
 test("frames 1MB single-line SSE split into 1KB chunks without truncation", async () => {
@@ -467,4 +470,19 @@ test("OpenAIProvider flushes coalesced second-batch text within ~50ms during pro
 	} finally {
 		await it.return(undefined);
 	}
+});
+
+test("a placeholder zero miss count cannot turn a partial prompt hit into 100 percent", async () => {
+	const usage = { prompt_tokens: 1000, completion_tokens: 7, prompt_cache_miss_tokens: 0,
+		prompt_tokens_details: { cached_tokens: 800 } };
+	const baseUrl = startServer(() => new Response(
+		"data: " + JSON.stringify({ choices: [], usage }) + "\n\ndata: [DONE]\n\n",
+		{ headers: { "Content-Type": "text/event-stream" } },
+	));
+	const provider = new OpenAIProvider({ type: "openai", apiKey: "local-test", model: "gpt-4o", baseUrl });
+	const events: CompletionEvent[] = [];
+	for await (const e of provider.complete({
+		model: "gpt-4o", systemPrompt: "test", messages: [{ type: "user", content: "hello" }], tools: [], maxTokens: 64,
+	})) events.push(e);
+	expect(events.find(e => e.type === "done")?.usage).toMatchObject({ input: 1000, cacheHit: 800, cacheMiss: 200 });
 });

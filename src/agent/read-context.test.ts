@@ -108,3 +108,31 @@ test("budget eviction never leaves a reference to an evicted Read", async () => 
 	expect(sent.some(m => m.type === "tool_result" && m.toolCallId === "first")).toBe(false);
 	expect(sent.find(m => m.type === "tool_result" && m.toolCallId === "last")?.content).toBe(text);
 });
+
+test("Read canonicalizes equivalent line starts and argument order only for identical results", () => {
+	const pair = (id: string, input: Record<string, unknown>, body = text) => {
+		const group = read(id, body);
+		const assistant = group[0]!;
+		if (assistant.type === "assistant") assistant.toolCalls![0]!.input = input;
+		return group;
+	};
+	const file_path = "query-routing.ts";
+	const history = [
+		...pair("a", { file_path, limit: 500 }),
+		...pair("b", { limit: 500, file_path, offset: 0 }),
+		...pair("c", { offset: 1, limit: 500, file_path }),
+	];
+	const original = structuredClone(history);
+	const projected = projectRepeatedReads(history);
+	expect(projected[3]!.content).toContain("earlier Read a ");
+	expect(projected[5]!.content).toContain("earlier Read a ");
+	expect(history).toEqual(original);
+	for (const next of [
+		pair("d", { limit: 501, file_path }),
+		pair("e", { limit: 500, file_path, offset: 2 }),
+		pair("f", { file_path, limit: 500 }, text + "changed"),
+		pair("g", { file_path, limit: 500, extra: true }),
+	]) {
+		expect(projectRepeatedReads([...history, ...next]).at(-1)?.content).toBe(next[1]!.content);
+	}
+});

@@ -90,3 +90,57 @@ describe("stream error retryability", () => {
 		}
 	});
 });
+
+test("uncached input and cache writes both count towards non-read tokens", async () => {
+	const { events } = await run(undefined, 512, sse(
+		{ type: "message_start", message: { usage: {
+			input_tokens: 150, cache_read_input_tokens: 800, cache_creation_input_tokens: 50,
+		} } },
+		{ type: "message_stop" },
+	));
+	expect(events.find(e => e.type === "done")?.usage).toMatchObject({ input: 1000, cacheHit: 800, cacheMiss: 200 });
+});
+
+test("provider keeps the previous user boundary across 24 parallel file reads", async () => {
+	const calls = Array.from({ length: 24 }, (_, i) => ({
+		id: "read_" + i, name: "Read", input: { file_path: "file" + i + ".ts" },
+	}));
+	const messages: CompletionRequest["messages"] = [
+		{ type: "user", content: "Compare these files" },
+		{ type: "assistant", content: "", toolCalls: calls },
+		...calls.map(call => ({
+			type: "tool_result" as const, toolName: call.name, toolCallId: call.id, content: "ok",
+		})),
+	];
+	const before = structuredClone(messages);
+	const bodies: string[] = [];
+	const server = Bun.serve({
+		hostname: "127.0.0.1", port: 0,
+		async fetch(req) {
+			bodies.push(await req.text());
+			return new Response(sse({ type: "message_stop" }), { headers: { "Content-Type": "text/event-stream" } });
+		},
+	});
+	try {
+		const provider = new AnthropicProvider({
+			type: "anthropic", model: LEGACY_MODEL, apiKey: "local-test", baseUrl: server.url.origin,
+		});
+		for (const history of [messages.slice(0, 1), messages]) {
+			await provider.completeSync({
+				model: LEGACY_MODEL, systemPrompt: "Review code", messages: history, maxTokens: 100,
+				tools: [{ name: "Read", description: "Read file", parametersJsonSchema: { type: "object" } }],
+			});
+		}
+	} finally {
+		server.stop(true);
+	}
+	expect(messages).toEqual(before);
+	expect(bodies).toHaveLength(2);
+	const first = JSON.parse(bodies[0]!);
+	const second = JSON.parse(bodies[1]!);
+	expect(second.messages[0]).toEqual(first.messages[0]);
+	expect(second.messages[0].content[0].cache_control.type).toBe("ephemeral");
+	expect(second.messages[2].content).toHaveLength(24);
+	expect(second.messages[2].content[23].cache_control.type).toBe("ephemeral");
+	expect(bodies[1]!.match(/"cache_control":/g)).toHaveLength(4);
+});

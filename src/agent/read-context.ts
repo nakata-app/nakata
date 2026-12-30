@@ -1,5 +1,18 @@
 import type { ConversationMessage } from "../types/core.ts";
 
+// Match the built-in Read line numbering. Only normalize standard text
+// arguments. Extension parameters and non-file resources retain their exact key.
+function readKey(input: Record<string, unknown>): string {
+	const { file_path, offset, limit } = input;
+	if (typeof file_path !== "string" || file_path.includes("://") ||
+		Object.keys(input).some(key => key !== "file_path" && key !== "offset" && key !== "limit") ||
+		(offset !== undefined && (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)) ||
+		(limit !== undefined && (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1))) {
+		return JSON.stringify(input);
+	}
+	return JSON.stringify([file_path, offset || 1, limit]);
+}
+
 // Project only the outgoing context. Never cache filesystem state or skip Read:
 // fresh permissions, read-before-edit state and the session transcript still matter.
 export function projectRepeatedReads(messages: ConversationMessage[]): ConversationMessage[] {
@@ -13,7 +26,7 @@ export function projectRepeatedReads(messages: ConversationMessage[]): Conversat
 			for (const call of message.toolCalls ?? []) {
 				if (call.name === "Read" && typeof call.input?.file_path === "string" &&
 					/^[a-zA-Z0-9_.:-]{1,160}$/.test(call.id)) {
-					calls.set(call.id, JSON.stringify(call.input));
+					calls.set(call.id, readKey(call.input));
 				}
 			}
 			continue;
