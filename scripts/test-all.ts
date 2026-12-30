@@ -446,6 +446,12 @@ const unitMaxConcurrency = Math.min(
 // lane, the unit-test analogue of SERIAL_SUITES above; assertions unchanged.
 const EXCLUSIVE_UNIT_FILES = new Set([
 	"src/swarm/scale.test.ts",
+	// Latency/timing-sensitive suites that measure real child startup (<40 ms)
+	// or tight sub-300 ms wall-clock timer deadlines; running them alongside 4
+	// heavy concurrent suites creates CPU-contention jitter without changing any
+	// threshold or assertion.
+	"src/cli/help.test.ts",
+	"src/agent/wall-clock-budget.test.ts",
 	// The system-prompt section registry is a process-wide mutable singleton.
 	// These tests intentionally clear/rebuild it (or read its derived prompt)
 	// to verify section composition. Running them beside other getSystemPrompt

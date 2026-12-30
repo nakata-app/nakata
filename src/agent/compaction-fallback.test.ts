@@ -36,6 +36,8 @@ const TRACKED_ENV = [
 	"NAKATA_RUNTIME_HOME",
 	"SVELKA_RUNTIME_HOME",
 	"TEST_COMPACT_FB_OR_KEY",
+	"OLLAMA_BASE_URL",
+	"OLLAMA_API_KEY",
 ] as const;
 const savedEnv = new Map<string, string | undefined>();
 const tempDirs: string[] = [];
@@ -241,6 +243,14 @@ describe("compaction freeze hardening (budget + timeout + overflow shrink)", () 
 		process.env.SVELKA_RUNTIME_HOME = home;
 		process.env.TEST_COMPACT_FB_OR_KEY = "sk-test-orfree";
 
+		// Allocate a guaranteed-closed loopback port so local ollama/* entries
+		// never hit a developer machine's real :11434 daemon and reliably
+		// exercise ECONNREFUSED fallback advancement just like CI runners.
+		const closedProbe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+		const closedPort = closedProbe.port;
+		closedProbe.stop(true);
+		process.env.OLLAMA_BASE_URL = `http://127.0.0.1:${closedPort}`;
+
 		let receivedModel = "";
 		let receivedAuth = "";
 		const server = Bun.serve({
@@ -274,8 +284,11 @@ describe("compaction freeze hardening (budget + timeout + overflow shrink)", () 
 				}),
 			);
 			resetCustomProvidersCacheForTest();
-			// Include one unconfigured cross-provider entry (ollama/...) that must be skipped cleanly.
-			process.env.NAKATA_FALLBACK_MODELS = "ollama/unconfigured-model,orfree-test/z-ai/glm-5.3:free";
+			// Exercise both an unconfigured cloud Ollama entry (skipped upfront due
+			// to missing OLLAMA_API_KEY) and an unreachable local Ollama entry
+			// (ECONNREFUSED against closedPort) before the healthy HTTP target.
+			process.env.NAKATA_FALLBACK_MODELS =
+				"ollama/deepseek-v4-pro,ollama/unconfigured-model,orfree-test/z-ai/glm-5.3:free";
 
 			const primary: LLMProvider = {
 				type: "custom",
@@ -307,5 +320,21 @@ describe("compaction freeze hardening (budget + timeout + overflow shrink)", () 
 		} finally {
 			server.stop(true);
 		}
+	});
+
+	it("does not silently advance across NAKATA_FALLBACK_MODELS on non-provider logic errors", async () => {
+		process.env.NAKATA_FALLBACK_MODELS = "backup-fast-1";
+		const seen: string[] = [];
+		const provider = scriptingProvider(
+			[
+				{ ok: false, error: "boom" },
+				{ ok: true, text: "should-not-run" },
+			],
+			seen,
+		);
+		await expect(summarizeWithModelFallback(provider, "primary-model", "sys", messages, 4096)).rejects.toThrow(
+			"boom",
+		);
+		expect(seen).toEqual(["primary-model"]);
 	});
 });

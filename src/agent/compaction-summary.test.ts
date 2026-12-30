@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { ConversationMessage } from "../types/core.ts";
 import {
 	formatSummary,
+	isFallbackSwitchableError,
 	isModelSpecificError,
 	prepareSummaryInputWith,
 	resolveCompactInputBudget,
@@ -36,6 +37,12 @@ describe("compaction-summary", () => {
 		expect(isModelSpecificError(new Error("context window exceeded"))).toBe(true);
 		expect(isModelSpecificError(new Error("503 service overloaded"))).toBe(true);
 		expect(isModelSpecificError(new Error("ENOENT missing file"))).toBe(false);
+
+		expect(isFallbackSwitchableError(abortErr)).toBe(false);
+		expect(isFallbackSwitchableError(new Error("ECONNREFUSED: Unable to connect"))).toBe(true);
+		expect(isFallbackSwitchableError(Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }))).toBe(true);
+		expect(isFallbackSwitchableError(new Error("401 unauthorized"))).toBe(true);
+		expect(isFallbackSwitchableError(new Error("boom"))).toBe(false);
 	});
 
 	test("resolveCompactInputBudget and resolveCompactTimeoutMs honor explicit overrides, env, and adaptive bounds", () => {

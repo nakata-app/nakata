@@ -33,6 +33,22 @@ const MODEL_SPECIFIC_ERROR_RE =
 const CONTEXT_OVERFLOW_ERROR_RE =
 	/context window|context.{0,20}exceed|maximum context length|prompt is too long|payload too large|request too large|\b413\b/i;
 
+const FALLBACK_SWITCHABLE_ERROR_RE =
+	/\b401\b|\b403\b|unauthorized|forbidden|invalid api key|no api key|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EPIPE|EAI_AGAIN|unable to connect|failed to connect|connection refused|connection error|socket hang up|socket connection was closed|connection closed|network error|fetch failed/i;
+
+const FALLBACK_SWITCHABLE_CODES = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"ENOTFOUND",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"EPIPE",
+	"EAI_AGAIN",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_SOCKET",
+]);
+
 /** Strip all <analysis> drafting blocks and unwrap <summary> tags. */
 export function formatSummary(raw: string): string {
 	let s = raw.replace(/<analysis>[\s\S]*?<\/analysis>/g, "");
@@ -51,6 +67,19 @@ export function formatSummary(raw: string): string {
 export function isModelSpecificError(err: unknown): boolean {
 	if (err instanceof Error && err.name === "AbortError") return false;
 	return MODEL_SPECIFIC_ERROR_RE.test(err instanceof Error ? err.message : String(err));
+}
+
+/** True when switching to a DIFFERENT fallback candidate can bypass this error (transport loss, unreachable endpoint, or credential failure). */
+export function isFallbackSwitchableError(err: unknown): boolean {
+	if (err instanceof Error && err.name === "AbortError") return false;
+	if (isModelSpecificError(err)) return true;
+	const code =
+		err !== null && typeof err === "object" && typeof (err as { code?: unknown }).code === "string"
+			? (err as { code: string }).code
+			: "";
+	if (FALLBACK_SWITCHABLE_CODES.has(code)) return true;
+	const msg = err instanceof Error ? err.message : String(err);
+	return FALLBACK_SWITCHABLE_ERROR_RE.test(msg);
 }
 
 export function resolveCompactInputBudget(
@@ -333,7 +362,14 @@ export async function summarizeWithModelFallbackUsing(
 				currentMessages = prepareInput(history, tail, { summaryBudgetTokens: nextBudget });
 				continue;
 			}
-			if (i < candidates.length - 1 && isModelSpecificError(err)) continue;
+			const hasDifferentNext =
+				i < candidates.length - 1 && candidates[i + 1]!.model !== candidate.model;
+			if (
+				i < candidates.length - 1 &&
+				(isModelSpecificError(err) || (hasDifferentNext && isFallbackSwitchableError(err)))
+			) {
+				continue;
+			}
 			break;
 		} finally {
 			clearTimeout(timer);
