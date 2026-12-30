@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -140,4 +140,37 @@ test("a live peer id cannot be stolen by a second process session", () => {
 				channelHome,
 			}),
 	).toThrow("already connected");
+});
+
+test("markClientSeen throttles rapid disk writes while updating immediately on first call and after 1s", async () => {
+	const { root } = repo();
+	const channelHome = temp("svelka-peer-channel-home-");
+	const endpoint = new PeerChannelEndpoint({
+		cwd: root,
+		peerId: "throttled",
+		actor: "ChatGPT Peer T",
+		sessionId: "session-throttled",
+		branch: null,
+		channelHome,
+	});
+	endpoints.push(endpoint);
+
+	const peersBefore = listPeerChannels(root, channelHome);
+	expect(peersBefore[0]?.clientSeenAt).toBe(0);
+	endpoint.markClientSeen();
+	const firstPeers = listPeerChannels(root, channelHome);
+	const firstSeen = firstPeers[0]!.clientSeenAt;
+	expect(firstSeen).toBeGreaterThan(0);
+
+	// Subsequent rapid calls within 1000ms must not rewrite the presence file
+	const peerFile = (endpoint as unknown as { recordPath: string }).recordPath;
+	const inoBefore = statSync(peerFile).ino;
+	for (let i = 0; i < 20; i++) endpoint.markClientSeen();
+	expect(statSync(peerFile).ino).toBe(inoBefore);
+
+	// After >= 1000ms, markClientSeen flushes a fresh record to disk
+	await Bun.sleep(1050);
+	endpoint.markClientSeen();
+	const laterSeen = listPeerChannels(root, channelHome)[0]!.clientSeenAt;
+	expect(laterSeen).toBeGreaterThan(firstSeen);
 });

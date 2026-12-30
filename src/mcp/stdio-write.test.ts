@@ -41,4 +41,16 @@ describe("agent-mcp stdio write", () => {
 		const { stream } = flakyStream(1, "EPIPE");
 		expect(() => enqueueLine(stream, "x\n")).toThrow(/EPIPE/);
 	});
+
+	test("drains thousands of queued lines under ENOBUFS backpressure in FIFO order", async () => {
+		const { stream, written } = flakyStream(1);
+		const total = 5000;
+		for (let i = 0; i < total; i++) {
+			enqueueLine(stream, `${i}\n`);
+		}
+		await settle(100);
+		expect(written).toHaveLength(total);
+		expect(written[0]).toBe("0\n");
+		expect(written[total - 1]).toBe(`${total - 1}\n`);
+	});
 });

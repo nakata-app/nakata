@@ -3,7 +3,7 @@ const TRANSIENT_WRITE_CODES = new Set(["ENOBUFS", "EAGAIN"]);
 const WRITE_RETRY_DELAY_MS = 20;
 const WRITE_RETRY_LIMIT = 250; // ~5s of sustained pressure before giving up
 
-const writeQueues = new WeakMap<NodeJS.WritableStream, { lines: string[]; draining: boolean }>();
+const writeQueues = new WeakMap<NodeJS.WritableStream, { lines: string[]; head: number; draining: boolean }>();
 
 /**
  * Write one JSON-RPC line to a stdio transport, preserving order across calls.
@@ -18,7 +18,7 @@ const writeQueues = new WeakMap<NodeJS.WritableStream, { lines: string[]; draini
 export function enqueueLine(output: NodeJS.WritableStream, line: string): void {
 	let queue = writeQueues.get(output);
 	if (!queue) {
-		queue = { lines: [], draining: false };
+		queue = { lines: [], head: 0, draining: false };
 		writeQueues.set(output, queue);
 	}
 	queue.lines.push(line);
@@ -26,10 +26,11 @@ export function enqueueLine(output: NodeJS.WritableStream, line: string): void {
 	queue.draining = true;
 	let retries = 0;
 	const step = (): void => {
-		while (queue.lines.length > 0) {
+		while (queue.head < queue.lines.length) {
 			try {
-				output.write(queue.lines[0]!);
-				queue.lines.shift();
+				output.write(queue.lines[queue.head]!);
+				queue.lines[queue.head] = "";
+				queue.head += 1;
 				retries = 0;
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -38,10 +39,16 @@ export function enqueueLine(output: NodeJS.WritableStream, line: string): void {
 					setTimeout(step, WRITE_RETRY_DELAY_MS);
 					return;
 				}
+				if (queue.head > 0) {
+					queue.lines = queue.lines.slice(queue.head);
+					queue.head = 0;
+				}
 				queue.draining = false;
 				throw error;
 			}
 		}
+		queue.lines.length = 0;
+		queue.head = 0;
 		queue.draining = false;
 	};
 	step();

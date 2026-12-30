@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import {
+	chmodSync,
 	mkdtempSync,
 	mkdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -93,6 +96,45 @@ test("gateway commit fails closed when another live process owns the lock", () =
 			"dir-lock timeout acquiring",
 		);
 		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("gateway store cache invalidates on external modification, permission downgrade, or symlink swap, and isolates returned copies", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gateway-state-cache-"));
+	const path = join(dir, "state.json");
+	const conversationKey = opaqueKey("conversation", "api", "default", "c1");
+	const firstKey = opaqueKey("request", "api", "default", "c1", "r1");
+	const secondKey = opaqueKey("request", "api", "default", "c1", "r2");
+	const store = new GatewayStore(path, 2);
+	try {
+		store.commit(conversationKey, firstKey, response("one"));
+		const hit = store.getResult(firstKey)!;
+		expect(hit.result).toBe("one");
+		hit.result = "mutated-by-caller";
+		expect(store.getResult(firstKey)?.result).toBe("one");
+
+		// External writer replaces state file with a new result
+		const other = new GatewayStore(path, 2);
+		other.commit(conversationKey, secondKey, response("two"));
+		expect(store.getResult(secondKey)?.result).toBe("two");
+
+		// Eviction preserves latest maxResults=2 entries
+		const thirdKey = opaqueKey("request", "api", "default", "c1", "r3");
+		store.commit(conversationKey, thirdKey, response("three"));
+		expect(store.getResult(thirdKey)?.result).toBe("three");
+
+		// Permission downgrade invalidates cached read immediately
+		chmodSync(path, 0o644);
+		expect(() => store.getResult(thirdKey)).toThrow("gateway state must be private");
+
+		// Symlink swap invalidates cached read immediately
+		const target = join(dir, "target.json");
+		writeFileSync(target, readFileSync(path, "utf8"), { mode: 0o600 });
+		unlinkSync(path);
+		symlinkSync(target, path);
+		expect(() => store.getResult(thirdKey)).toThrow();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -24,11 +24,124 @@ const MAX_CONTENT_LENGTH = 100 * 1024 * 1024;
 const MAX_HEADER_SIZE = 8 * 1024;
 
 export class LspTransport {
-	// Accumulate raw bytes, not a decoded string: Content-Length is a byte count
-	// and a multibyte character can straddle a chunk boundary, so decoding per
-	// chunk would corrupt the length math. We slice exact byte ranges and only
-	// decode complete header/body regions.
-	private buffer: Buffer = Buffer.alloc(0);
+	// Accumulate raw bytes in a deferred chunk queue rather than decoding or
+	// concatenating per chunk: Content-Length is a byte count and a multibyte
+	// character can straddle a chunk boundary. We slice exact byte ranges and
+	// only assemble/decode complete header/body regions.
+	private chunks: Buffer[] = [];
+	private chunkIndex = 0;
+	private headOffset = 0;
+	private totalBytes = 0;
+	private pendingBodyLength: number | null = null;
+
+	private reset(): void {
+		this.chunks = [];
+		this.chunkIndex = 0;
+		this.headOffset = 0;
+		this.totalBytes = 0;
+		this.pendingBodyLength = null;
+	}
+
+	private compactChunks(): void {
+		if (this.chunkIndex > 64 && this.chunkIndex * 2 >= this.chunks.length) {
+			this.chunks = this.chunks.slice(this.chunkIndex);
+			this.chunkIndex = 0;
+		}
+	}
+
+	private consume(byteCount: number): void {
+		let remaining = byteCount;
+		this.totalBytes -= byteCount;
+		while (remaining > 0 && this.chunkIndex < this.chunks.length) {
+			const chunk = this.chunks[this.chunkIndex]!;
+			const avail = chunk.length - this.headOffset;
+			if (remaining < avail) {
+				this.headOffset += remaining;
+				remaining = 0;
+			} else {
+				remaining -= avail;
+				this.chunkIndex += 1;
+				this.headOffset = 0;
+			}
+		}
+		if (this.totalBytes === 0) {
+			this.chunks = [];
+			this.chunkIndex = 0;
+			this.headOffset = 0;
+		} else {
+			this.compactChunks();
+		}
+	}
+
+	private takeBytes(byteCount: number): Buffer {
+		if (byteCount === 0) return Buffer.alloc(0);
+		const first = this.chunks[this.chunkIndex]!;
+		const availFirst = first.length - this.headOffset;
+		if (availFirst >= byteCount) {
+			const slice = first.subarray(this.headOffset, this.headOffset + byteCount);
+			this.consume(byteCount);
+			return slice;
+		}
+		const out = Buffer.allocUnsafe(byteCount);
+		let outOffset = 0;
+		let remaining = byteCount;
+		this.totalBytes -= byteCount;
+		while (remaining > 0 && this.chunkIndex < this.chunks.length) {
+			const chunk = this.chunks[this.chunkIndex]!;
+			const avail = chunk.length - this.headOffset;
+			const take = Math.min(remaining, avail);
+			chunk.copy(out, outOffset, this.headOffset, this.headOffset + take);
+			outOffset += take;
+			remaining -= take;
+			if (take < avail) {
+				this.headOffset += take;
+			} else {
+				this.chunkIndex += 1;
+				this.headOffset = 0;
+			}
+		}
+		if (this.totalBytes === 0) {
+			this.chunks = [];
+			this.chunkIndex = 0;
+			this.headOffset = 0;
+		} else {
+			this.compactChunks();
+		}
+		return out;
+	}
+
+	private readHeader(): string | null {
+		if (this.totalBytes === 0) return null;
+		const first = this.chunks[this.chunkIndex]!;
+		const idx0 = first.indexOf(HEADER_SEPARATOR, this.headOffset, "ascii");
+		if (idx0 !== -1) {
+			const headerText = first.toString("ascii", this.headOffset, idx0);
+			this.consume(idx0 - this.headOffset + HEADER_SEPARATOR.length);
+			return headerText;
+		}
+		if (this.chunks.length - this.chunkIndex === 1) {
+			if (this.totalBytes > MAX_HEADER_SIZE) this.reset();
+			return null;
+		}
+		const probeLen = Math.min(this.totalBytes, MAX_HEADER_SIZE + HEADER_SEPARATOR.length);
+		const probe = Buffer.allocUnsafe(probeLen);
+		let copied = 0;
+		for (let i = this.chunkIndex; i < this.chunks.length && copied < probeLen; i++) {
+			const chunk = this.chunks[i]!;
+			const start = i === this.chunkIndex ? this.headOffset : 0;
+			const take = Math.min(chunk.length - start, probeLen - copied);
+			chunk.copy(probe, copied, start, start + take);
+			copied += take;
+		}
+		const idx = probe.indexOf(HEADER_SEPARATOR, 0, "ascii");
+		if (idx === -1) {
+			if (this.totalBytes > MAX_HEADER_SIZE) this.reset();
+			return null;
+		}
+		const headerText = probe.toString("ascii", 0, idx);
+		this.consume(idx + HEADER_SEPARATOR.length);
+		return headerText;
+	}
 
 	/**
 	 * Feed one stdout chunk; returns every complete message now assemblable.
@@ -36,47 +149,36 @@ export class LspTransport {
 	 * so a single bad frame cannot wedge the stream.
 	 */
 	onData(chunk: Buffer): object[] {
-		this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+		if (chunk.length > 0) {
+			this.chunks.push(chunk);
+			this.totalBytes += chunk.length;
+		}
 		const out: object[] = [];
 
-		while (true) {
-			// Find the end of the header block. Search the decoded ASCII view of the
-			// buffer; \r\n\r\n is pure ASCII so its byte index equals its char index.
-			const headerEnd = this.buffer.indexOf(HEADER_SEPARATOR, 0, "ascii");
-			if (headerEnd === -1) {
-				// No header terminator yet. If we've buffered more than a sane header
-				// could ever be, it's not a pending frame — drop it so a hostile
-				// stream of headerless bytes can't grow the buffer without bound.
-				if (this.buffer.length > MAX_HEADER_SIZE) this.buffer = Buffer.alloc(0);
-				break;
+		while (this.totalBytes > 0 || this.pendingBodyLength === 0) {
+			if (this.pendingBodyLength === null) {
+				const headerText = this.readHeader();
+				if (headerText === null) break;
+
+				const m = CONTENT_LENGTH_RE.exec(headerText);
+				if (!m) {
+					// Header block with no Content-Length: unrecoverable for this frame.
+					continue;
+				}
+				const contentLength = Number.parseInt(m[1], 10);
+				if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_CONTENT_LENGTH) {
+					// Drop the header (and any bogus over-cap frame) instead of waiting
+					// forever for a body that will never fit.
+					continue;
+				}
+				this.pendingBodyLength = contentLength;
 			}
 
-			const headerText = this.buffer.toString("ascii", 0, headerEnd);
-			const bodyStart = headerEnd + HEADER_SEPARATOR.length;
+			if (this.totalBytes < this.pendingBodyLength) break; // body not fully received yet
 
-			const m = CONTENT_LENGTH_RE.exec(headerText);
-			if (!m) {
-				// Header block with no Content-Length: unrecoverable for this frame.
-				// Drop through the header so we don't loop forever on it.
-				this.buffer = this.buffer.subarray(bodyStart);
-				continue;
-			}
-			const contentLength = Number.parseInt(m[1], 10);
-			if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_CONTENT_LENGTH) {
-				// Drop the header (and any bogus over-cap frame) instead of waiting
-				// forever for a body that will never fit.
-				this.buffer = this.buffer.subarray(bodyStart);
-				continue;
-			}
-
-			const bodyEnd = bodyStart + contentLength;
-			if (this.buffer.length < bodyEnd) break; // body not fully received yet
-
-			const bodyBytes = this.buffer.subarray(bodyStart, bodyEnd);
-			// Consume this frame from the buffer BEFORE parsing, so a bad body does
-			// not leave the frame stuck in the buffer.
-			this.buffer = this.buffer.subarray(bodyEnd);
-
+			const contentLength = this.pendingBodyLength;
+			this.pendingBodyLength = null;
+			const bodyBytes = this.takeBytes(contentLength);
 			const bodyText = bodyBytes.toString("utf8");
 			try {
 				const msg = JSON.parse(bodyText) as object;
