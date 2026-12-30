@@ -12,6 +12,7 @@ const ALIAS_METADATA: Record<
 	switch: { baseName: "resume", customDescription: true },
 	conversation: { baseName: "resume", customDescription: true },
 	r: { baseName: "resume", customDescription: true },
+	crons: { baseName: "cron", customDescription: true },
 	director: { baseName: "stylist", customDescription: false },
 };
 

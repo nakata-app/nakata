@@ -87,7 +87,7 @@ TUI): `add-dir`, `agents`, `answer`, `artifacts`, `bashes`, `branch`, `btw`, `bu
 `compact`, `config`, `context`, `continue`, `conversation`, `copy`, `cost`, `cothink`, `decisions`, `design`, `diff`, `doctor`,
 `effort`, `evolve`, `exit`, `export`, `fast`, `fork`, `git`, `goal`, `help`, `hooks`, `ide`, `improve`,
 `import-claude`, `init`, `install-github`, `learn-status`, `listen`, `login`, `logout`, `log`, `loop`, `mcp`,
-`key`, `memory`, `model`, `models`, `mouse`, `output-style`, `permissions`, `pr-comments`, `proof`, `r`,
+`key`, `memory`, `model`, `models`, `mouse`, `output-style`, `permissions`, `pr-comments`, `proof`, `r`, `cron`, `crons`,
 `recap`, `refine`, `release-notes`, `rename`, `resume`, `review-pr`, `rewind`, `sandbox`,
 `audit`, `schedule`, `security`, `security-review`, `sessions`, `shadow`, `share`, `skills`, `stats`, `status`, `subtitle`, `swarms`, `switch`, `taint`, `taste`, `terminal`, `terminal-setup`, `test`, `theme`, `tree`,
 `thinking`, `ultracode`, `undo`, `upgrade`, `usage`, `vim`, `voice`, `wake`, `ye`,
