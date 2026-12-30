@@ -447,6 +447,16 @@ export const globTool: Tool = {
 		if (isAbsolute(searchPattern)) {
 			const { baseDir, relativePattern } = extractGlobBaseDirectory(searchPattern);
 			if (baseDir) {
+				// An absolute pattern can resolve its base to the filesystem root
+				// ("/*.ts" -> baseDir "/"). Re-apply the root guard here: checking
+				// only the initial searchRoot let the base reset it to "/" and walk
+				// the whole filesystem.
+				if (baseDir === "/" || baseDir === "\\" || baseDir === resolve("/")) {
+					return {
+						content: `Path cannot be the root filesystem ('/'). To search within the project, omit 'path' or specify a directory within the project (cwd is: ${ctx.cwd}).`,
+						isError: true,
+					};
+				}
 				try {
 					if (!(await stat(baseDir)).isDirectory()) {
 						return { content: `Path is not a directory: ${baseDir}`, isError: true };

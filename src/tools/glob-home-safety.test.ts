@@ -69,3 +69,18 @@ describe("globTool async & macOS TCC home safety", () => {
 		}
 	});
 });
+
+describe("globTool root-filesystem guard for absolute patterns", () => {
+	test("refuses an absolute pattern whose static base is the filesystem root", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "nk-glob-root-"));
+		try {
+			writeFileSync(join(cwd, "a.ts"), "x");
+			const ctx = { cwd } as unknown as Parameters<typeof globTool.execute>[1];
+			const res = await globTool.execute({ pattern: "/*.ts" }, ctx);
+			expect(res.isError).toBe(true);
+			expect(res.content).toContain("Path cannot be the root filesystem");
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+});
