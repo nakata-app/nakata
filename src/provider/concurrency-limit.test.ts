@@ -4,7 +4,8 @@
 // several callers that each build their own provider).
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CompletionEvent, CompletionRequest } from "../types/core.ts";
@@ -197,4 +198,40 @@ test("aborted hung streams release their endpoint slot without waiting for upstr
     new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 80)),
   ]);
   expect(result).not.toBe("timeout");
+});
+
+test("cross-process slot wait wakes rapidly when a slot releases without waiting full 1s heartbeat", async () => {
+  const home = mkdtempSync(join(tmpdir(), "nakata-fast-slot-wakeup-"));
+  const prevNakata = process.env.NAKATA_RUNTIME_HOME;
+  const prevSvelka = process.env.SVELKA_RUNTIME_HOME;
+  process.env.NAKATA_RUNTIME_HOME = home;
+  process.env.SVELKA_RUNTIME_HOME = home;
+  try {
+    const key = concurrencyKey("openai", "https://fast-slot.example/v1", "gpt-4o");
+    const digest = createHash("sha256").update(key).digest("hex");
+    const slotDir = join(home, ".nakata", "provider-slots", digest);
+    mkdirSync(slotDir, { recursive: true, mode: 0o700 });
+    for (let i = 0; i < 4; i++) {
+      writeFileSync(join(slotDir, `slot-${i}.lock`), JSON.stringify({ pid: process.pid, at: Date.now() }));
+    }
+    const releaseTimer = setTimeout(() => {
+      try { rmSync(join(slotDir, "slot-0.lock")); } catch {}
+    }, 15);
+    const limited = withConcurrencyLimit(makeInner("gpt-4o"), key);
+    const t0 = performance.now();
+    const events: CompletionEvent[] = [];
+    for await (const ev of limited.complete(makeRequest("gpt-4o"))) {
+      events.push(ev);
+    }
+    const elapsed = performance.now() - t0;
+    clearTimeout(releaseTimer);
+    expect(events.filter((e) => e.type === "retry_wait").length).toBe(1);
+    expect(elapsed).toBeLessThan(350);
+  } finally {
+    if (prevNakata === undefined) delete process.env.NAKATA_RUNTIME_HOME;
+    else process.env.NAKATA_RUNTIME_HOME = prevNakata;
+    if (prevSvelka === undefined) delete process.env.SVELKA_RUNTIME_HOME;
+    else process.env.SVELKA_RUNTIME_HOME = prevSvelka;
+    rmSync(home, { recursive: true, force: true });
+  }
 });

@@ -183,4 +183,69 @@ describe("cache-guard", () => {
 		expect(out).toContain("tools changed (+ComputerWait)");
 		expect(out).not.toContain("+#2");
 	});
+
+	test("detects in-place mutation of cached message and nested content/tool objects", () => {
+		const nestedMsg = {
+			role: "user",
+			content: [{ type: "text", text: "original-nested" }],
+		};
+		const mutTool = {
+			name: "Edit",
+			parameters: { type: "object", properties: { path: { type: "string" } } },
+		};
+		const msgs: Array<Record<string, unknown>> = [
+			{ role: "user", content: "first" },
+			nestedMsg,
+			{ role: "assistant", content: "reply" },
+		];
+		const key = recordPromptState({
+			model: "mut-check",
+			sessionId: "mut-session",
+			system: SYSTEM,
+			tools: [mutTool],
+			firstMessage: msgs[0],
+			systemChars: 100,
+			messages: msgs,
+		});
+		expect(checkCacheBreak(key, 100_000, 0)).toBeNull();
+
+		// Mutate shallow field in place and append a new message
+		msgs[0]!.content = "first-mutated";
+		const key2 = recordPromptState({
+			model: "mut-check",
+			sessionId: "mut-session",
+			system: SYSTEM,
+			tools: [mutTool],
+			firstMessage: msgs[0],
+			systemChars: 100,
+			messages: [...msgs, { role: "user", content: "next" }],
+		});
+		expect(checkCacheBreak(key2, 70_000, 30_000)).toContain("message prefix rewritten");
+
+		// Mutate nested array element in place
+		nestedMsg.content[0]!.text = "nested-mutated";
+		const key3 = recordPromptState({
+			model: "mut-check",
+			sessionId: "mut-session",
+			system: SYSTEM,
+			tools: [mutTool],
+			firstMessage: msgs[0],
+			systemChars: 100,
+			messages: [...msgs, { role: "user", content: "next" }, { role: "assistant", content: "ok" }],
+		});
+		expect(checkCacheBreak(key3, 40_000, 30_000)).toContain("message prefix rewritten");
+
+		// Mutate nested tool schema in place while keeping same array/tool references
+		mutTool.parameters.properties.path.type = "number";
+		const key4 = recordPromptState({
+			model: "mut-check",
+			sessionId: "mut-session",
+			system: SYSTEM,
+			tools: [mutTool],
+			firstMessage: msgs[0],
+			systemChars: 100,
+			messages: [...msgs, { role: "user", content: "next" }, { role: "assistant", content: "ok" }],
+		});
+		expect(checkCacheBreak(key4, 10_000, 30_000)).toContain("tools changed (schema: Edit)");
+	});
 });

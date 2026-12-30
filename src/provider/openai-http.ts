@@ -5,7 +5,7 @@
 // `globalThis.fetch` at request time preserves full compatibility with fetch-stub
 // unit tests and matches `src/provider/anthropic.ts`.
 
-import { readChunkWithIdleTimeout } from "./stream-idle-timeout.ts";
+import { createIdleTimedReader } from "./stream-idle-timeout.ts";
 
 export interface ChatCompletionContentPartText {
 	type: "text";
@@ -349,9 +349,10 @@ async function* iterateSseChunks(
 ): AsyncGenerator<ChatCompletionChunk> {
 	if (!res.body) return;
 	const reader = res.body.getReader();
+	const timedReader = createIdleTimedReader(reader, undefined, externalSignal);
 	const decoder = new TextDecoder("utf-8");
 	let completed = false;
-	let lineBuf = "";
+	const pendingLineParts: string[] = [];
 	let dataLines: string[] = [];
 
 	const parseEventPayload = (
@@ -386,7 +387,7 @@ async function* iterateSseChunks(
 		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 		if (line === "") {
 			if (dataLines.length === 0) return { done: false };
-			const payload = dataLines.join("\n");
+			const payload = dataLines.length === 1 ? dataLines[0]! : dataLines.join("\n");
 			dataLines = [];
 			return parseEventPayload(payload);
 		}
@@ -404,7 +405,7 @@ async function* iterateSseChunks(
 			}
 			let readResult: Awaited<ReturnType<typeof reader.read>>;
 			try {
-				readResult = await readChunkWithIdleTimeout(reader, undefined, externalSignal);
+				readResult = await timedReader.read();
 			} catch (err) {
 				if (externalSignal?.aborted || isAbortLike(err)) {
 					throw makeAbortError(externalSignal?.reason ?? err);
@@ -412,26 +413,50 @@ async function* iterateSseChunks(
 				throw err;
 			}
 			if (readResult.done) break;
-			lineBuf += decoder.decode(readResult.value, { stream: true });
-			let nl = lineBuf.indexOf("\n");
+			const decoded = decoder.decode(readResult.value, { stream: true });
+			if (!decoded) continue;
+			let nl = decoded.indexOf("\n");
+			if (nl === -1) {
+				pendingLineParts.push(decoded);
+				continue;
+			}
+			let lineStart = 0;
+			if (pendingLineParts.length > 0) {
+				pendingLineParts.push(decoded.slice(0, nl));
+				const firstLine = pendingLineParts.join("");
+				pendingLineParts.length = 0;
+				lineStart = nl + 1;
+				const ev = processLine(firstLine);
+				if (ev.done) {
+					completed = true;
+					return;
+				}
+				if (ev.chunk) yield ev.chunk;
+				nl = decoded.indexOf("\n", lineStart);
+			}
 			while (nl !== -1) {
-				const line = lineBuf.slice(0, nl);
-				lineBuf = lineBuf.slice(nl + 1);
+				const line = decoded.slice(lineStart, nl);
+				lineStart = nl + 1;
 				const ev = processLine(line);
 				if (ev.done) {
 					completed = true;
 					return;
 				}
 				if (ev.chunk) yield ev.chunk;
-				nl = lineBuf.indexOf("\n");
+				nl = decoded.indexOf("\n", lineStart);
+			}
+			if (lineStart < decoded.length) {
+				pendingLineParts.push(decoded.slice(lineStart));
 			}
 		}
 
 		// Flush remaining bytes from TextDecoder and any trailing unterminated line/event.
-		lineBuf += decoder.decode();
-		if (lineBuf.length > 0) {
-			const tailLines = lineBuf.split("\n");
-			lineBuf = "";
+		const tailDecoded = decoder.decode();
+		if (tailDecoded) pendingLineParts.push(tailDecoded);
+		if (pendingLineParts.length > 0) {
+			const tailBuf = pendingLineParts.join("");
+			pendingLineParts.length = 0;
+			const tailLines = tailBuf.split("\n");
 			for (const line of tailLines) {
 				const ev = processLine(line);
 				if (ev.done) {
@@ -442,7 +467,7 @@ async function* iterateSseChunks(
 			}
 		}
 		if (dataLines.length > 0) {
-			const payload = dataLines.join("\n");
+			const payload = dataLines.length === 1 ? dataLines[0]! : dataLines.join("\n");
 			dataLines = [];
 			const ev = parseEventPayload(payload);
 			if (ev.done) {
@@ -453,6 +478,7 @@ async function* iterateSseChunks(
 		}
 		completed = true;
 	} finally {
+		timedReader.dispose();
 		if (!completed) {
 			controller.abort();
 		}
