@@ -1,15 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	appendWaitForFlags,
 	bounded,
 	boundedInteger,
+	type ComputerToolOptions,
 	parseCommandResult,
+	runRaw,
 	validateApp,
 	validateKeyCombo,
 	validateRef,
 	validateSandboxName,
 	validateWindowId,
 } from "./agent-desktop-runtime.ts";
+import type { ToolContext } from "./types.ts";
 
 describe("agent-desktop-runtime validators and result parser", () => {
 	test("validateKeyCombo accepts valid modifier combos and rejects duplicates or unknown keys", () => {
@@ -71,5 +77,23 @@ describe("agent-desktop-runtime validators and result parser", () => {
 			content: "Agent Desktop exited with code 17 and no output.",
 			isError: true,
 		});
+	});
+});
+
+describe("agent-desktop-runtime child output decoding", () => {
+	test("multi-byte UTF-8 split across data chunks is decoded intact", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "adr-utf8-"));
+		const bin = join(dir, "fake.sh");
+		// Emit the two bytes of "ğ" in separate writes so they arrive as distinct chunks.
+		writeFileSync(bin, "#!/bin/sh\nprintf '\\304'\nsleep 0.05\nprintf '\\237'\nsleep 0.05\nprintf 'ok\\n'\n");
+		chmodSync(bin, 0o755);
+		try {
+			const ctx = { cwd: dir, env: {} } as ToolContext;
+			const result = await runRaw([], ctx, { binary: bin } as ComputerToolOptions, 5_000);
+			expect(result.stdout).toBe("ğok\n");
+			expect(result.stdout.includes("\uFFFD")).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { Tool, ToolContext, ToolResultData } from "./types.ts";
 
 export const OUTPUT_LIMIT = 96_000;
@@ -332,13 +333,25 @@ function runProcess(
 		let stdout = "";
 		let stderr = "";
 		let settled = false;
-		const append = (current: string, chunk: Buffer): string =>
-			(current + chunk.toString("utf8")).slice(-OUTPUT_LIMIT);
+		// Decode with StringDecoder so a multi-byte UTF-8 char split across two
+		// data chunks is not turned into replacement characters.
+		const outDec = new StringDecoder("utf8");
+		const errDec = new StringDecoder("utf8");
+		const append = (current: string, text: string): string => {
+			if (!text) return current;
+			const next = current + text;
+			if (next.length <= OUTPUT_LIMIT) return next;
+			let start = next.length - OUTPUT_LIMIT;
+			// Do not start the retained tail on an orphaned low surrogate.
+			const code = next.charCodeAt(start);
+			if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+			return next.slice(start);
+		};
 		const onStdout = (chunk: Buffer): void => {
-			stdout = append(stdout, chunk);
+			stdout = append(stdout, outDec.write(chunk));
 		};
 		const onStderr = (chunk: Buffer): void => {
-			stderr = append(stderr, chunk);
+			stderr = append(stderr, errDec.write(chunk));
 		};
 		const killTree = (): void => {
 			try {
@@ -359,10 +372,19 @@ function runProcess(
 			child.stdout?.off("data", onStdout);
 			child.stderr?.off("data", onStderr);
 		};
+		const flushDecoders = (): void => {
+			// Flush any bytes still held by the decoders (only complete chars are
+			// emitted; a truncated tail is dropped rather than corrupted).
+			const tailOut = outDec.end();
+			const tailErr = errDec.end();
+			if (tailOut) stdout = append(stdout, tailOut);
+			if (tailErr) stderr = append(stderr, tailErr);
+		};
 		const finish = (fn: () => void): void => {
 			if (settled) return;
 			settled = true;
 			cleanup();
+			flushDecoders();
 			fn();
 		};
 		const timer = setTimeout(() => {

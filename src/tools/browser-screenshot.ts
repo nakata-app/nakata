@@ -3,6 +3,7 @@
 // against private/link-local/metadata destinations; checking only the initial
 // URL is insufficient for a hostile public page.
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import {
 	existsSync,
 	lstatSync,
@@ -157,8 +158,15 @@ function childEnv(ctx: ToolContext): NodeJS.ProcessEnv {
 	return env;
 }
 
-function appendBounded(current: string, chunk: Buffer): string {
-	return (current + chunk.toString("utf8")).slice(-MAX_CHILD_OUTPUT_CHARS);
+// Retains the tail of already-decoded text without splitting a surrogate pair.
+function appendBounded(current: string, text: string): string {
+	if (!text) return current;
+	const next = current + text;
+	if (next.length <= MAX_CHILD_OUTPUT_CHARS) return next;
+	let start = next.length - MAX_CHILD_OUTPUT_CHARS;
+	const code = next.charCodeAt(start);
+	if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+	return next.slice(start);
 }
 
 function runPlaywrightScript(
@@ -176,8 +184,12 @@ function runPlaywrightScript(
 		});
 		let stdout = "";
 		let stderr = "";
-		proc.stdout?.on("data", (chunk: Buffer) => { stdout = appendBounded(stdout, chunk); });
-		proc.stderr?.on("data", (chunk: Buffer) => { stderr = appendBounded(stderr, chunk); });
+		// Decode with StringDecoder so a multi-byte UTF-8 char split across two
+		// data chunks is not turned into replacement characters.
+		const outDec = new StringDecoder("utf8");
+		const errDec = new StringDecoder("utf8");
+		proc.stdout?.on("data", (chunk: Buffer) => { stdout = appendBounded(stdout, outDec.write(chunk)); });
+		proc.stderr?.on("data", (chunk: Buffer) => { stderr = appendBounded(stderr, errDec.write(chunk)); });
 		const killTree = (): void => {
 			try {
 				if (process.platform !== "win32" && proc.pid) process.kill(-proc.pid, "SIGKILL");
@@ -192,6 +204,8 @@ function runPlaywrightScript(
 		};
 		proc.on("close", (code) => {
 			cleanup();
+			stdout = appendBounded(stdout, outDec.end());
+			stderr = appendBounded(stderr, errDec.end());
 			resolvePromise({ stdout, stderr, code: code ?? 1 });
 		});
 		proc.on("error", (error) => {
