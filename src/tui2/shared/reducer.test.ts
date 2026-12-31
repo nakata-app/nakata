@@ -568,3 +568,64 @@ describe("toolDiff (real LCS diff engine)", () => {
 		expect(toolDiff("Read", { file_path: "/x" })).toBeUndefined();
 	});
 });
+
+describe("10WH persistedToDisplay linear construction parity and edge cases", () => {
+	it("handles 1,000 turns / 3,000 messages with duplicate tool ids, orphan results, and mid-sentence tool resumes", () => {
+		const msgs = [];
+		for (let i = 0; i < 1000; i++) {
+			msgs.push({
+				type: "user" as const,
+				content: `q-${i}`,
+				timestamp: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+			});
+			msgs.push({
+				type: "assistant" as const,
+				content: i % 3 === 0 ? `Checking ${i}` : `Done ${i}.`,
+				thinking: i % 4 === 0 ? `thought ${i}` : undefined,
+				toolCalls: [{ id: `tc-${i}`, name: "Read", input: { file_path: `src/f-${i}.ts` } }],
+				timestamp: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+			});
+			msgs.push({
+				type: "tool_result" as const,
+				toolCallId: `tc-${i}`,
+				toolName: "Read",
+				content: `res-${i}`,
+				isError: i % 10 === 0,
+				timestamp: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+			});
+		}
+		const t0 = performance.now();
+		const out = persistedToDisplay(msgs);
+		const elapsed = performance.now() - t0;
+		expect(out).toHaveLength(3000);
+		expect(elapsed).toBeLessThan(100);
+		expect(out.every((m) => m.kind !== "assistant" || m.live === false)).toBe(true);
+		// Turn 0 has mid-sentence "Checking 0", so tool tc-0 moves before the assistant row.
+		const firstResult = out[1];
+		expect(firstResult).toMatchObject({
+			kind: "tool",
+			id: "tc-0",
+			status: "error",
+			result: "res-0",
+		});
+
+		// Orphan tool_result + duplicate tool_call update
+		const edge = persistedToDisplay([
+			{ type: "user", content: "hi" },
+			{
+				type: "assistant",
+				content: "mid-sentence",
+				toolCalls: [
+					{ id: "dup", name: "Read", input: { file_path: "a.ts" } },
+					{ id: "dup", name: "Read", input: { file_path: "b.ts" } },
+				],
+			},
+			{ type: "tool_result", toolCallId: "dup", toolName: "Read", content: "ok", isError: false },
+			{ type: "tool_result", toolCallId: "orphan", toolName: "Bash", content: "orphan out", isError: true },
+		]);
+		expect(edge.map((m) => m.kind)).toEqual(["user", "tool", "assistant", "tool"]);
+		expect(edge[1]).toMatchObject({ kind: "tool", id: "dup", preview: "b.ts", status: "ok", result: "ok" });
+		expect(edge[2]).toMatchObject({ kind: "assistant", text: "mid-sentence", live: false });
+		expect(edge[3]).toMatchObject({ kind: "tool", id: "orphan", status: "error", result: "orphan out" });
+	});
+});

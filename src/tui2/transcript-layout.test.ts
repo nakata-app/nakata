@@ -408,3 +408,141 @@ test("GEN-004 flat projection never duplicates assistant arrays", () => {
 	const mixed: TranscriptRow[] = [...rows, { ...row("tool"), kind: "tool", name: "Read" }];
 	expect(buildActivityStream(mixed)).not.toBe(mixed);
 });
+
+test("10WH mixed 350+70 transcript with createdAt, live rows, section spacers, and timestampStage matches uncached renderView", () => {
+	const rows: TranscriptRow[] = [];
+	for (let i = 0; i < 420; i++) {
+		if (i % 6 === 0) {
+			rows.push({
+				id: `tool-${i}`,
+				revision: 0,
+				kind: "tool",
+				name: i % 12 === 0 ? "Edit" : "Read",
+				preview: `src/file-${i}.ts`,
+				content: `line 1 of ${i}\nline 2 of ${i}`,
+				...(i % 12 === 0 ? { diff: "-old\n+new" } : {}),
+				status: "complete",
+				createdAt: 1_700_000_000_000 + i * 60_000,
+				collapsed: false,
+			});
+		} else if (i % 18 === 1) {
+			rows.push({
+				id: `user-${i}`,
+				revision: 0,
+				kind: "user",
+				content: `user turn ${i}`,
+				status: "complete",
+				createdAt: 1_700_000_000_000 + i * 60_000,
+			});
+		} else {
+			rows.push({
+				id: `asst-${i}`,
+				revision: 0,
+				kind: "assistant",
+				content: `Assistant prose ${i} with **inline** formatting`,
+				status: "complete",
+				createdAt: 1_700_000_000_000 + i * 60_000,
+			});
+		}
+	}
+	// Trailing assistant -> thinking triggers trailingSpacerCount, plus live row.
+	rows.push({
+		id: "tail-think",
+		revision: 0,
+		kind: "thinking",
+		content: "thinking body",
+		status: "live",
+		createdAt: 1_700_000_000_000,
+		collapsed: true,
+	});
+
+	let calls = 0;
+	const cache = createTranscriptCache((...args) => { calls++; return renderTranscriptRow(...args); });
+	const checkParity = (scroll: number, timestampStage: number, animationTimeMs: number, themeName: "graphite" | "ledger" | "studio" | "zen" = "graphite") => {
+		const activeTheme = getTheme(themeName);
+		const cloned = rows.map((r) => ({ ...r }));
+		const state = {
+			rows: cloned,
+			hiddenRows: 0,
+			input: "",
+			cursor: 0,
+			busy: true,
+			modelName: "m",
+			cwd: "/tmp",
+			transcriptScroll: scroll,
+			timestampStage,
+			animationTimeMs,
+		} as ViewState;
+		let maxA = -1;
+		let maxB = -1;
+		let geomA: readonly { id: string; start: number; height: number }[] = [];
+		let geomB: readonly { id: string; start: number; height: number }[] = [];
+		const actual = renderView(state, {
+			width: 80,
+			height: 24,
+			theme: activeTheme,
+			transcriptCache: cache,
+			onLayout: (l) => { maxA = l.maxScroll; geomA = l.rows ?? []; },
+		});
+		const expected = renderView(state, {
+			width: 80,
+			height: 24,
+			theme: activeTheme,
+			onLayout: (l) => { maxB = l.maxScroll; geomB = l.rows ?? []; },
+		});
+		expect(actual).toEqual(expected);
+		expect(maxA).toBe(maxB);
+		expect(geomA).toEqual(geomB);
+	};
+
+	checkParity(0, 0, 500);
+	const callsAfterCold = calls;
+	// Warm frames with settled rows only: zero re-renders for settled rows!
+	rows[rows.length - 1]!.status = "complete";
+	checkParity(0, 0, 500);
+	const callsAfterSettled = calls;
+	// Only the newly-complete thinking row should render; none of the 420 settled rows.
+	expect(callsAfterSettled - callsAfterCold).toBeLessThanOrEqual(2);
+	checkParity(0, 0, 600);
+	expect(calls).toBe(callsAfterSettled);
+
+	// Timestamp stage toggle & minute mutation invalidation.
+	checkParity(0, 1, 600);
+	rows[419]!.createdAt = 1_700_000_000_000 + 999 * 60_000;
+	checkParity(12, 1, 600);
+	checkParity(5, 0, 600, "ledger");
+	checkParity(0, 0, 600, "studio");
+	checkParity(0, 0, 600, "zen");
+});
+
+test("10WH simple assistant createdAt invalidation works inside createTranscriptCache measure and render", () => {
+	let renders = 0;
+	const cache = createTranscriptCache((...args) => { renders++; return renderTranscriptRow(...args); });
+	const msg: TranscriptRow = {
+		id: "ts-row",
+		revision: 0,
+		kind: "assistant",
+		content: "Timestamped reply",
+		status: "complete",
+		createdAt: 1_700_000_000_000,
+	};
+	cache.beginFrame([msg], 60, theme, 0);
+	const first = cache.render({ ...msg });
+	cache.endFrame();
+	expect(renders).toBe(1);
+
+	// Same createdAt -> cache hit
+	cache.beginFrame([msg], 60, theme, 0);
+	expect(cache.render({ ...msg })).toBe(first);
+	cache.endFrame();
+	expect(renders).toBe(1);
+
+	// Minute changes -> must invalidate and re-render timestamp
+	const later = { ...msg, createdAt: 1_700_000_120_000 };
+	cache.beginFrame([later], 60, theme, 0);
+	const second = cache.render(later);
+	cache.endFrame();
+	expect(renders).toBe(2);
+	expect(second).not.toEqual(first);
+	expect(second).toEqual(renderTranscriptRow(later, 60, theme, 0));
+});

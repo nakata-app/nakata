@@ -982,7 +982,7 @@ export function persistedToDisplay(
 	limit = Number.POSITIVE_INFINITY,
 	formatDiff: (name: string, input: unknown) => string | undefined = toolDiff,
 ): DisplayMessage[] {
-	let out: DisplayMessage[] = [];
+	const out: DisplayMessage[] = [];
 	const finiteLimit = Number.isFinite(limit)
 		? Math.max(0, Math.floor(limit))
 		: Number.POSITIVE_INFINITY;
@@ -996,6 +996,126 @@ export function persistedToDisplay(
 	// Remember each call's input so a resumed tool card can show what it was called
 	// with (the persisted tool_result only carries the result content + tool name).
 	const toolInputs = new Map<string, { name: string; input: unknown }>();
+	// O(1) lookup for standalone tool rows by toolCallId instead of O(N) scans.
+	const toolRowIndices = new Map<string, number>();
+	let liveAssistantIdx = -1;
+
+	const closeLive = (): void => {
+		if (liveAssistantIdx >= 0) {
+			const row = out[liveAssistantIdx];
+			if (row && row.kind === "assistant" && row.live) {
+				row.live = false;
+			}
+			liveAssistantIdx = -1;
+		}
+	};
+
+	const removeLiveRowAt = (idx: number): void => {
+		if (idx === out.length - 1) {
+			out.pop();
+			return;
+		}
+		out.splice(idx, 1);
+		for (const [id, rIdx] of toolRowIndices) {
+			if (rIdx > idx) toolRowIndices.set(id, rIdx - 1);
+		}
+	};
+
+	const appendText = (text: string, createdAt?: number): void => {
+		if (liveAssistantIdx >= 0) {
+			const row = out[liveAssistantIdx];
+			if (row && row.kind === "assistant") {
+				row.text = forDisplayStreamText(appendTail(row.text, text));
+				return;
+			}
+		}
+		out.push({
+			kind: "assistant",
+			text: forDisplayStreamText(text),
+			createdAt: createdAt ?? Date.now(),
+			live: true,
+		});
+		liveAssistantIdx = out.length - 1;
+	};
+
+	const appendThinking = (text: string, createdAt?: number): void => {
+		if (liveAssistantIdx >= 0) {
+			const row = out[liveAssistantIdx];
+			if (row && row.kind === "assistant") {
+				row.thinking = forDisplayStreamText(appendTail(row.thinking ?? "", text));
+				return;
+			}
+		}
+		out.push({
+			kind: "assistant",
+			text: "",
+			thinking: forDisplayStreamText(text),
+			createdAt: createdAt ?? Date.now(),
+			live: true,
+		});
+		liveAssistantIdx = out.length - 1;
+	};
+
+	const appendTool = (tc: { id: string; name: string; input: Record<string, unknown> }): void => {
+		const toolData: TurnTool = {
+			id: tc.id,
+			name: tc.name,
+			status: "running",
+			preview: shorten(toolPreview(tc.name, tc.input)),
+			diff: formatDiff(tc.name, tc.input) ?? toolDiff(tc.name, tc.input),
+		};
+		const existingIndex = toolRowIndices.get(tc.id);
+		if (existingIndex !== undefined) {
+			const existing = out[existingIndex];
+			if (existing && existing.kind === "tool") {
+				existing.name = tc.name;
+				existing.preview = toolData.preview;
+				existing.diff = toolData.diff;
+			}
+			return;
+		}
+		if (liveAssistantIdx < 0) {
+			out.push({ ...toolData, kind: "tool" });
+			toolRowIndices.set(tc.id, out.length - 1);
+			return;
+		}
+		const live = out[liveAssistantIdx];
+		if (!live || live.kind !== "assistant") {
+			out.push({ ...toolData, kind: "tool" });
+			toolRowIndices.set(tc.id, out.length - 1);
+			return;
+		}
+		const meaningful = Boolean(live.text || live.thinking || live.tools?.length);
+		if (!meaningful) {
+			removeLiveRowAt(liveAssistantIdx);
+			liveAssistantIdx = -1;
+			out.push({ ...toolData, kind: "tool" });
+			toolRowIndices.set(tc.id, out.length - 1);
+			return;
+		}
+		live.pendingTool = undefined;
+		if (!sentenceIsComplete(live.text)) {
+			live.live = true;
+			if (liveAssistantIdx === out.length - 1) {
+				out[liveAssistantIdx] = { ...toolData, kind: "tool" };
+				toolRowIndices.set(tc.id, liveAssistantIdx);
+				out.push(live);
+				liveAssistantIdx = out.length - 1;
+			} else {
+				removeLiveRowAt(liveAssistantIdx);
+				out.push({ ...toolData, kind: "tool" });
+				toolRowIndices.set(tc.id, out.length - 1);
+				out.push(live);
+				liveAssistantIdx = out.length - 1;
+			}
+			return;
+		}
+		live.live = false;
+		liveAssistantIdx = -1;
+		out.push({ ...toolData, kind: "tool" });
+		toolRowIndices.set(tc.id, out.length - 1);
+	};
+
 	for (const m of source) {
 		const rawTimestamp = m.timestamp;
 		const parsedTimestamp =
@@ -1006,7 +1126,7 @@ export function persistedToDisplay(
 					: Number.NaN;
 		const createdAt = Number.isFinite(parsedTimestamp) ? parsedTimestamp : undefined;
 		if (m.type === "user") {
-			out = closeLiveTurns(out);
+			closeLive();
 			if (m.content)
 				out.push({ kind: "user", text: userRequestText(m.content), createdAt });
 		} else if (m.type === "assistant") {
@@ -1026,7 +1146,7 @@ export function persistedToDisplay(
 			const think = m.thinking
 				? forDisplayStreamText(m.thinking)
 				: undefined;
-			if (think) out = appendTurnThinking(out, think, createdAt);
+			if (think) appendThinking(think, createdAt);
 			// First-class activity segments index the persisted content: narration
 			// spans re-render as activity rows in their original position, and the
 			// remaining answer spans as assistant text — so a resumed transcript
@@ -1076,7 +1196,7 @@ export function persistedToDisplay(
 					const narration = raw.slice(start, end).trim();
 					if (narration) {
 						if (answer.trim()) {
-							out = appendTurnText(out, forDisplayStreamText(answer), createdAt);
+							appendText(forDisplayStreamText(answer), createdAt);
 							answer = "";
 						}
 						out.push({
@@ -1092,10 +1212,10 @@ export function persistedToDisplay(
 				const tail = raw.slice(cursor);
 				if (tail.trim()) answer += tail;
 				if (answer.trim()) {
-					out = appendTurnText(out, forDisplayStreamText(answer), createdAt);
+					appendText(forDisplayStreamText(answer), createdAt);
 				}
 			} else if (text) {
-				out = appendTurnText(out, text, createdAt);
+				appendText(text, createdAt);
 			}
 			if (m.toolCalls?.length) {
 				// Each call becomes its own standalone tool row (tool-card flow),
@@ -1104,7 +1224,7 @@ export function persistedToDisplay(
 				// tool_result can rebuild the card preview.
 				for (const tc of m.toolCalls) {
 					toolInputs.set(tc.id, { name: tc.name, input: tc.input });
-					out = appendTurnTool(out, tc, formatDiff);
+					appendTool(tc);
 				}
 			}
 		} else if (m.type === "tool_result") {
@@ -1115,21 +1235,12 @@ export function persistedToDisplay(
 			// text). Falls back to the open assistant's inline tools (legacy
 			// transcripts) then to a fresh standalone row.
 			const ti = toolInputs.get(m.toolCallId);
-			const rowIdx = out.findIndex(
-				(r) => r.kind === "tool" && r.id === m.toolCallId,
-			);
-			const row = rowIdx >= 0 ? out[rowIdx] : null;
-			if (row && row.kind === "tool" && rowIdx >= 0) {
-				out = [
-					...out.slice(0, rowIdx),
-					{
-						...row,
-						status,
-						result: display.result,
-						resultLineCount: display.resultLineCount,
-					},
-					...out.slice(rowIdx + 1),
-				];
+			const rowIdx = toolRowIndices.get(m.toolCallId);
+			const row = rowIdx !== undefined ? out[rowIdx] : null;
+			if (row && row.kind === "tool") {
+				row.status = status;
+				row.result = display.result;
+				row.resultLineCount = display.resultLineCount;
 			} else {
 				const last = out[out.length - 1];
 				const idx =
@@ -1137,7 +1248,7 @@ export function persistedToDisplay(
 						? last.tools.findIndex((t) => t.id === m.toolCallId)
 						: -1;
 				if (idx >= 0 && last && last.kind === "assistant") {
-					const tools = last.tools!.map((t, i) =>
+					last.tools = last.tools!.map((t, i) =>
 						i === idx
 							? {
 									...t,
@@ -1147,7 +1258,6 @@ export function persistedToDisplay(
 								}
 							: t,
 					);
-					out = [...out.slice(0, -1), { ...last, tools }];
 				} else {
 					out.push({
 						kind: "tool",
@@ -1159,13 +1269,14 @@ export function persistedToDisplay(
 						result: display.result,
 						resultLineCount: display.resultLineCount,
 					});
+					toolRowIndices.set(m.toolCallId, out.length - 1);
 				}
 			}
 		} else if (m.type === "system") {
 			if (m.content) out.push({ kind: "system", text: m.content, createdAt });
 		}
 	}
-	out = closeLiveTurns(out);
+	closeLive();
 	return Number.isFinite(finiteLimit) && out.length > finiteLimit
 		? out.slice(-finiteLimit)
 		: out;

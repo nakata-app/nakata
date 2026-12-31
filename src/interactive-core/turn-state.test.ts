@@ -737,3 +737,81 @@ test("tool_output tail cap never starts on an orphaned low surrogate", () => {
 	expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
 	expect(content.length).toBeLessThanOrEqual(6_000);
 });
+
+test("10WH incremental transcriptBytes maintains exact UTF-8 byte parity across mutations, attachments, tool_output, and trims", () => {
+	const exactBytes = (rows: ReturnType<ReturnType<typeof createTurnState>["snapshot"]>["rows"]) => {
+		let total = 0;
+		for (const r of rows) {
+			total += Buffer.byteLength(r.content, "utf8");
+			if (r.name) total += Buffer.byteLength(r.name, "utf8");
+			if (r.preview) total += Buffer.byteLength(r.preview, "utf8");
+			if (r.diff) total += Buffer.byteLength(r.diff, "utf8");
+			for (const p of r.planItems ?? []) {
+				total += Buffer.byteLength(p.text, "utf8");
+				total += Buffer.byteLength(p.status, "utf8");
+			}
+			if (r.attachments?.length) {
+				total += Buffer.byteLength(JSON.stringify(r.attachments), "utf8");
+			}
+		}
+		return total;
+	};
+
+	const byteLimit = 220;
+	const state = createTurnState({ maxRows: 50, maxLiveTextBytes: 64, maxTranscriptBytes: byteLimit });
+	// Multi-byte UTF-8 user with attachments
+	state.apply({
+		type: "user",
+		content: "şğıöüç 🧠 漢字",
+		attachments: [{ kind: "image", name: "a.png", mediaType: "image/png" }],
+	});
+	// Dismissible command pair
+	state.apply({ type: "user", content: "/help" });
+	state.apply({ type: "system", content: "help text", isError: false, dismissOnEsc: true });
+	state.dismissLastCommandOutput();
+	// Removable system row
+	state.apply({ type: "system", content: "[banner] temp", isError: false });
+	state.removeSystemRows("[banner]");
+	// Live thinking + assistant + tool_output + tool_finish + plan consolidation + activity update
+	state.apply({ type: "thinking", content: "düşünce 🧠" });
+	state.apply({ type: "text", content: "cevap " });
+	state.apply({ type: "activity", id: "act-1", message: "ilk" });
+	state.apply({ type: "activity", id: "act-1", message: "güncel 🚀" });
+	state.apply({
+		type: "tool_start",
+		id: "p1",
+		name: "TodoWrite",
+		planItems: [{ text: "step 1", status: "in_progress" }],
+	});
+	state.apply({
+		type: "tool_start",
+		id: "p1",
+		name: "TodoWrite",
+		planItems: [{ text: "step 1", status: "completed" }],
+	});
+	state.apply({ type: "tool_finish", id: "p1", content: "done", isError: false });
+	state.apply({ type: "tool_start", id: "b1", name: "Bash", preview: "ls" });
+	state.apply({ type: "tool_output", id: "b1", chunk: "progress 10%\rprogress 50%" });
+	state.apply({ type: "tool_finish", id: "b1", content: "final output", isError: false });
+	state.apply({ type: "text", content: "devam 🧠 ".repeat(10) });
+	state.apply({ type: "finish" });
+
+	// Now push rows that cross byteLimit incrementally and verify total <= byteLimit
+	// (except when only 1 row remains or leading row is live).
+	for (let i = 0; i < 15; i++) {
+		state.apply({ type: "user", content: `msg ${i} 🌟` });
+		state.apply({ type: "text", content: `reply ${i} ` });
+		state.apply({ type: "finish" });
+		const snap = state.snapshot();
+		const actual = exactBytes(snap.rows);
+		expect(actual).toBeLessThanOrEqual(byteLimit);
+	}
+
+	// Verify clear resets cachedTranscriptBytes cleanly so small subsequent rows are never wrongly evicted
+	state.clear();
+	state.apply({ type: "user", content: "fresh" });
+	state.apply({ type: "text", content: "ok" });
+	state.apply({ type: "finish" });
+	expect(state.snapshot().rows).toHaveLength(2);
+	expect(state.snapshot().hiddenRows).toBe(0);
+});

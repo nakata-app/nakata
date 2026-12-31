@@ -170,9 +170,13 @@ export interface RunTurnDeps {
 	) => SessionHandle;
 	/** Optional raw engine-event sink for the immediate-mode TUI. The React TUI
 	 *  renders via setMessages; the core TUI feeds these events into its own
-	 *  bounded TurnState instead. When set, setMessages is still called (the
-	 *  legacy path stays intact), so both views can coexist during migration. */
+	 *  bounded TurnState instead. When set, non-system reducer work and 16ms
+	 *  Ink render sleeps on setMessages are skipped unless legacyTranscriptSetMessages
+	 *  is true, while system notices still flow through setMessages. */
 	onEngineEvent?: (ev: EngineEvent) => void;
+	/** Opt-in for hybrid callers that also consume assistant/tool DisplayMessages
+	 *  from setMessages alongside onEngineEvent. */
+	legacyTranscriptSetMessages?: boolean;
 }
 
 export async function runTurn(
@@ -466,25 +470,30 @@ export async function runTurn(
 			}
 		} else {
 			const compactId = `auto-compact-${Date.now()}`;
+			const skipLegacyTranscriptUpdates = Boolean(deps.onEngineEvent) && !deps.legacyTranscriptSetMessages;
 			const settleCompact = (content: string, isError: boolean): void => {
 				const event: EngineEvent = {
 					type: "tool_result",
 					toolResult: { toolCallId: compactId, content, isError },
 				};
 				deps.onEngineEvent?.(event);
-				deps.setMessages((current) => applyEngineEvent(current, event));
+				if (!skipLegacyTranscriptUpdates) {
+					deps.setMessages((current) => applyEngineEvent(current, event));
+				}
 			};
 			try {
 				deps.onEngineEvent?.({
 					type: "tool_call",
 					toolCall: { id: compactId, name: "Compact", input: { preview: "Compacting…" } },
 				});
-				deps.setMessages((current) =>
-					applyEngineEvent(current, {
-						type: "tool_call",
-						toolCall: { id: compactId, name: "Compact", input: { preview: "Compacting…" } },
-					}),
-				);
+				if (!skipLegacyTranscriptUpdates) {
+					deps.setMessages((current) =>
+						applyEngineEvent(current, {
+							type: "tool_call",
+							toolCall: { id: compactId, name: "Compact", input: { preview: "Compacting…" } },
+						}),
+					);
+				}
 				if (deps.hooks.hasAnyHooks) {
 					await deps.hooks.run("PreCompact", {
 						trigger: footprintRequested ? "footprint" : "auto",
@@ -722,12 +731,14 @@ export async function runTurn(
 					type: "tool_output",
 					toolOutput: { toolCallId: call.id, chunk },
 				});
-				deps.setMessages((m) =>
-					applyEngineEvent(m, {
-						type: "tool_output",
-						toolOutput: { toolCallId: call.id, chunk },
-					}),
-				);
+				if (!deps.onEngineEvent || deps.legacyTranscriptSetMessages) {
+					deps.setMessages((m) =>
+						applyEngineEvent(m, {
+							type: "tool_output",
+							toolOutput: { toolCallId: call.id, chunk },
+						}),
+					);
+				}
 			},
 			deps.runtime?.isolationHooks,
 		),
@@ -833,6 +844,8 @@ export async function runTurn(
 	let thinkingBurst = false;
 	let pendingStreamChars = 0;
 	let hasFlushedVisibleFrame = false;
+	const skipLegacyTranscriptUpdates =
+		Boolean(deps.onEngineEvent) && !deps.legacyTranscriptSetMessages;
 	const flushNow = (): void => {
 		flushTimer = null;
 		if (msgBuf.length === 0) return;
@@ -851,12 +864,15 @@ export async function runTurn(
 				toolResult: { toolCallId, content, isError: true },
 			};
 			try { deps.onEngineEvent?.(event); } catch { /* teardown must continue */ }
-			deps.setMessages((current) => applyEngineEvent(current, event));
+			if (!skipLegacyTranscriptUpdates) {
+				deps.setMessages((current) => applyEngineEvent(current, event));
+			}
 		}
 		unsettledToolCalls.clear();
 	};
 	const letTuiRender = (): Promise<void> =>
 		new Promise((resolve) => setTimeout(resolve, 16));
+	let lastYieldMs = Date.now();
 	try {
 		let __noEventWorkCount = 0;
 		for await (const ev of events) {
@@ -882,6 +898,28 @@ export async function runTurn(
 				ev.contextTokens > 0
 			) {
 				deps.setContextTokens(ev.contextTokens);
+			}
+			if (skipLegacyTranscriptUpdates) {
+				if (ev.type === "error") {
+					deps.setMessages((m) => [
+						...m,
+						{ kind: "system", text: `error: ${ev.error ?? "unknown"}` },
+					]);
+				} else if (ev.type === "done" && ev.completionMessage) {
+					const completionMessage = ev.completionMessage;
+					deps.setMessages((m) => [
+						...m,
+						{ kind: "system", text: completionMessage },
+					]);
+				}
+				// Yield to the event loop at most once per 16ms so tight sync bursts
+				// still process Esc/Abort stdin without sleeping 16ms per event.
+				const now = Date.now();
+				if (now - lastYieldMs >= 16) {
+					lastYieldMs = now;
+					await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				}
+				continue;
 			}
 			coalescePendingEngineEvent(msgBuf, ev);
 			pendingStreamChars += ev.content?.length ?? 0;
@@ -945,17 +983,19 @@ export async function runTurn(
 		// pinned on screen forever after the turn ends.
 		settleUnfinishedTools("Tool execution ended before a terminal result was received.");
 		// Canvas (TUI form): long fenced outputs → ~/.svelka/artifacts + short card.
-		deps.setMessages((m) => {
-			try {
-				const r = promoteArtifactsInMessages(m, {
-					sessionId: handle.id,
-					cwd: deps.ctx.cwd,
-				});
-				return r.created.length > 0 ? r.messages : m;
-			} catch {
-				return m;
-			}
-		});
+		if (!skipLegacyTranscriptUpdates) {
+			deps.setMessages((m) => {
+				try {
+					const r = promoteArtifactsInMessages(m, {
+						sessionId: handle.id,
+						cwd: deps.ctx.cwd,
+					});
+					return r.created.length > 0 ? r.messages : m;
+				} catch {
+					return m;
+				}
+			});
+		}
 	} catch (err) {
 		// A synchronous throw out of the stream (e.g. a disk-full persistence
 		// error, or a user Esc-interrupt aborting the provider) must NOT crash
