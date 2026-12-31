@@ -6,6 +6,7 @@
 import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
 import { readFileSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, normalize, relative, resolve } from "node:path";
@@ -512,14 +513,9 @@ async function runFallback(
 
 	// ── files_with_matches ──
 	if (mode === "files_with_matches") {
+		const mtimes = await statMtimes(perFile.map((p) => p.file));
 		const fileList = perFile
-			.map((p) => {
-				let mtime = 0;
-				try {
-					mtime = statSync(p.file).mtimeMs;
-				} catch { /* file vanished */ }
-				return { rel: relToCwd(p.file, cwd), mtime };
-			})
+			.map((p, i) => ({ rel: relToCwd(p.file, cwd), mtime: mtimes[i] ?? 0 }))
 			.sort((a, b) => b.mtime - a.mtime || a.rel.localeCompare(b.rel))
 			.map((p) => p.rel);
 		const { items, appliedLimit } = applyHeadLimit(fileList, input.head_limit, offset);
@@ -596,24 +592,43 @@ async function runFallback(
 
 // ── rg output → formatted string ─────────────────────────────────────────────
 
-function formatRgOutput(
+const STAT_CONCURRENCY = 64;
+
+async function statMtimes(absPaths: readonly string[]): Promise<number[]> {
+	const mtimes = new Array<number>(absPaths.length).fill(0);
+	let next = 0;
+	const workers = Math.min(STAT_CONCURRENCY, absPaths.length);
+	await Promise.all(
+		Array.from({ length: workers }, async () => {
+			while (next < absPaths.length) {
+				const idx = next++;
+				try {
+					mtimes[idx] = (await stat(absPaths[idx]!)).mtimeMs;
+				} catch {
+					/* file vanished */
+				}
+			}
+		}),
+	);
+	return mtimes;
+}
+
+async function formatRgOutput(
 	lines: string[],
 	mode: "content" | "files_with_matches" | "count",
 	cwd: string,
 	input: GrepInput,
-): string {
+): Promise<string> {
 	const offset = input.offset ?? 0;
 
 	if (mode === "files_with_matches") {
 		// rg -l returns one absolute/relative path per line; sort by mtime desc.
-		const withMtime = lines.map((p) => {
-			const abs = p.startsWith("/") ? p : join(cwd, p);
-			let mtime = 0;
-			try {
-				mtime = statSync(abs).mtimeMs;
-			} catch { /* file vanished */ }
-			return { rel: relToCwd(abs, cwd), mtime };
-		});
+		const absPaths = lines.map((p) => (p.startsWith("/") ? p : join(cwd, p)));
+		const mtimes = await statMtimes(absPaths);
+		const withMtime = absPaths.map((abs, i) => ({
+			rel: relToCwd(abs, cwd),
+			mtime: mtimes[i] ?? 0,
+		}));
 		withMtime.sort((a, b) => b.mtime - a.mtime || a.rel.localeCompare(b.rel));
 		const fileList = withMtime.map((x) => x.rel);
 		const { items, appliedLimit } = applyHeadLimit(fileList, input.head_limit, offset);
@@ -715,7 +730,7 @@ async function executeGrep(
 	// Try ripgrep first
 	const rgResult = await runRg(typed, searchTarget, ctx.signal);
 	if (rgResult !== null) {
-		const content = formatRgOutput(rgResult.lines, mode, ctx.cwd, typed);
+		const content = await formatRgOutput(rgResult.lines, mode, ctx.cwd, typed);
 		return { content };
 	}
 

@@ -32,6 +32,81 @@ const KILL_GRACE_MS = 2_000;
 
 // ── Internal record ────────────────────────────────────────────────────────
 
+interface StreamRing {
+	chunks: string[];
+	head: number;
+	headOffset: number;
+	length: number;
+}
+
+function createStreamRing(): StreamRing {
+	return { chunks: [], head: 0, headOffset: 0, length: 0 };
+}
+
+function trimRingFrontSurrogate(ring: StreamRing): void {
+	if (ring.head < ring.chunks.length && ring.length > 0) {
+		const headChunk = ring.chunks[ring.head]!;
+		const code = headChunk.charCodeAt(ring.headOffset);
+		if (code >= 0xdc00 && code <= 0xdfff) {
+			ring.headOffset += 1;
+			ring.length -= 1;
+			if (ring.headOffset >= headChunk.length) {
+				ring.chunks[ring.head] = "";
+				ring.head += 1;
+				ring.headOffset = 0;
+			}
+		}
+	}
+}
+
+function appendStreamRing(ring: StreamRing, chunk: string): void {
+	if (!chunk) return;
+	ring.chunks.push(chunk);
+	ring.length += chunk.length;
+	if (ring.length > OUTPUT_CAP_BYTES) {
+		let excess = ring.length - OUTPUT_CAP_BYTES;
+		while (excess > 0 && ring.head < ring.chunks.length) {
+			const first = ring.chunks[ring.head]!;
+			const avail = first.length - ring.headOffset;
+			if (excess >= avail) {
+				ring.chunks[ring.head] = "";
+				ring.head += 1;
+				ring.headOffset = 0;
+				ring.length -= avail;
+				excess -= avail;
+			} else {
+				ring.headOffset += excess;
+				ring.length -= excess;
+				excess = 0;
+			}
+		}
+		trimRingFrontSurrogate(ring);
+		if (ring.head > 64 && ring.head * 2 >= ring.chunks.length) {
+			ring.chunks = ring.chunks.slice(ring.head);
+			ring.head = 0;
+		}
+	}
+}
+
+function sliceStreamRing(ring: StreamRing, offset: number): string {
+	if (offset >= ring.length || ring.head >= ring.chunks.length) return "";
+	let skip = Math.max(0, offset);
+	const parts: string[] = [];
+	for (let i = ring.head; i < ring.chunks.length; i++) {
+		const chunk = ring.chunks[i]!;
+		const start = i === ring.head ? ring.headOffset : 0;
+		const avail = chunk.length - start;
+		if (skip >= avail) {
+			skip -= avail;
+			continue;
+		}
+		const from = start + skip;
+		skip = 0;
+		parts.push(from === 0 ? chunk : chunk.slice(from));
+	}
+	return parts.length === 1 ? parts[0]! : parts.join("");
+}
+
 interface BgEntry {
 	id: string;
 	command: string;
@@ -47,8 +122,8 @@ interface BgEntry {
 	exitCode: number | null;
 	exitSignal: NodeJS.Signals | null;
 	/** Last OUTPUT_CAP_BYTES of each stream (front dropped when over cap). */
-	stdout: string;
-	stderr: string;
+	stdoutRing: StreamRing;
+	stderrRing: StreamRing;
 	/** Total chars EVER written to each stream, including bytes dropped by the
 	 * cap. Cursors returned to callers are absolute offsets into this total, so a
 	 * >cap chatty process still shows new output on incremental polls (a cursor
@@ -98,8 +173,16 @@ function nextId(): string {
 // surrogate, orphaning it into U+FFFD. Step forward one unit in that case so
 // the retained tail begins on a whole code point.
 export function capBuffer(existing: string, chunk: string): string {
+	if (chunk.length > OUTPUT_CAP_BYTES) {
+		let start = chunk.length - OUTPUT_CAP_BYTES;
+		const code = chunk.charCodeAt(start);
+		if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+		return chunk.slice(start);
+	}
+	if (existing.length + chunk.length <= OUTPUT_CAP_BYTES) {
+		return existing + chunk;
+	}
 	const combined = existing + chunk;
-	if (combined.length <= OUTPUT_CAP_BYTES) return combined;
 	// Retain the tail, newest output is most useful.
 	let start = combined.length - OUTPUT_CAP_BYTES;
 	const code = combined.charCodeAt(start);
@@ -114,10 +197,10 @@ function append(entry: BgEntry, stream: "stdout" | "stderr", chunk: string): voi
 	if (!chunk) return;
 	if (stream === "stdout") {
 		entry.stdoutTotal += chunk.length;
-		entry.stdout = capBuffer(entry.stdout, chunk);
+		appendStreamRing(entry.stdoutRing, chunk);
 	} else {
 		entry.stderrTotal += chunk.length;
-		entry.stderr = capBuffer(entry.stderr, chunk);
+		appendStreamRing(entry.stderrRing, chunk);
 	}
 	if (entry.outputWaiters?.size) {
 		for (const wake of entry.outputWaiters) wake();
@@ -185,12 +268,16 @@ function notifyExit(entry: BgEntry): void {
 	}
 	if (entry.notified || !exitListener) return;
 	entry.notified = true;
-	const rawOut = entry.stdout;
-	const rawErr = entry.stderr;
-	const outTrunc = rawOut.length > EXIT_INLINE_STREAM_CAP;
-	const errTrunc = rawErr.length > EXIT_INLINE_STREAM_CAP;
-	const stdout = outTrunc ? rawOut.slice(-EXIT_INLINE_STREAM_CAP) : rawOut;
-	const stderr = errTrunc ? rawErr.slice(-EXIT_INLINE_STREAM_CAP) : rawErr;
+	const outLen = entry.stdoutRing.length;
+	const errLen = entry.stderrRing.length;
+	const outTrunc = outLen > EXIT_INLINE_STREAM_CAP;
+	const errTrunc = errLen > EXIT_INLINE_STREAM_CAP;
+	const stdout = outTrunc
+		? sliceStreamRing(entry.stdoutRing, outLen - EXIT_INLINE_STREAM_CAP)
+		: sliceStreamRing(entry.stdoutRing, 0);
+	const stderr = errTrunc
+		? sliceStreamRing(entry.stderrRing, errLen - EXIT_INLINE_STREAM_CAP)
+		: sliceStreamRing(entry.stderrRing, 0);
 	try {
 		exitListener({
 			id: entry.id,
@@ -254,8 +341,8 @@ function createEntry(command: string): BgEntry {
 		killed: false,
 		exitCode: null,
 		exitSignal: null,
-		stdout: "",
-		stderr: "",
+		stdoutRing: createStreamRing(),
+		stderrRing: createStreamRing(),
 		stdoutTotal: 0,
 		stderrTotal: 0,
 		proc: null,
@@ -421,15 +508,15 @@ export function getOutput(
 	// `sinceX >= window.length` made every incremental poll return "" and the model
 	// stopped seeing new output. Clamped at 0: a cursor pointing into already-
 	// dropped data yields the whole current window rather than a negative slice.
-	const droppedOut = entry.stdoutTotal - entry.stdout.length;
-	const droppedErr = entry.stderrTotal - entry.stderr.length;
+	const droppedOut = entry.stdoutTotal - entry.stdoutRing.length;
+	const droppedErr = entry.stderrTotal - entry.stderrRing.length;
 	return {
 		ok: true,
 		running: entry.running,
 		exitCode: entry.exitCode,
 		exitSignal: entry.exitSignal,
-		stdout: entry.stdout.slice(Math.max(0, sinceStdout - droppedOut)),
-		stderr: entry.stderr.slice(Math.max(0, sinceStderr - droppedErr)),
+		stdout: sliceStreamRing(entry.stdoutRing, Math.max(0, sinceStdout - droppedOut)),
+		stderr: sliceStreamRing(entry.stderrRing, Math.max(0, sinceStderr - droppedErr)),
 		stdoutCursor: entry.stdoutTotal,
 		stderrCursor: entry.stderrTotal,
 		elapsedMs: Math.max(0, (entry.endedAt ?? Date.now()) - entry.startedAt),
