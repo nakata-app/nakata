@@ -405,6 +405,38 @@ export function resolveOnlineWireTarget(nameOrId: string, relay?: string): strin
 	return resolveWirePeerName(value, peers);
 }
 
+/**
+ * Resolution result for `resolveWireTargetWithPresence`: a peer id plus
+ * whether a live listener is currently registered for it. `known` is true
+ * only for ids the relay directory actually listed; a never-seen hex id
+ * resolves as known=false and callers decide whether queueing is allowed.
+ */
+export type WireTargetResolution = { id: string; online: boolean; known: boolean };
+
+/**
+ * Resolve a destination KNOWN to the relay directory, online or not.
+ * Unlike `resolveOnlineWireTarget`, an offline-but-registered peer resolves
+ * successfully with `online: false`, letting the caller journal the message in
+ * the durable outbox; the listener-side `resumeUnresolvedOutbox()` drain then
+ * delivers it when the peer's listener comes back. A hex id the directory
+ * has never listed also resolves (online=false, known=false): short-lived
+ * peers (one-shot Codex runs) vanish from discover between runs yet their
+ * hex ids remain valid reply targets. Human names still resolve strictly
+ * against all listed peers (online and offline); unknown names keep throwing.
+ */
+export function resolveWireTargetWithPresence(nameOrId: string, relay?: string): WireTargetResolution {
+	const value = nameOrId.trim();
+	const peers = discoverWirePeers(relay);
+	if (/^[0-9a-f]{6,}$/i.test(value)) {
+		const match = peers.find((peer) => peer.id.toLowerCase() === value.toLowerCase());
+		if (match) return { id: match.id, online: match.online, known: true };
+		return { id: value, online: false, known: false };
+	}
+	const id = resolveWirePeerName(value, peers);
+	const match = peers.find((peer) => peer.id === id);
+	return { id, online: match?.online ?? false, known: true };
+}
+
 export const wireSendTool: Tool = {
 	name: "WireSend",
 	description:
@@ -524,12 +556,37 @@ export const wireSendTool: Tool = {
 			const from = fromArg || active?.id || ensureRegisteredWireIdentity(relay);
 			// `to` may be a human name; resolve it to the hex id `wire send` needs.
 			// A bare hex id passes through unchanged. Ambiguous/unknown names throw.
-			const toId = resolveOnlineWireTarget(to, relay);
+			//
+			// Offline-peer queueing (wire-offline-inbox): resolve WITH presence so a
+			// known offline peer resolves instead of throwing. `sendDurable` journals
+			// the signed envelope in the durable outbox; when the target listener is
+			// offline the POST fails retryably and the record stays `queued`. Every
+			// startWireListener() bootstrap on this host drains OUR outbox via
+			// resumeUnresolvedOutbox(), so the message replays as soon as the offline
+			// peer's listener is back. Unknown human names still throw BEFORE any
+			// journal is written; a bare hex id the directory has never listed is
+			// queued as the sender's explicit choice (short-lived peers vanish from
+			// discover between runs yet their ids stay valid reply targets).
+			const presence = resolveWireTargetWithPresence(to, relay);
+			const toId = presence.id;
 			const replyTo = typeof input.replyTo === "string" ? input.replyTo.trim() : undefined;
 			if (msgType === "reply" && !replyTo) return { content: "replyTo is required for replies", isError: true };
 			const { sendDurable } = await import("./wire-outbox.ts");
 			const sent = await sendDurable({ from, to: toId, message, msgType: msgType as "ask" | "delegate" | "reply" | "share", shareType, replyTo, relay, wireBin: WIRE_BIN });
-			if (sent.state !== "transport_delivered") return { content: `WireSend ${sent.state}: ${sent.error ?? "not delivered"}`, isError: true };
+			if (sent.state === "rejected" || sent.state === "terminal_failure") {
+				return { content: `WireSend ${sent.state}: ${sent.error ?? "not delivered"}`, isError: true };
+			}
+			if (sent.state === "queued") {
+				// Offline peer: envelope is journaled in the durable outbox and will
+				// be replayed by the next startWireListener() drain once the target's
+				// listener is back online. Not an error — the reply contract holds.
+				return {
+					content:
+						`Message ${sent.id} queued for offline peer (${msgType}): ${from} → ${toId}\n` +
+						`  content: ${message}\n` +
+						`  state: journaled in durable outbox; delivered when the peer's listener returns`,
+				};
+			}
 			const out = `Message ${sent.id}`;
 			const label = toId === to ? to : `${to} (${toId})`;
 			return {

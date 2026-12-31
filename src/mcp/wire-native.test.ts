@@ -33,6 +33,20 @@ describe("Wire MCP shares the Svelka receive path", () => {
 		await client.callTool("wire_send", { to: "bbbb0002", message: "hello" });
 		expect(sent).toEqual([expect.objectContaining({ from: "aaaa0001", to: "bbbb0002", relay: "ws://127.0.0.1:19847" })]);
 	});
+	test("wire_send to an offline peer is queued, not an error", async () => {
+		const sent: unknown[] = [];
+		const client = new NativeWireClient(config, {
+			start: () => "aaaa0001",
+			session: () => ({ id: "aaaa0001", relay: "ws://127.0.0.1:19847" }),
+			resolveTarget: (to) => to,
+			send: async (args) => { sent.push(args); return { id: "outer-q", state: "queued", attempts: 4, error: "offline" }; },
+		});
+		await client.start();
+		const result = await client.callTool("wire_send", { to: "bbbb0002", message: "offline note" });
+		expect(result.isError).toBeFalsy();
+		expect(JSON.stringify(result)).toContain("queued for offline peer");
+		expect(sent).toHaveLength(1);
+	});
 	test("only wire_send, wire_discover and wire_whoami exist; nothing waits for an answer", async () => {
 		const client = new NativeWireClient(config, {
 			start: () => "aaaa0001",

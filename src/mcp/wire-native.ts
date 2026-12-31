@@ -3,7 +3,7 @@ import { McpClient } from "./client.ts";
 import { admitCatalogManifest } from "./catalog.ts";
 import { guardMcpSink, guardMcpResource, isolateMcpOutput, scrubMcpValue, type McpIsolationHooks } from "./security-proxy.ts";
 import type { McpServerConfig, McpToolDef, McpToolResult, McpReadResourceResult, McpGetPromptResult } from "./types.ts";
-import { getActiveWireSession, resolveOnlineWireTarget, formatLiveWirePeers } from "../tools/wire.ts";
+import { getActiveWireSession, resolveWireTargetWithPresence, formatLiveWirePeers } from "../tools/wire.ts";
 import { sendDurable } from "../tools/wire-outbox.ts";
 import { drainWireMessages, startWireListener, wireListenerStatus } from "../tools/wire-listener-singleton.ts";
 import { resolveWireRelay } from "../tools/wire-relay-config.ts";
@@ -16,7 +16,9 @@ export function usesNativeWire(config: McpServerConfig): boolean {
 const defaults = {
 	start: startWireListener,
 	session: getActiveWireSession,
-	resolveTarget: resolveOnlineWireTarget,
+	// Offline peers stay resolvable: sendDurable journals the envelope in the
+	// durable outbox and the queued record replays when their listener returns.
+	resolveTarget: (nameOrId: string, relay?: string) => resolveWireTargetWithPresence(nameOrId, relay).id,
 	send: sendDurable,
 	inbox: drainWireMessages,
 	status: wireListenerStatus,
@@ -114,7 +116,8 @@ export class NativeWireClient extends McpClient {
 			const msgType = String(args.msg_type ?? "ask");
 			if (!["ask", "delegate", "reply", "share"].includes(msgType)) return result("Invalid message type", true);
 			const sent = await this.wire.send({ from: session.id, to, message, relay, msgType: msgType as "ask" | "delegate" | "reply" | "share", ...(msgType === "share" ? { shareType: "fact" } : {}), ...(args.reply_to ? { replyTo: String(args.reply_to) } : {}) });
-			if (sent.state !== "transport_delivered") return result(`Wire send ${sent.state}: ${sent.error ?? "not delivered"}`, true);
+			if (sent.state === "rejected" || sent.state === "terminal_failure") return result(`Wire send ${sent.state}: ${sent.error ?? "not delivered"}`, true);
+			if (sent.state === "queued") return result(`Message ${sent.id} queued for offline peer; delivered when its listener returns`);
 			return result(`Message ${sent.id} sent to ${to}`);
 		} catch (error) {
 			return result(`Wire error: ${error instanceof Error ? error.message : String(error)}`, true);
