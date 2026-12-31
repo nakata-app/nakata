@@ -3161,7 +3161,7 @@ describe("wrapPlain surrogate boundary", () => {
 		const theme = getTui3Theme("nocturne");
 		for (const width of [8, 9, 10, 12, 16, 24]) {
 			const lines = renderTui3Permission(
-				{ toolName: "Bash", detail: "😀" + "b".repeat(6), resolve: () => {} },
+				{ toolName: "Bash", detail: `😀${"b".repeat(6)}`, resolve: () => {} },
 				width,
 				theme,
 				0,
