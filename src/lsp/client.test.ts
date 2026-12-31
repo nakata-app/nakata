@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LspClient, resolveLspCommand } from "./client.ts";
@@ -71,6 +71,56 @@ describe("LspClient missing binary ENOENT handling", () => {
 			if (prevNoDefaults !== undefined) process.env.SVELKA_LSP_NO_DEFAULTS = prevNoDefaults;
 			if (prevDebug !== undefined) process.env.SVELKA_DEBUG = prevDebug;
 			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("LspClient stderr decoding", () => {
+	test("a multi-byte stderr char split across chunks stays intact in lastStderr", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "lsp-stderr-"));
+		const script = join(dir, "srv.mjs");
+		writeFileSync(
+			script,
+			`
+let buf = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+	buf = Buffer.concat([buf, chunk]);
+	for (;;) {
+		const sep = buf.indexOf("\\r\\n\\r\\n");
+		if (sep === -1) return;
+		const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, sep).toString("ascii"));
+		if (!m) { buf = buf.subarray(sep + 4); continue; }
+		const len = Number(m[1]);
+		if (buf.length < sep + 4 + len) return;
+		const msg = JSON.parse(buf.subarray(sep + 4, sep + 4 + len).toString("utf8"));
+		buf = buf.subarray(sep + 4 + len);
+		if (msg.method !== "initialize") continue;
+		const bytes = Buffer.from("ğ-uyarı", "utf8");
+		process.stderr.write(bytes.subarray(0, 1));
+		setTimeout(() => {
+			process.stderr.write(bytes.subarray(1));
+			const resp = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+			process.stdout.write("Content-Length: " + Buffer.byteLength(resp) + "\\r\\n\\r\\n" + resp);
+		}, 30);
+	}
+});
+`,
+		);
+		const client = new LspClient({
+			name: "stderr-split",
+			command: process.execPath,
+			args: [script],
+			env: {},
+			extensions: [".go"],
+		});
+		try {
+			await client.start();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(client.lastStderr.includes("\uFFFD")).toBe(false);
+			expect(client.lastStderr).toContain("ğ-uyarı");
+		} finally {
+			client.close();
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });

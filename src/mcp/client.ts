@@ -5,6 +5,7 @@
 // close() and on a fatal transport error, no leaked child processes.
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { buildMcpSpawnSpec, guardMcpSink, guardMcpResource, isolateMcpOutput, isolateMcpResource, isolateMcpPrompt, rejectMcpServerRequest, scrubMcpValue, type McpSecurityOptions } from "./security-proxy.ts";
 import { admitCatalogManifest } from "./catalog.ts";
 import type {
@@ -166,15 +167,28 @@ export class McpClient {
 		proc.stdout?.on("data", (chunk: Buffer) => this.onData(chunk));
 		// Server diagnostics go to stderr. Keep a bounded tail so a crash reason
 		// surfaces in the failure message instead of vanishing silently.
-		proc.stderr?.on("data", (chunk: Buffer) => {
-			const raw = chunk.toString("utf8");
+		// StringDecoder keeps a multi-byte UTF-8 char split across chunks intact.
+		const stderrDecoder = new StringDecoder("utf8");
+		const appendStderr = (text: string): void => {
+			if (!text) return;
+			const next = this.stderrTail + text;
+			if (next.length <= MAX_STDERR_BYTES) {
+				this.stderrTail = next;
+				return;
+			}
+			let start = next.length - MAX_STDERR_BYTES;
+			// Do not start the retained tail on an orphaned low surrogate.
+			const code = next.charCodeAt(start);
+			if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+			this.stderrTail = next.slice(start);
+		};
+		const forwardStderr = (text: string): void => {
 			// A credential can straddle stderr chunks; never forward incomplete raw frames in DLP mode.
 			if (this.security?.isolation?.dlp) {
 				this.stderrTail = "[MCP diagnostic stream withheld by DLP]";
 				return;
 			}
-			const text = raw;
-			this.stderrTail = (this.stderrTail + text).slice(-MAX_STDERR_BYTES);
+			appendStderr(text);
 			for (const listener of this.stderrListeners) {
 				try {
 					listener(text);
@@ -182,6 +196,12 @@ export class McpClient {
 					// A UI sink must never break the MCP transport.
 				}
 			}
+		};
+		proc.stderr?.on("data", (chunk: Buffer) => {
+			forwardStderr(stderrDecoder.write(chunk));
+		});
+		proc.on("close", () => {
+			forwardStderr(stderrDecoder.end());
 		});
 
 		try {

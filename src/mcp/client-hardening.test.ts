@@ -569,4 +569,29 @@ describe("McpClient transport hardening", () => {
 		expect((resolved as { content: { text: string }[] }).content[0]!.text).toBe(payload);
 		expect((client as unknown as { bufferBytes: number }).bufferBytes).toBe(0);
 	});
+
+	test("decodes a multi-byte stderr chunk split across two data events", async () => {
+		const { config } = makeScriptServer(
+			"stderr-split",
+			`
+			const readline = require("node:readline");
+			const rl = readline.createInterface({ input: process.stdin });
+			rl.on("line", (line) => {
+				const msg = JSON.parse(line);
+				if (msg.method !== "initialize") return;
+				const bytes = Buffer.from("ğ-uyarı", "utf8");
+				process.stderr.write(bytes.subarray(0, 1));
+				setTimeout(() => {
+					process.stderr.write(bytes.subarray(1));
+					process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18" } }) + "\\n");
+				}, 30);
+			});
+			`,
+		);
+		const client = trackClient(new McpClient(config, 3_000));
+		await client.start();
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(client.lastStderr.includes("\uFFFD")).toBe(false);
+		expect(client.lastStderr).toContain("ğ-uyarı");
+	});
 });

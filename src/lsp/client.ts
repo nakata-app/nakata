@@ -9,6 +9,7 @@
 // Wiring it into the agent loop is a separate, later step.
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { LspTransport } from "./transport.ts";
@@ -167,10 +168,26 @@ export class LspClient {
 		proc.stdout?.on("data", (chunk: Buffer) => this.onData(chunk));
 		// Server diagnostics go to stderr. Keep a bounded tail so a crash reason
 		// surfaces in the failure message instead of vanishing silently.
+		// StringDecoder keeps a multi-byte UTF-8 char split across chunks intact.
+		const stderrDecoder = new StringDecoder("utf8");
+		const appendStderr = (text: string): void => {
+			if (!text) return;
+			const next = this.stderrTail + text;
+			if (next.length <= MAX_STDERR_BYTES) {
+				this.stderrTail = next;
+				return;
+			}
+			let start = next.length - MAX_STDERR_BYTES;
+			// Do not start the retained tail on an orphaned low surrogate.
+			const code = next.charCodeAt(start);
+			if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+			this.stderrTail = next.slice(start);
+		};
 		proc.stderr?.on("data", (chunk: Buffer) => {
-			this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(
-				-MAX_STDERR_BYTES,
-			);
+			appendStderr(stderrDecoder.write(chunk));
+		});
+		proc.on("close", () => {
+			appendStderr(stderrDecoder.end());
 		});
 
 		const rootUri = this.config.rootUri ?? null;
