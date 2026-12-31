@@ -36,7 +36,7 @@ import { withRetry } from "../agent/retry.ts";
 import { withCredentialPool } from "./credential-pool.ts";
 import { withConcurrencyLimit, concurrencyKey } from "./concurrency-limit.ts";
 import { customBaseUrlSet, keystoreKeys } from "./keystore.ts";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { profileCredentialKeys } from "../profile/runtime.ts";
@@ -91,13 +91,22 @@ const GATEWAY_ELIGIBLE_TYPES = new Set<ProviderType>([
 ]);
 
 /** Local Claude Console API credential. Never exported to child processes or OAuth. */
-function consoleCreditKey(type: ProviderType): string | undefined {
+export function consoleCreditKey(type: ProviderType): string | undefined {
 	if (type !== "anthropic" || process.env.SVELKA_PROFILE || process.env.SVELKA_RUNTIME_HOME || customBaseUrlSet(process.env)) return undefined;
 	try {
 		const file = join(process.env.HOME ?? homedir(), ".config", "nakata", "credits.key");
-		if ((statSync(file).mode & 0o077) !== 0) return undefined;
-		const key = readFileSync(file, "utf8").trim();
-		return key.startsWith("sk-ant-") ? key : undefined;
+		// Single-fd check+read: statSync followed by a separate readFileSync is a
+		// TOCTOU window (mode can be swapped for a symlink between the two).
+		const fd = openSync(file, "r");
+		try {
+			const st = fstatSync(fd);
+			if ((st.mode & 0o077) !== 0) return undefined;
+			if (st.size > 8192) return undefined;
+			const key = readFileSync(fd, "utf8").trim();
+			return key.startsWith("sk-ant-") ? key : undefined;
+		} finally {
+			closeSync(fd);
+		}
 	} catch {
 		return undefined;
 	}

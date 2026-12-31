@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveApiKeys } from "./index.ts";
+import { consoleCreditKey, resolveApiKeys } from "./index.ts";
 
 // F-005 regression: SVELKA_PROVIDER_KEY was returned verbatim; a
 // whitespace-only value became a blank Bearer credential while
@@ -57,5 +57,35 @@ describe("SVELKA_PROVIDER_KEY trimming", () => {
 	test("real key still resolves and is trimmed", () => {
 		process.env.SVELKA_PROVIDER_KEY = " sk-real-key ";
 		expect(resolveApiKeys("anthropic")).toEqual(["sk-real-key"]);
+	});
+});
+
+describe("consoleCreditKey oversize guard", () => {
+	test("rejects a credits.key larger than the 8KB cap", () => {
+		// F-012: the single-fd read must not consume an unbounded file.
+		const bigKey = `sk-ant-${"a".repeat(20_000)}`;
+		const home2 = mkdtempSync(join(tmpdir(), "nakata-credits-oversize-"));
+		const dir = join(home2, ".config", "nakata");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "credits.key"), bigKey, { mode: 0o600 });
+		const prevHome = process.env.HOME;
+		const prevRuntime = process.env.SVELKA_RUNTIME_HOME;
+		const prevKey = process.env.SVELKA_PROVIDER_KEY;
+		delete process.env.SVELKA_PROVIDER_KEY;
+		process.env.HOME = home2;
+		// runtimeHome() reads SVELKA_/NAKATA_ RUNTIME_HOME before HOME; isolate
+		// it too so a stored OAuth token on this machine cannot leak in.
+		process.env.SVELKA_RUNTIME_HOME = home2;
+		try {
+			// Oversized file must be rejected before the read, regardless of
+			// whatever other credential stores exist on the host machine.
+			expect(consoleCreditKey("anthropic")).toBeUndefined();
+		} finally {
+			process.env.SVELKA_RUNTIME_HOME = prevRuntime;
+			process.env.HOME = prevHome;
+			if (prevKey === undefined) delete process.env.SVELKA_PROVIDER_KEY;
+			else process.env.SVELKA_PROVIDER_KEY = prevKey;
+			rmSync(home2, { recursive: true, force: true });
+		}
 	});
 });
