@@ -373,8 +373,9 @@ function runProcess(
 			child.stderr?.off("data", onStderr);
 		};
 		const flushDecoders = (): void => {
-			// Flush any bytes still held by the decoders (only complete chars are
-			// emitted; a truncated tail is dropped rather than corrupted).
+			// Flush the decoder's internal buffer on close. A complete trailing char
+			// is emitted; an incomplete trailing byte sequence becomes a single
+			// U+FFFD (StringDecoder semantics), not a per-chunk corruption.
 			const tailOut = outDec.end();
 			const tailErr = errDec.end();
 			if (tailOut) stdout = append(stdout, tailOut);

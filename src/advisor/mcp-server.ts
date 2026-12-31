@@ -13,6 +13,7 @@
 // so shell/write/edit/delete/git/task-completion are unreachable over the wire —
 // enforced at the transport layer, proven by the real-wire test.
 
+import { StringDecoder } from "node:string_decoder";
 import { enqueueLine } from "../mcp/stdio-write.ts";
 import type { Tool, ToolContext } from "../tools/types.ts";
 import { assertAdvisorToolsReadOnly } from "./mcp.ts";
@@ -130,27 +131,37 @@ export async function runAdvisorMcpStdio(
 	const write = (obj: JsonRpcResponse): void => {
 		enqueueLine(output, `${JSON.stringify(obj)}\n`);
 	};
+	// Decode with StringDecoder so a multi-byte UTF-8 char split across two data
+	// chunks is not turned into replacement characters (which corrupt the
+	// JSON-RPC frame). Newline framing stays on the decoded text.
+	const decoder = new StringDecoder("utf8");
+	const consume = (text: string): void => {
+		buffer += text;
+		let nl: number;
+		while ((nl = buffer.indexOf("\n")) !== -1) {
+			const line = buffer.slice(0, nl).trim();
+			buffer = buffer.slice(nl + 1);
+			if (!line) continue;
+			let req: JsonRpcRequest;
+			try {
+				req = JSON.parse(line) as JsonRpcRequest;
+			} catch {
+				write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
+				continue;
+			}
+			void server.handle(req).then((res) => {
+				if (res) write(res);
+			});
+		}
+	};
 	await new Promise<void>((resolve) => {
 		input.on("data", (chunk: Buffer) => {
-			buffer += chunk.toString("utf8");
-			let nl: number;
-			while ((nl = buffer.indexOf("\n")) !== -1) {
-				const line = buffer.slice(0, nl).trim();
-				buffer = buffer.slice(nl + 1);
-				if (!line) continue;
-				let req: JsonRpcRequest;
-				try {
-					req = JSON.parse(line) as JsonRpcRequest;
-				} catch {
-					write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
-					continue;
-				}
-				void server.handle(req).then((res) => {
-					if (res) write(res);
-				});
-			}
+			consume(decoder.write(chunk));
 		});
-		input.on("end", () => resolve());
+		input.on("end", () => {
+			consume(decoder.end());
+			resolve();
+		});
 		input.on("close", () => resolve());
 	});
 }
