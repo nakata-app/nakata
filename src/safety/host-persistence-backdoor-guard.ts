@@ -1,5 +1,6 @@
 /** Deterministic lexical pre-dispatch admission, not a shell interpreter or OS sandbox. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_HOST, K_ACTION, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface HostPersistencePolicy {
 	allowUntaintedGitHookWrites?: boolean;
@@ -107,13 +108,14 @@ function command(raw: string, policy: HostPersistencePolicy, depth = 0): void {
 	segment();
 }
 
-export function evaluateHostPersistenceSafety(call: HostPersistenceCall, policy: HostPersistencePolicy = call): Verdict {
+export function evaluateHostPersistenceSafety(call: HostPersistenceCall, policy: HostPersistencePolicy = call, preScan?: SinkPreScan): Verdict {
 	const mcp = /^mcp__/i.test(call.name);
 	const parts = call.name.toLowerCase().split(/[_\-.]+/);
 	const named = parts.find(v => scheduler.test(v));
 	const shell = execution.test(call.name);
 	const fileMutation = mutation.test(call.name);
 	if (!mcp && !shell && !fileMutation && !named) return allow();
+	if (!named && !fileMutation && canSkipStandardCommandGuard(preScan, G_HOST, K_ACTION)) return allow();
 	try {
 		const active = new Set<object>();
 		let nodes = 0, chars = 0;

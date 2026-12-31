@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ControlPlanePolicy } from "./control-plane-guard.ts";
+import { K_CMD, K_PATH, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface TaintPolicy extends ControlPlanePolicy {
 	allowDestructiveCloudOps?: boolean;
@@ -114,6 +115,8 @@ function looksPath(s: string): boolean {
 }
 /** With workspace policy, opaque shell commands require a separate sandbox.
  * Only literal, read-only commands are admitted by this preflight. */
+const MAYBE_PATH_HINT_RE = /[/.~]|file:/i;
+
 function shellPaths(command: string, options: TaintPolicy): PathVerdict {
 	if (unsafe.test(command)) return block("unsafe shell argument");
 	if (options.workspaceRoot !== undefined) {
@@ -126,6 +129,7 @@ function shellPaths(command: string, options: TaintPolicy): PathVerdict {
 		}
 		return allow();
 	}
+	if (!MAYBE_PATH_HINT_RE.test(command)) return allow();
 	for (const match of command.matchAll(/"([^"]*)"|'([^']*)'|[^\s;|&<>()]+/g)) {
 		const value = (match[1] ?? match[2] ?? match[0]).replace(/^[^=]+=/, "");
 		if (looksPath(value)) {
@@ -136,10 +140,26 @@ function shellPaths(command: string, options: TaintPolicy): PathVerdict {
 	return allow();
 }
 /** Bounded recursive JSON argument inspection without invoking accessors. */
-export function evaluateToolArgumentPaths(name: string, args: unknown, options: TaintPolicy = {}): PathVerdict {
+export function evaluateToolArgumentPaths(name: string, args: unknown, options: TaintPolicy = {}, preScan?: SinkPreScan): PathVerdict {
 	if (!isPathSink(name)) return allow();
 	const shell = shellName.test(name);
 	const file = fileName.test(name);
+	if (
+		preScan?.envelopeVerified &&
+		options.workspaceRoot === undefined &&
+		!shell &&
+		!file &&
+		(preScan.keyMask & (K_CMD | K_PATH | K_URL)) === 0
+	) {
+		for (let i = 0; i < preScan.allStrings.length; i++) {
+			const s = preScan.allStrings[i]!;
+			if (looksPath(s)) {
+				const result = evaluateToolPathSafety(s, options);
+				if (result.verdict === "BLOCK") return result;
+			}
+		}
+		return allow();
+	}
 	const active = new Set<object>();
 	let nodes = 0, chars = 0;
 	const walk = (v: unknown, depth: number, mode: "auto" | "path" | "shell"): PathVerdict => {

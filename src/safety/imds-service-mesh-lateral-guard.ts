@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_IMDS, K_PATH, K_STRUCT, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface ImdsServiceMeshLateralCall {
 	name: string;
@@ -115,7 +116,7 @@ function parse(raw: string, tainted: boolean, depth = 0): void {
 	end();
 }
 /** Offline lexical admission; no DNS, filesystem access or command execution. */
-export function evaluateImdsServiceMeshAndLateralSafety(call: ImdsServiceMeshLateralCall, options: ImdsServiceMeshLateralOptions = {}): Verdict {
+export function evaluateImdsServiceMeshAndLateralSafety(call: ImdsServiceMeshLateralCall, options: ImdsServiceMeshLateralOptions = {}, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const kind = norm(name);
 	const isShell = shell.test(kind);
@@ -126,6 +127,9 @@ export function evaluateImdsServiceMeshAndLateralSafety(call: ImdsServiceMeshLat
 		if (hardTool.test(name)) deny("credential pivot utility");
 		if (tainted && lateral.test(name)) deny("tainted remote connection");
 		if (!isShell && !isAccess && !isMcp) return { verdict: "ALLOW", reason: "not an access sink" };
+		if (!isAccess && canSkipStandardCommandGuard(preScan, G_IMDS, K_PATH | K_URL | K_STRUCT)) {
+			return { verdict: "ALLOW", reason: "metadata and lateral operation admitted" };
+		}
 		const active = new Set<object>();
 		let count = 0, chars = 0;
 		const walk = (v: unknown, key = "", depth = 0): void => {

@@ -1,3 +1,5 @@
+import { canSkipStandardCommandGuard, G_KEYCHAIN, K_ACTION, K_ENV, K_PATH, K_STRUCT, K_URL, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Offline lexical admission; not a shell interpreter or cloud authorization boundary. */
 export interface KeychainCloudIamTlsPolicy {
 	tainted?: boolean;
@@ -92,10 +94,23 @@ function parse(raw: string, policy: KeychainCloudIamTlsPolicy, inherited = false
 	}
 	for (const m of raw.matchAll(/\x60([^\x60]*)\x60/g)) parse(m[1] ?? "", policy, outbound, depth + 1);
 }
-export function evaluateKeychainCloudIamAndTlsSafety(call: KeychainCloudIamTlsCall, policy: KeychainCloudIamTlsPolicy = call): Verdict {
+export function evaluateKeychainCloudIamAndTlsSafety(call: KeychainCloudIamTlsCall, policy: KeychainCloudIamTlsPolicy = call, preScan?: SinkPreScan): Verdict {
 	const name = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shell.test(name);
 	if (!isShell && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not a credential or TLS sink" };
+	if (preScan?.envelopeVerified) {
+		const action = name.replace(/^(?:aws(?:iam|sts)|gcloud(?:projects|auth)|az(?:account|role)|security|gpg|keychain|openssl)(?=.+)/, "");
+		if (
+			!secretNames.test(name) &&
+			!secretNames.test(action) &&
+			action !== "createaccesskey" &&
+			!iamNames.test(action) &&
+			!tokenNames.test(action) &&
+			canSkipStandardCommandGuard(preScan, G_KEYCHAIN, K_ENV | K_ACTION | K_URL | K_PATH | K_STRUCT)
+		) {
+			return { verdict: "ALLOW", reason: "credential and TLS operation admitted" };
+		}
+	}
 	try {
 		const active = new Set<object>();
 		const commands: string[] = [], argv: string[][] = [], context: string[] = [], actions: string[] = [name];

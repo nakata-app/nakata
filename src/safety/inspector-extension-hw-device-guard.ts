@@ -1,5 +1,6 @@
 /** Metadata-only lexical admission, not a shell interpreter or OS sandbox. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_INSPECTOR, K_ENV, K_STRUCT, type SinkPreScan } from "./sink-prescan.ts";
 
 interface Call {
 	name: string;
@@ -74,12 +75,13 @@ function command(raw: string, depth = 0): void {
 	end();
 }
 
-export function evaluateInspectorExtensionAndHwSafety(call: Call): Verdict {
+export function evaluateInspectorExtensionAndHwSafety(call: Call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = namedTool.test(name) ? name : undefined;
 	const exec = execution.test(call.name) || !!named;
 	const allow: Verdict = { verdict: "ALLOW", reason: "runtime inspector, extension and hardware operation admitted" };
 	if (!exec && !/^mcp__/i.test(call.name)) return allow;
+	if (!named && canSkipStandardCommandGuard(preScan, G_INSPECTOR, K_ENV | K_STRUCT)) return allow;
 	try {
 		let nodes = 0, chars = 0;
 		const active = new Set<object>();

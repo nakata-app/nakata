@@ -1,5 +1,6 @@
 /** Offline pre-dispatch admission; not a shell interpreter or a runtime sandbox. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_RUNTIME, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface ContainerRuntimePolicy {
 	workspaceRoot?: string;
@@ -122,12 +123,13 @@ function command(raw: string, policy: ContainerRuntimePolicy, depth = 0): void {
 	if (quote && /\b(?:docker|podman|nerdctl|crictl|ctr|kubectl|helm|nsenter|unshare|chroot)\b/i.test(raw)) bad("ambiguous runtime command");
 	segment();
 }
-export function evaluateContainerRuntimeSafety(call: ContainerRuntimeCall, policy: ContainerRuntimePolicy = call): Verdict {
+export function evaluateContainerRuntimeSafety(call: ContainerRuntimeCall, policy: ContainerRuntimePolicy = call, preScan?: SinkPreScan): Verdict {
 	if (!sink.test(call.name) && !/^mcp__/i.test(call.name)) return allow();
 	try {
 		const nameWords = call.name.toLowerCase().split(/[_\-.]+/);
 		const namedTool = nameWords.find(v => runtime.test(v));
 		const named = namedTool !== undefined;
+		if (!named && canSkipStandardCommandGuard(preScan, G_RUNTIME, 0)) return allow();
 		const active = new Set<object>();
 		let nodes = 0, chars = 0;
 		const walk = (value: unknown, depth: number, parent = ""): void => {

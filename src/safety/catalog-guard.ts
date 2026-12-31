@@ -4,6 +4,7 @@
  */
 import { posix } from "node:path";
 import catalog from "./policy-catalog.json" with { type: "json" };
+import { K_ACTION, K_CMD, K_PATH, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface GuardCall {
 	name: string;
@@ -60,6 +61,7 @@ interface CompiledPathFilter {
 	combinedRegex: RegExp | null;
 	indexedSegments: Set<string>;
 	unindexedRegex: RegExp | null;
+	unindexedRequiresDot: boolean;
 }
 
 interface CompiledDomain {
@@ -87,6 +89,7 @@ interface CompiledMultiDomain {
 	combinedEnvRegex: RegExp | null;
 	rulesByTool: Map<string, Array<{ domainIdx: number; rule: CompiledCommandRule }>>;
 	wildcardRules: Array<{ domainIdx: number; rule: CompiledCommandRule }>;
+	wildcardHintRegex: RegExp | null;
 	aliasesByTool: Map<string, Array<{ domainIdx: number; arg0: string; targetTool: string }>>;
 	minMaxChars: number;
 }
@@ -129,33 +132,77 @@ function combinePatterns(patterns: readonly string[]): RegExp | null {
 }
 
 const literalFirstSegRe = /^\(\?:\^\|\/\)(?:\^)?([A-Za-z0-9_.\-\\]+?)(?:\/|\$|(?:\(\?:\/\|\$\)))/;
+const groupFirstSegRe = /^\(\?:\^\|\/\)\(\?:([A-Za-z0-9_.\-|/\\]+?)\)(?:\/|\$|\(\?:\/\|\$\))/;
 const regexMetaRe = /[\\[\]()*+?{}|^$]/;
+
+function extractLeadingSegments(pattern: string): string[] | null {
+	const topParts = pattern.split("|");
+	if (topParts.length > 1 && topParts.every((p) => p.startsWith("/"))) {
+		const segs: string[] = [];
+		for (const part of topParts) {
+			const slash = part.indexOf("/", 1);
+			if (slash <= 1) return null;
+			const lit = part.slice(1, slash).toLowerCase();
+			if (regexMetaRe.test(lit)) return null;
+			segs.push(lit);
+		}
+		return segs;
+	}
+	const m = literalFirstSegRe.exec(pattern);
+	if (m) {
+		const lit = m[1]!.replace(/\\\./g, ".").replace(/\\-/g, "-").toLowerCase();
+		if (!regexMetaRe.test(lit)) return [lit];
+	}
+	const gm = groupFirstSegRe.exec(pattern);
+	if (gm) {
+		const segs: string[] = [];
+		for (const alt of gm[1]!.split("|")) {
+			const first = alt.split("/")[0]!.replace(/\\\./g, ".").replace(/\\-/g, "-").toLowerCase();
+			if (!first || regexMetaRe.test(first)) return null;
+			segs.push(first);
+		}
+		return segs;
+	}
+	return null;
+}
+
+function patternAlwaysContainsDot(pattern: string): boolean {
+	const body = pattern.replace(/^\(\?:\^\|\/\)/, "");
+	if (body.includes("/")) return false;
+	const withoutUndottedGroups = body.replace(/\(\?:[^()]*\)/g, (g) => (g.includes("\\.") && g.split("|").every((alt) => alt.includes("\\.")) ? g : ""));
+	return withoutUndottedGroups.includes("\\.");
+}
 
 function buildPathFilter(patterns: readonly string[]): CompiledPathFilter {
 	const combinedRegex = combinePatterns(patterns);
 	const indexedSegments = new Set<string>();
 	const unindexed: string[] = [];
 	for (const pattern of patterns) {
-		const m = literalFirstSegRe.exec(pattern);
-		if (m) {
-			const lit = m[1]!.replace(/\\\./g, ".").replace(/\\-/g, "-").toLowerCase();
-			if (!regexMetaRe.test(lit)) {
-				indexedSegments.add(lit);
-				continue;
-			}
+		const segs = extractLeadingSegments(pattern);
+		if (segs !== null) {
+			for (const s of segs) indexedSegments.add(s);
+			continue;
 		}
 		unindexed.push(pattern);
 	}
+	const unindexedRequiresDot = unindexed.length > 0 && unindexed.every(patternAlwaysContainsDot);
 	return {
 		combinedRegex,
 		indexedSegments,
 		unindexedRegex: combinePatterns(unindexed),
+		unindexedRequiresDot,
 	};
 }
 
 function mayMatchPathFilter(filter: CompiledPathFilter, resolved: string): boolean {
 	if (filter.combinedRegex === null) return false;
-	if (filter.unindexedRegex !== null && filter.unindexedRegex.test(resolved)) return true;
+	if (
+		filter.unindexedRegex !== null &&
+		(!filter.unindexedRequiresDot || resolved.includes(".")) &&
+		filter.unindexedRegex.test(resolved)
+	) {
+		return true;
+	}
 	if (filter.indexedSegments.size === 0) return false;
 	const lower = resolved.toLowerCase();
 	const len = lower.length;
@@ -282,6 +329,22 @@ function getCompiledMultiDomain(domainNames: readonly string[]): CompiledMultiDo
 	}
 
 	const pathFilter = buildPathFilter(allPathPatterns);
+	const canHintWildcards =
+		wildcardRules.length > 0 &&
+		wildcardRules.every(
+			({ rule }) =>
+				rule.joinedRegex !== null &&
+				rule.p0In === null &&
+				rule.p1In === null &&
+				rule.p2In === null &&
+				rule.anyInLow === null &&
+				rule.anyEndsWith === null &&
+				rule.joinedIncludesAny === null &&
+				rule.joinedRegexAll.length === 0,
+		);
+	const wildcardHintRegex = canHintWildcards
+		? new RegExp(wildcardRules.map(({ rule }) => `(?:${rule.joinedRegex!.source})`).join("|"), "i")
+		: null;
 	const multi: CompiledMultiDomain = {
 		domains,
 		domainNames,
@@ -291,6 +354,7 @@ function getCompiledMultiDomain(domainNames: readonly string[]): CompiledMultiDo
 		combinedEnvRegex: combinePatterns(allEnvPatterns),
 		rulesByTool,
 		wildcardRules,
+		wildcardHintRegex,
 		aliasesByTool,
 		minMaxChars,
 	};
@@ -672,6 +736,7 @@ function inspectWordsMulti(
 	words: string[],
 	state: MultiScanState,
 	depth: number,
+	allowWildcard = true,
 ): void {
 	if (depth > 8) {
 		recordMultiHit(state, state.firstActiveIdx, "command nesting");
@@ -698,7 +763,7 @@ function inspectWordsMulti(
 	const argsStart = i + 1;
 
 	const directRules = multi.rulesByTool.get(tool);
-	const wildcardRules = multi.wildcardRules;
+	const wildcardRules = allowWildcard ? multi.wildcardRules : [];
 	const aliasEntries = multi.aliasesByTool.get(tool);
 
 	if ((directRules && directRules.length > 0) || wildcardRules.length > 0) {
@@ -750,7 +815,8 @@ function inspectWordsMulti(
 			if (nextExe !== ae.arg0) continue;
 			const d = multi.domains[ae.domainIdx]!;
 			const aliasRules = d.rulesByTool.get(ae.targetTool);
-			if (aliasRules && aliasRules.length > 0) {
+			const aliasWildcards = allowWildcard ? d.wildcardRules : [];
+			if ((aliasRules && aliasRules.length > 0) || aliasWildcards.length > 0) {
 				const args = words.slice(argsStart + 1);
 				const lower = args.map((a) => a.toLowerCase());
 				const joined = lower.join(" ");
@@ -767,10 +833,22 @@ function inspectWordsMulti(
 						posCount++;
 					}
 				}
-				for (const rule of aliasRules) {
-					if (matchesCommandRule(rule, lower, joined, p0, p1, p2)) {
-						recordMultiHit(state, ae.domainIdx, rule.reason);
-						break;
+				let blocked = false;
+				if (aliasRules) {
+					for (const rule of aliasRules) {
+						if (matchesCommandRule(rule, lower, joined, p0, p1, p2)) {
+							recordMultiHit(state, ae.domainIdx, rule.reason);
+							blocked = true;
+							break;
+						}
+					}
+				}
+				if (!blocked && aliasWildcards.length > 0) {
+					for (const rule of aliasWildcards) {
+						if (matchesCommandRule(rule, lower, joined, p0, p1, p2)) {
+							recordMultiHit(state, ae.domainIdx, rule.reason);
+							break;
+						}
 					}
 				}
 			}
@@ -786,9 +864,6 @@ function inspectWordsMulti(
 		}
 	}
 
-	// Note: for aliased tool (e.g. `k3s kubectl ...`), original slices args after alias[0];
-	// since `kubectl` is a bare word not matching any protected path, checking from argsStart is a superset only on `alias[0]`,
-	// which we skip for the aliased domain if needed — none of the alias arg0 values (`kubectl`) match any path regex.
 	for (let j = argsStart; j < words.length; j++) {
 		const a = words[j]!;
 		if (redirRe.test(a) && words[j + 1]) checkProtectedPathMulti(multi, words[j + 1]!, state);
@@ -809,39 +884,63 @@ function inspectCommandStringMulti(
 	for (const inner of commandSubstitutions(raw)) {
 		inspectCommandStringMulti(multi, inner, state, depth + 1);
 	}
+	const allowWildcard = multi.wildcardHintRegex === null || multi.wildcardHintRegex.test(raw);
 	let words: string[] = [];
-	let word = "";
+	let wordStart = -1;
+	let wordBuf = "";
+	let useBuf = false;
 	let quote = "";
-	const flush = () => {
-		if (word) words.push(word);
-		word = "";
+	const flush = (endIdx: number) => {
+		if (useBuf) {
+			if (wordBuf) words.push(wordBuf);
+			wordBuf = "";
+			useBuf = false;
+			wordStart = -1;
+		} else if (wordStart >= 0) {
+			if (endIdx > wordStart) words.push(raw.slice(wordStart, endIdx));
+			wordStart = -1;
+		}
 	};
-	const end = () => {
-		flush();
-		if (words.length > 0) inspectWordsMulti(multi, words, state, depth);
+	const end = (endIdx: number) => {
+		flush(endIdx);
+		if (words.length > 0) inspectWordsMulti(multi, words, state, depth, allowWildcard);
 		words = [];
 	};
-	for (let i = 0; i < raw.length; i++) {
+	const len = raw.length;
+	for (let i = 0; i < len; i++) {
 		const ch = raw[i]!;
-		if (ch === "\\" && quote !== "'" && i + 1 < raw.length) {
+		if (ch === "\\" && quote !== "'" && i + 1 < len) {
+			if (!useBuf) {
+				wordBuf = wordStart >= 0 ? raw.slice(wordStart, i) : "";
+				useBuf = true;
+			}
 			const next = raw[++i]!;
-			if (next !== "\n") word += next;
+			if (next !== "\n") wordBuf += next;
 		} else if (quote) {
 			if (ch === quote) quote = "";
-			else word += ch;
-		} else if (ch === "'" || ch === '"') quote = ch;
-		else if (ch === "#" && !word) {
-			while (i + 1 < raw.length && raw[i + 1] !== "\n") i++;
+			else if (useBuf) wordBuf += ch;
+		} else if (ch === "'" || ch === '"') {
+			if (!useBuf) {
+				wordBuf = wordStart >= 0 ? raw.slice(wordStart, i) : "";
+				useBuf = true;
+			}
+			quote = ch;
+		} else if (ch === "#" && !useBuf && wordStart < 0) {
+			while (i + 1 < len && raw[i + 1] !== "\n") i++;
 		} else if (ch === ">" || ch === "<") {
-			flush();
+			flush(i);
 			words.push(ch === ">" && (raw[i + 1] === ">" || raw[i + 1] === "|") ? ch + raw[++i] : ch);
 		} else if (ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "\n" || ch === "`") {
-			end();
+			end(i);
 		} else if (ch === " " || ch === "\t" || ch === "\r" || ch === "\f" || ch === "\v" || /\s/.test(ch)) {
-			flush();
-		} else word += ch;
+			flush(i);
+		} else if (useBuf) {
+			wordBuf += ch;
+		} else if (wordStart < 0) {
+			wordStart = i;
+		}
 	}
-	end();
+	end(len);
 }
 
 /**
@@ -852,6 +951,7 @@ function inspectCommandStringMulti(
 export function evaluateAllCatalogSafety(
 	domainNames: readonly string[],
 	call: GuardCall,
+	preScan?: SinkPreScan,
 ): MultiCatalogHit | null {
 	if (domainNames.length === 0) return null;
 	const multi = getCompiledMultiDomain(domainNames);
@@ -864,6 +964,19 @@ export function evaluateAllCatalogSafety(
 
 	const allActive = mcp || baseExec || mutating || read;
 	if (!allActive && (!namedMatches || namedMatches.length === 0)) {
+		return null;
+	}
+
+	if (
+		preScan?.envelopeVerified &&
+		(!namedMatches || namedMatches.length === 0) &&
+		!preScan.hasRootStringOrArray &&
+		!preScan.hasExecArgv &&
+		!preScan.hasStringArray &&
+		(preScan.keyMask & (K_CMD | K_PATH | K_URL | K_ACTION)) === 0 &&
+		!preScan.hasBidiOrNull &&
+		preScan.totalChars <= multi.minMaxChars
+	) {
 		return null;
 	}
 
@@ -929,7 +1042,8 @@ export function evaluateAllCatalogSafety(
 				}
 				if (pathKey.test(key) || (depth === 0 && (mutating || read))) paths.push(value);
 				if (mcp && /^(?:action|operation|verb)$/.test(key) && mutation.test(value)) mutating = true;
-				if ((baseExec || mcp) && (cmdKey.test(key) || (depth === 0 && baseExec))) {
+				const ranMultiCmd = (baseExec || mcp) && (cmdKey.test(key) || (depth === 0 && baseExec));
+				if (ranMultiCmd) {
 					inspectCommandStringMulti(multi, value, state);
 				}
 				if (hasNamed) {
@@ -940,7 +1054,7 @@ export function evaluateAllCatalogSafety(
 							if (idx >= state.bestDomainIdx) break;
 							const d = multi.domains[idx]!;
 							try {
-								if (!baseExec && !mcp) inspectCommandString(d, value, call, baseDir, baseIsSimple);
+								if (!ranMultiCmd) inspectCommandString(d, value, call, baseDir, baseIsSimple);
 								if (isCmdField) inspectCommandString(d, `${nameTail} ${value}`, call, baseDir, baseIsSimple);
 							} catch (err) {
 								recordMultiHit(state, idx, err instanceof Error ? err.message : d.spec.refusal_fallback);

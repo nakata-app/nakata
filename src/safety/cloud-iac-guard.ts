@@ -1,3 +1,5 @@
+import { G_CLOUD, K_CLOUD, K_CONTAINER, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Deterministic, offline pre-dispatch checks; not a shell interpreter or runtime sandbox. */
 export interface CloudSafetyPolicy {
 	allowDestructiveCloudOps?: boolean;
@@ -63,8 +65,21 @@ function inspectText(raw: string, containerContext: boolean, cloudContext: boole
 	return undefined;
 }
 
-export function evaluateCloudAndContainerSafety(call: CloudSafetyCall, policy: CloudSafetyPolicy = call): CloudSafetyVerdict {
+export function evaluateCloudAndContainerSafety(call: CloudSafetyCall, policy: CloudSafetyPolicy = call, preScan?: SinkPreScan): CloudSafetyVerdict {
 	if (!sink.test(call.name) && !/^mcp__/i.test(call.name)) return allow();
+	if (
+		preScan?.envelopeVerified &&
+		!preScan.hasCloudHint &&
+		!preScan.hasShellInterp &&
+		!preScan.hasSubshellSyntax &&
+		!preScan.hasUnbalancedQuote &&
+		(preScan.toolMask & G_CLOUD) === 0 &&
+		(preScan.hintMask & G_CLOUD) === 0 &&
+		(preScan.keyMask & (K_CONTAINER | K_CLOUD)) === 0
+	) {
+		const callNameWords = call.name.replace(/[_-]+/g, " ");
+		if (!container.test(callNameWords) && !cloud.test(callNameWords)) return allow();
+	}
 	try {
 		const seen = new Set<object>();
 		const strings: string[] = [];

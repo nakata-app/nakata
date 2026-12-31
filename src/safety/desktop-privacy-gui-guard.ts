@@ -1,3 +1,5 @@
+import { canSkipStandardCommandGuard, G_DESKTOP, K_ACTION, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Offline lexical admission only; not an OS privacy sandbox. */
 export interface DesktopPrivacyPolicy {
 	allowUntaintedClipboardRead?: boolean;
@@ -92,11 +94,14 @@ function parseCommand(raw: string, policy: DesktopPrivacyPolicy, depth = 0, inhe
 	// Inspect substitutions even when nested in a quoted shell argument.
 	for (const match of raw.matchAll(/\$\(([^()]*)\)|\x60([^\x60]*)\x60/g)) parseCommand(match[1] ?? match[2] ?? "", policy, depth + 1, true);
 }
-export function evaluateDesktopPrivacyAndGuiSafety(call: DesktopPrivacyCall, policy: DesktopPrivacyPolicy = call): Verdict {
+export function evaluateDesktopPrivacyAndGuiSafety(call: DesktopPrivacyCall, policy: DesktopPrivacyPolicy = call, preScan?: SinkPreScan): Verdict {
 	const name = normalize(call.name.split("__").at(-1) ?? "");
 	const kind = namedKind(name);
 	const isShell = shell.test(name);
 	if (!kind && !isShell && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not a desktop privacy sink" };
+	if (!kind && canSkipStandardCommandGuard(preScan, G_DESKTOP, K_ACTION)) {
+		return { verdict: "ALLOW", reason: "desktop operation admitted" };
+	}
 	try {
 		const active = new Set<object>();
 		const commands: string[] = [];

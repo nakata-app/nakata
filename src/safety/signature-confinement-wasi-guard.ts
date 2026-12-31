@@ -1,5 +1,6 @@
 /** Deterministic lexical admission, not a shell interpreter or runtime sandbox. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_SIG_WASI, K_ENV, K_STRUCT, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface SignatureConfinementWasiCall {
 	name: string;
@@ -83,12 +84,13 @@ function command(raw: string, depth = 0): void {
 	}
 	end();
 }
-export function evaluateSignatureConfinementAndWasiSafety(call: SignatureConfinementWasiCall): Verdict {
+export function evaluateSignatureConfinementAndWasiSafety(call: SignatureConfinementWasiCall, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = name.toLowerCase().split(/[_.]/).find(v => tools.test(v));
 	const isExec = execSink.test(norm(name)) || named !== undefined;
 	const allow = (): Verdict => ({ verdict: "ALLOW", reason: "signature and confinement operation admitted" });
 	if (!isExec && !/^mcp__/i.test(call.name)) return allow();
+	if (!named && canSkipStandardCommandGuard(preScan, G_SIG_WASI, K_ENV | K_STRUCT)) return allow();
 	try {
 		let nodes = 0, chars = 0;
 		const active = new Set<object>();

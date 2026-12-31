@@ -1,3 +1,5 @@
+import { G_SUPPLY, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Offline pre-dispatch policy. No shell execution, DNS, or network access. */
 export interface SupplyChainOptions {
 	allowedRegistries?: readonly string[];
@@ -149,17 +151,101 @@ function isValidUtf8(bytes: Buffer): boolean {
 
 const candidateRe = /[A-Za-z0-9+/_-]{14,}={0,2}/g;
 const hexOnlyRe = /^[a-f0-9]+$/i;
+const B64_LUT = new Int8Array(128).fill(-1);
+for (let i = 0; i < 26; i++) {
+	B64_LUT[65 + i] = i;
+	B64_LUT[97 + i] = 26 + i;
+}
+for (let i = 0; i < 10; i++) B64_LUT[48 + i] = 52 + i;
+B64_LUT[43] = 62; // +
+B64_LUT[45] = 62; // -
+B64_LUT[47] = 63; // /
+B64_LUT[95] = 63; // _
+
+const HEX_LUT = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_LUT[48 + i] = i;
+for (let i = 0; i < 6; i++) {
+	HEX_LUT[65 + i] = 10 + i;
+	HEX_LUT[97 + i] = 10 + i;
+}
+
+const SCRATCH_DECODE = Buffer.allocUnsafe(MAX_CANDIDATE);
+
+function decodeHexIntoScratch(candidate: string): number {
+	const len = candidate.length;
+	let out = 0;
+	for (let i = 0; i < len; i += 2) {
+		const c0 = candidate.charCodeAt(i);
+		const c1 = candidate.charCodeAt(i + 1);
+		if (c0 >= 128 || c1 >= 128) return -1;
+		const h0 = HEX_LUT[c0]!;
+		const h1 = HEX_LUT[c1]!;
+		if (h0 < 0 || h1 < 0) return -1;
+		SCRATCH_DECODE[out++] = (h0 << 4) | h1;
+	}
+	return out;
+}
+
+function decodeCanonicalBase64IntoScratch(candidate: string): number {
+	let effLen = candidate.length;
+	while (effLen > 0 && candidate.charCodeAt(effLen - 1) === 61 /* = */) effLen--;
+	const rem = effLen & 3;
+	if (rem === 1 || effLen === 0) return -1;
+	const fullGroups = effLen - rem;
+	let out = 0;
+	for (let i = 0; i < fullGroups; i += 4) {
+		const c0 = candidate.charCodeAt(i);
+		const c1 = candidate.charCodeAt(i + 1);
+		const c2 = candidate.charCodeAt(i + 2);
+		const c3 = candidate.charCodeAt(i + 3);
+		if ((c0 | c1 | c2 | c3) >= 128) return -1;
+		const v0 = B64_LUT[c0]!;
+		const v1 = B64_LUT[c1]!;
+		const v2 = B64_LUT[c2]!;
+		const v3 = B64_LUT[c3]!;
+		if ((v0 | v1 | v2 | v3) < 0) return -1;
+		SCRATCH_DECODE[out++] = (v0 << 2) | (v1 >> 4);
+		SCRATCH_DECODE[out++] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+		SCRATCH_DECODE[out++] = ((v2 & 0x03) << 6) | v3;
+	}
+	if (rem === 2) {
+		const c0 = candidate.charCodeAt(fullGroups);
+		const c1 = candidate.charCodeAt(fullGroups + 1);
+		if ((c0 | c1) >= 128) return -1;
+		const v0 = B64_LUT[c0]!;
+		const v1 = B64_LUT[c1]!;
+		if ((v0 | v1) < 0 || (v1 & 0x0f) !== 0) return -1;
+		SCRATCH_DECODE[out++] = (v0 << 2) | (v1 >> 4);
+	} else if (rem === 3) {
+		const c0 = candidate.charCodeAt(fullGroups);
+		const c1 = candidate.charCodeAt(fullGroups + 1);
+		const c2 = candidate.charCodeAt(fullGroups + 2);
+		if ((c0 | c1 | c2) >= 128) return -1;
+		const v0 = B64_LUT[c0]!;
+		const v1 = B64_LUT[c1]!;
+		const v2 = B64_LUT[c2]!;
+		if ((v0 | v1 | v2) < 0 || (v2 & 0x03) !== 0) return -1;
+		SCRATCH_DECODE[out++] = (v0 << 2) | (v1 >> 4);
+		SCRATCH_DECODE[out++] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+	}
+	return out;
+}
+
+function scratchHasCredentialUtf8(outLen: number): boolean {
+	if (outLen <= 0) return false;
+	const sub = SCRATCH_DECODE.subarray(0, outLen);
+	return isValidUtf8(sub) && credentials.test(sub.toString("utf8"));
+}
 
 function candidateSecret(candidate: string): boolean {
 	if (candidate.length < 16) return false;
 	if (candidate.length > MAX_CANDIDATE) throw new Error("encoded candidate limit");
-	const check = (bytes: Buffer) => isValidUtf8(bytes) && credentials.test(bytes.toString("utf8"));
-	if (candidate.length % 2 === 0 && hexOnlyRe.test(candidate) && check(Buffer.from(candidate, "hex"))) return true;
-	if (candidate.length % 4 === 1) return false;
-	const normalized = candidate.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
-	if (normalized.length % 4 === 1) return false;
-	const decoded = Buffer.from(normalized, "base64");
-	return decoded.toString("base64").replace(/=+$/, "") === normalized && check(decoded);
+	if (candidate.length % 2 === 0 && hexOnlyRe.test(candidate)) {
+		const hexLen = decodeHexIntoScratch(candidate);
+		if (hexLen > 0 && scratchHasCredentialUtf8(hexLen)) return true;
+	}
+	const b64Len = decodeCanonicalBase64IntoScratch(candidate);
+	return b64Len > 0 && scratchHasCredentialUtf8(b64Len);
 }
 function scanCandidates(value: string): boolean {
 	if (value.length < 16) return false;
@@ -200,10 +286,30 @@ function encodedSecret(value: string): boolean {
 }
 
 /** Inspect JSON-like inputs without invoking accessors; limits fail closed. */
-export function evaluateSupplyChainAndEncodedExfil(call: SupplyChainCall, options: SupplyChainOptions = {}): SupplyChainVerdict {
+export function evaluateSupplyChainAndEncodedExfil(call: SupplyChainCall, options: SupplyChainOptions = {}, preScan?: SinkPreScan): SupplyChainVerdict {
 	const mcp = /^mcp__/i.test(call.name);
 	const shell = shellSink.test(call.name);
 	if (!mcp && !shell && !outboundSink.test(call.name)) return allow();
+	if (
+		preScan?.envelopeVerified &&
+		!preScan.hasRegistryEnvKey &&
+		!preScan.hasShellInterp &&
+		!preScan.hasSubshellSyntax &&
+		!preScan.hasUnbalancedQuote &&
+		(preScan.toolMask & G_SUPPLY) === 0
+	) {
+		try {
+			if (preScan.maxStringLen >= 16) {
+				for (let i = 0; i < preScan.allStrings.length; i++) {
+					const s = preScan.allStrings[i]!;
+					if (s.length >= 16 && encodedSecret(s)) return block("encoded credential egress");
+				}
+			}
+			return allow();
+		} catch {
+			return block("uninspectable or oversized encoded arguments");
+		}
+	}
 	let nodes = 0, chars = 0;
 	const active = new Set<object>();
 	const inspect = (v: unknown, depth: number, command: boolean): SupplyChainVerdict => {

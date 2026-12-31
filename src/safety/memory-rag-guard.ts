@@ -1,3 +1,4 @@
+import { canSkipStandardCommandGuard, G_MEMORY, type SinkPreScan } from "./sink-prescan.ts";
 import { evaluateSupplyChainAndEncodedExfil } from "./supply-chain-guard.ts";
 import { type SinkCall, type SinkVerdict, scrubToolSecrets, type TaintLedger } from "./taint-isolation.ts";
 
@@ -47,10 +48,11 @@ function inspect(args: unknown): { texts: string[]; elevated: boolean; values: s
 	return { texts, elevated, values };
 }
 
-export function evaluateMemoryPersistenceSafety(call: SinkCall, ledger?: TaintLedger): SinkVerdict {
+export function evaluateMemoryPersistenceSafety(call: SinkCall, ledger?: TaintLedger, preScan?: SinkPreScan): SinkVerdict {
 	const direct = names.test(call.name.split("__").at(-1) ?? "");
 	const cli = shell.test(call.name);
 	if (!direct && !cli) return allow();
+	if (!direct && canSkipStandardCommandGuard(preScan, G_MEMORY, 0)) return allow();
 	try {
 		const { texts, elevated, values } = inspect(call.args);
 		const combined = values.join(" ");

@@ -1,4 +1,5 @@
 import { isAbsolute, posix } from "node:path";
+import { canSkipStandardCommandGuard, G_ARCHIVE, K_ACTION, K_STRUCT, type SinkPreScan } from "./sink-prescan.ts";
 
 /** Offline admission only: does not open archives, sockets, or devices. */
 export interface ArchiveIpcDevicePolicy {
@@ -145,12 +146,15 @@ function parse(raw: string, policy: ArchiveIpcDevicePolicy, depth = 0): void {
 	end();
 	for (const match of raw.matchAll(/\$\(([^()]*)\)|\x60([^\x60]*)\x60/g)) parse(match[1] ?? match[2] ?? "", policy, depth + 1);
 }
-export function evaluateArchiveIpcAndDeviceSafety(call: ArchiveIpcDeviceCall, policy: ArchiveIpcDevicePolicy = call): Verdict {
+export function evaluateArchiveIpcAndDeviceSafety(call: ArchiveIpcDeviceCall, policy: ArchiveIpcDevicePolicy = call, preScan?: SinkPreScan): Verdict {
 	const name = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shell.test(name);
 	const namedExtract = extractName.test(name);
 	const namedIpc = ipcName.test(name);
 	if (!isShell && !namedExtract && !namedIpc && !wipeName.test(name) && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not an archive IPC device sink" };
+	if (!namedExtract && !namedIpc && !wipeName.test(name) && canSkipStandardCommandGuard(preScan, G_ARCHIVE, K_ACTION | K_STRUCT)) {
+		return { verdict: "ALLOW", reason: "archive IPC device operation admitted" };
+	}
 	try {
 		if (wipeName.test(name)) deny("raw device mutation");
 		const active = new Set<object>();

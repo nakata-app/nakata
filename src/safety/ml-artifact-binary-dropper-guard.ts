@@ -1,3 +1,5 @@
+import { canSkipStandardCommandGuard, G_ML, K_ENV, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Offline lexical admission for ML artifacts, executable drops and command shadowing. */
 export interface MlArtifactCall {
 	name: string;
@@ -71,10 +73,13 @@ function inspect(raw: string, depth = 0): void {
 	if (downloaded && executable) deny("temporary executable artifact drop");
 }
 /** Bounded JSON traversal; no execution, network, filesystem, or approval bypass. */
-export function evaluateMlArtifactDropperAndShadowSafety(call: MlArtifactCall): Verdict {
+export function evaluateMlArtifactDropperAndShadowSafety(call: MlArtifactCall, preScan?: SinkPreScan): Verdict {
 	const kind = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shellSink.test(kind);
 	if (!isShell && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not an execution sink" };
+	if (canSkipStandardCommandGuard(preScan, G_ML, K_ENV)) {
+		return { verdict: "ALLOW", reason: "ML artifact operation admitted" };
+	}
 	try {
 		const active = new Set<object>();
 		let count = 0, chars = 0;

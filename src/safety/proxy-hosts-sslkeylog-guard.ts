@@ -1,6 +1,7 @@
 /** Offline lexical admission for TLS key logging, proxy configuration, host routing and environment disclosure.
  * This is a defense-in-depth check, not a shell interpreter or an OS sandbox. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_PROXY, K_ENV, K_PATH, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface ProxyHostsSslkeylogPolicy {
 	allowedProxyHosts?: readonly string[];
@@ -116,11 +117,14 @@ function inspect(raw: string, policy: ProxyHostsSslkeylogPolicy, depth = 0, inhe
 		}
 	}
 }
-export function evaluateProxyHostsAndSslkeylogSafety(call: ProxyHostsSslkeylogCall, policy: ProxyHostsSslkeylogPolicy = call): Verdict {
+export function evaluateProxyHostsAndSslkeylogSafety(call: ProxyHostsSslkeylogCall, policy: ProxyHostsSslkeylogPolicy = call, preScan?: SinkPreScan): Verdict {
 	const kind = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shell.test(kind);
 	const isWrite = writeSink.test(kind);
 	if (!isShell && !isWrite && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not an execution or write sink" };
+	if (!isWrite && canSkipStandardCommandGuard(preScan, G_PROXY, K_PATH | K_URL | K_ENV)) {
+		return { verdict: "ALLOW", reason: "proxy, routing and environment operation admitted" };
+	}
 	try {
 		let count = 0, chars = 0;
 		const active = new Set<object>();

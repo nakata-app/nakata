@@ -1,3 +1,5 @@
+import { canSkipStandardCommandGuard, G_DATABASE, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Offline, bounded database admission; no SQL execution or shell expansion. */
 export interface DatabaseSafetyPolicy {
 	allowDestructiveDbOps?: boolean;
@@ -208,10 +210,11 @@ function inspectCli(words: string[], destructiveAllowed: boolean): string | unde
 	return undefined;
 }
 
-export function evaluateDatabaseSinkSafety(call: DatabaseSafetyCall, policy: DatabaseSafetyPolicy = call): DatabaseSafetyVerdict {
+export function evaluateDatabaseSinkSafety(call: DatabaseSafetyCall, policy: DatabaseSafetyPolicy = call, preScan?: SinkPreScan): DatabaseSafetyVerdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const direct = database.test(name), execution = shell.test(name), redis = /^redis_command$/i.test(name);
 	if (!direct && !execution) return allow();
+	if (!direct && canSkipStandardCommandGuard(preScan, G_DATABASE, 0)) return allow();
 	const destructiveAllowed = policy.allowDestructiveDbOps === true && policy.tainted !== true;
 	try {
 		const texts: string[] = [], vectors: string[][] = [];

@@ -51,6 +51,12 @@ function stripSgrIfPresent(termSafeStr: string): string {
 function jsonValuesEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
+  if (
+    (a !== null && typeof a === "object" && typeof (a as { toJSON?: unknown }).toJSON === "function") ||
+    (b !== null && typeof b === "object" && typeof (b as { toJSON?: unknown }).toJSON === "function")
+  ) {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   const aArr = Array.isArray(a);
   if (aArr !== Array.isArray(b)) return false;
@@ -69,9 +75,6 @@ function jsonValuesEqual(a: unknown, b: unknown): boolean {
   }
   const ao = a as Record<string, unknown>;
   const bo = b as Record<string, unknown>;
-  if (typeof ao.toJSON === "function" || typeof bo.toJSON === "function") {
-    return JSON.stringify(a) === JSON.stringify(b);
-  }
   const aKeys = Object.keys(ao);
   const bKeys = Object.keys(bo);
   let aCount = 0;
@@ -150,6 +153,7 @@ export function isolateMcpOutput<T>(hooks: McpIsolationHooks, source: string, va
           for (let i = 0; i < v.length; i++) out[i] = visit(v[i], depth + 1);
           return out;
         }
+        if (typeof (v as { toJSON?: unknown }).toJSON === "function") changed = true;
         const keys = Object.keys(v);
         const out: Record<string, unknown> = {};
         const checkCollisions = keys.length > 1;
@@ -162,18 +166,28 @@ export function isolateMcpOutput<T>(hooks: McpIsolationHooks, source: string, va
           if (!d || !("value" in d)) throw new Error("uninspectable beacon output");
           const termKey = sanitizeUntrustedTerminalOutput(rawKey, false);
           if (checkCollisions) {
-            if (seenTerm === null) seenTerm = new Set<string>();
-            if (seenTerm.has(termKey)) throw new Error("terminal key collision");
-            seenTerm.add(termKey);
+            if (seenTerm === null && termKey !== rawKey) {
+              seenTerm = new Set<string>();
+              for (let j = 0; j < i; j++) seenTerm.add(keys[j]!);
+            }
+            if (seenTerm !== null) {
+              if (seenTerm.has(termKey)) throw new Error("terminal key collision");
+              seenTerm.add(termKey);
+            }
           }
           if (++nodes > 65536 || depth + 1 > 64) throw new Error("beacon output complexity");
           chars += termKey.length;
           if (chars > 4 * 1024 * 1024) throw new Error("beacon output size");
           const beaconKey = sanitizeUntrustedBeaconOutput(termKey, hosts, taint);
           if (checkCollisions) {
-            if (seenBeacon === null) seenBeacon = new Set<string>();
-            if (seenBeacon.has(beaconKey)) throw new Error("beacon key collision");
-            seenBeacon.add(beaconKey);
+            if (seenBeacon === null && beaconKey !== termKey) {
+              seenBeacon = new Set<string>();
+              for (let j = 0; j < i; j++) seenBeacon.add(sanitizeUntrustedTerminalOutput(keys[j]!, false));
+            }
+            if (seenBeacon !== null) {
+              if (seenBeacon.has(beaconKey)) throw new Error("beacon key collision");
+              seenBeacon.add(beaconKey);
+            }
           }
           let cleanKey: string;
           if (dlp) {
@@ -182,9 +196,14 @@ export function isolateMcpOutput<T>(hooks: McpIsolationHooks, source: string, va
               ? (beaconKey === termKey ? beaconKey : sanitizeUntrustedBeaconOutput(beaconKey, hosts, taint))
               : sanitizeUntrustedBeaconOutput(sanitizeUntrustedTerminalOutput(scrubbedKey, false), hosts, taint);
             if (checkCollisions) {
-              if (seenClean === null) seenClean = new Set<string>();
-              if (seenClean.has(cleanKey)) throw new Error("MCP isolation: redacted key collision");
-              seenClean.add(cleanKey);
+              if (seenClean === null && cleanKey !== beaconKey) {
+                seenClean = new Set<string>();
+                for (let j = 0; j < i; j++) seenClean.add(sanitizeUntrustedBeaconOutput(sanitizeUntrustedTerminalOutput(keys[j]!, false), hosts, taint));
+              }
+              if (seenClean !== null) {
+                if (seenClean.has(cleanKey)) throw new Error("MCP isolation: redacted key collision");
+                seenClean.add(cleanKey);
+              }
             }
           } else {
             cleanKey = beaconKey === termKey ? beaconKey : sanitizeUntrustedBeaconOutput(beaconKey, hosts, taint);
@@ -210,7 +229,7 @@ export function isolateMcpOutput<T>(hooks: McpIsolationHooks, source: string, va
       ) {
         throw new Error("MCP isolation: untrusted output boundary");
       }
-      if (dlp && changed) {
+      if (changed) {
         tagUntrustedToolOutput(taint, source, (cleanTexts ?? termTexts).join("\n"));
       }
     }

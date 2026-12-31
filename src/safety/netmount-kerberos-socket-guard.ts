@@ -1,5 +1,6 @@
 /** Deterministic lexical admission; no filesystem or network access. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_NETMOUNT, K_ACTION, K_ENV, K_PATH, K_STRUCT, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 interface Call {
 	name: string;
@@ -93,7 +94,7 @@ function command(raw: string, call: Call, depth = 0): void {
 	end();
 }
 
-export function evaluateNetmountKerberosAndSocketSafety(call: Call): Verdict {
+export function evaluateNetmountKerberosAndSocketSafety(call: Call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = namedTool.test(name) ? name : undefined;
 	const exec = execution.test(call.name) || !!named;
@@ -101,6 +102,7 @@ export function evaluateNetmountKerberosAndSocketSafety(call: Call): Verdict {
 	let mutating = mutation.test(call.name);
 	const allow = (): Verdict => ({ verdict: "ALLOW", reason: "network mount, Kerberos and socket operation admitted" });
 	if (!mcp && !exec && !mutating && !fileAccess.test(call.name)) return allow();
+	if (!named && !mutating && !fileAccess.test(call.name) && canSkipStandardCommandGuard(preScan, G_NETMOUNT, K_PATH | K_URL | K_ENV | K_STRUCT | K_ACTION)) return allow();
 	try {
 		let nodes = 0, chars = 0;
 		const active = new Set<object>();
