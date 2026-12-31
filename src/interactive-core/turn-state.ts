@@ -682,10 +682,17 @@ export function createTurnState(options: {
 					const row = toolRows.get(event.id);
 					if (!row || row.status !== "live") break;
 					const next = applyTerminalChunk(row.content, event.chunk);
-					row.content =
-						next.length > MAX_TOOL_LIVE_CHARS
-							? next.slice(-MAX_TOOL_LIVE_CHARS)
-							: next;
+					if (next.length > MAX_TOOL_LIVE_CHARS) {
+						let start = next.length - MAX_TOOL_LIVE_CHARS;
+						// Never start the retained tail on a low surrogate: a UTF-16 slice
+						// would split an emoji/astral char in half and render a lone
+						// replacement glyph.
+						const code = next.charCodeAt(start);
+						if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+						row.content = next.slice(start);
+					} else {
+						row.content = next;
+					}
 					row.revision += 1;
 					changed = true;
 					break;

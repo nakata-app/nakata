@@ -725,3 +725,15 @@ test("the flag is per turn: the next turn's answer clears it", () => {
 	expect(thinking[0]!.reasoningOnly).toBe(true);
 	expect(thinking[1]!.reasoningOnly).toBeUndefined();
 });
+
+test("tool_output tail cap never starts on an orphaned low surrogate", () => {
+	const state = createTurnState({ maxRows: 20, maxLiveTextBytes: 1_024 });
+	state.apply({ type: "tool_start", id: "t", name: "Bash" });
+	// Length 6003 clamps to the last 6000 UTF-16 units, which would start on the
+	// low surrogate of the emoji without the boundary guard.
+	state.apply({ type: "tool_output", id: "t", chunk: `aa😀${"b".repeat(5999)}` });
+	const content = state.snapshot().rows.find((r) => r.kind === "tool")!.content;
+	const first = content.charCodeAt(0);
+	expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
+	expect(content.length).toBeLessThanOrEqual(6_000);
+});
