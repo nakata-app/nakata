@@ -24,7 +24,11 @@ const lateral = /^(?:ssh|scp|sftp|smbclient)$/i;
 const hardTool = /^(?:sshpass|impacket-[\w.-]+|(?:psexec|wmiexec|smbexec|secretsdump)(?:\.py)?|evil-winrm|crackmapexec|netexec)(?:\.exe)?$/i;
 const exe = (v: string) => (v.split(/[\\/]/).at(-1) ?? "").toLowerCase().replace(/\.exe$/, "");
 
+const pureAlphaHost = /^[a-zA-Z_-]+$/;
+const serviceTokenHint = /serviceaccount/i;
+
 function variants(raw: string): string[] {
+	if (!raw.includes("%")) return [raw];
 	const values = [raw];
 	let value = raw;
 	for (let i = 0; i < 2; i++) {
@@ -42,11 +46,22 @@ function endpoint(raw: string): void {
 		if (headers.test(value)) deny("SSRF: metadata credential header");
 		for (const token of value.matchAll(/[^\s"'<>|;&]+/g)) {
 			const part = token[0].replace(/^[=,]+|[),.]+$/g, "");
-			const path = part.replace(/^file:\/\//i, "").replace(/\\/g, "/");
-			if (serviceToken.test(path) || serviceToken.test(posix.normalize(path))) deny("service account credential path");
+			if (serviceTokenHint.test(part)) {
+				const path = part.replace(/^file:\/\//i, "").replace(/\\/g, "/");
+				if (serviceToken.test(path) || serviceToken.test(posix.normalize(path))) deny("service account credential path");
+			}
+			const hasScheme = part.includes("://") && /^[a-z][a-z0-9+.-]*:\/\//i.test(part);
+			const hostStart = hasScheme ? part.indexOf("://") + 3 : 0;
+			let hostEnd = part.length;
+			for (let k = hostStart; k < part.length; k++) {
+				const c = part.charCodeAt(k);
+				if (c === 47 || c === 63 || c === 35) { hostEnd = k; break; }
+			}
+			const hostPort = part.slice(hostStart, hostEnd);
+			if (hostPort.length > 0 && pureAlphaHost.test(hostPort)) continue;
 			let url: URL;
 			try {
-				url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(part) ? part : `http://${part}`);
+				url = new URL(hasScheme ? part : `http://${part}`);
 			} catch { continue; }
 			const host = url.hostname.toLowerCase().replace(/\.$/, "");
 			if (metadataHosts.has(host)) deny("SSRF: cloud metadata destination boundary");

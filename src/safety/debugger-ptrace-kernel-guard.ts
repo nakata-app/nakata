@@ -23,9 +23,16 @@ const dataReader = /^(?:cat|grep|rg|ls|head|tail|wc|stat|less|more|strings|sed|a
 const processPath = /(?:^|\/)proc\/+(?:\d+|self|thread-self|pid|[^/\s]*[*?[\]{}][^/\s]*)(?:\/+task\/+[^/\s]+)?\/+(?:mem|environ|maps|pagemap|syscall|stack)(?=$|[\/\s"'?:;,)])/i;
 const crashPath = /(?:^|\/)(?:cores\/+core(?:[.*][^/\s"']*)?|(?:private\/+)?var\/+crash\/+[^/\s"']*)(?=$|[\/\s"';,)])/i;
 const inlineAttach = /\bptrace\s*\(\s*(?:(?:[A-Za-z_][\w]*\.)?PTRACE_ATTACH|PTRACE_SEIZE)\b/i;
+const sensitivePathHint = /proc|core|crash/i;
+const relevantDebuggerTools = /^(?:gcore|dtrace|procdump|insmod|modprobe|rmmod|bpftrace|kextload|kextunload|gdb|lldb|strace|ltrace|dtruss|bpftool|kmutil|csrutil|nvram|sysctl|bash|sh|zsh|dash|ksh|fish|python(?:[23](?:\.\d+)?)?|perl|ruby|node|bun|php|cat|grep|rg|ls|head|tail|wc|stat|less|more|strings|sed|awk|cut|sort|find|readlink|file|xxd|od|hexdump)$/;
+
 function sensitivePath(s: string): boolean {
-	const decoded = s.replace(/%2f/gi, "/").replace(/%2e/gi, ".").replace(/%2a/gi, "*");
-	return [decoded, posix.normalize(decoded)].some(v => processPath.test(v) || crashPath.test(v));
+	const decoded = s.includes("%") ? s.replace(/%2f/gi, "/").replace(/%2e/gi, ".").replace(/%2a/gi, "*") : s;
+	if (!sensitivePathHint.test(decoded)) return false;
+	return processPath.test(decoded) || crashPath.test(decoded) || (() => {
+		const normPath = posix.normalize(decoded);
+		return normPath !== decoded && (processPath.test(normPath) || crashPath.test(normPath));
+	})();
 }
 function inspect(words: readonly string[], depth: number): void {
 	if (depth > 8) deny("command nesting");
@@ -35,6 +42,8 @@ function inspect(words: readonly string[], depth: number): void {
 	if (words.some(sensitivePath)) deny("protected process or crash path");
 	for (let i = first; i < words.length; i++) {
 		const tool = exe(words[i]!);
+		if (!relevantDebuggerTools.test(tool)) continue;
+		if (dataReader.test(tool)) return;
 		const args = words.slice(i + 1);
 		const joined = args.join(" ");
 		if (hardTool.test(tool)) deny("debugger or kernel operation");
