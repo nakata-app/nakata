@@ -13,15 +13,15 @@ import { withDirLock } from "../utils/dir-lock.ts";
 import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
 import { assertNoSymlinkAncestors } from "../utils/private-path.ts";
 import {
-	acceptProposal,
 	computeBaselineNoiseFloor,
 	computeProposalHash,
 	evaluatePromotion,
 	type ImprovementProposal,
 	type ImprovementScope,
+	type MetaPromotionBatchContext,
 	type PromotionDecision,
 	type PromotionEvidence,
-	rejectProposal,
+	withMetaPromotionBatch,
 } from "./meta-improvement.ts";
 
 const RUNNER_LABEL = "cls-rsi promotion runner";
@@ -111,6 +111,32 @@ export function computeBaselineHash(input: {
 	return `base:${createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 20)}`;
 }
 
+function appendBaselineNoiseInMemory(
+	store: BaselineNoiseEntry[],
+	byHash: Map<string, BaselineNoiseEntry>,
+	baselineHash: string,
+	passRates: readonly number[],
+	tokensSpent = 0,
+): number | undefined {
+	if (!baselineHash.trim()) return undefined;
+	const valid = passRates.filter((r) => Number.isFinite(r) && r >= 0 && r <= 1);
+	let entry = byHash.get(baselineHash);
+	if (!entry) {
+		entry = {
+			baselineHash,
+			passRates: [],
+			tokensSpent: 0,
+			updatedAt: new Date().toISOString(),
+		};
+		store.push(entry);
+		byHash.set(baselineHash, entry);
+	}
+	entry.passRates = [...entry.passRates, ...valid].slice(-64);
+	entry.tokensSpent += Math.max(0, Number.isFinite(tokensSpent) ? tokensSpent : 0);
+	entry.updatedAt = new Date().toISOString();
+	return computeBaselineNoiseFloor(entry.passRates);
+}
+
 /**
  * Record repeated baseline pass-rate measurements keyed strictly by `baselineHash`.
  * Never mixes measurements from different baselines.
@@ -124,22 +150,10 @@ export function recordBaselineMeasurement(
 	if (!baselineHash.trim()) return undefined;
 	return withRunnerLock(home, (paths) => {
 		const store = readJsonArraySafe<BaselineNoiseEntry>(paths.baselineNoise);
-		const valid = passRates.filter((r) => Number.isFinite(r) && r >= 0 && r <= 1);
-		let entry = store.find((s) => s.baselineHash === baselineHash);
-		if (!entry) {
-			entry = {
-				baselineHash,
-				passRates: [],
-				tokensSpent: 0,
-				updatedAt: new Date().toISOString(),
-			};
-			store.push(entry);
-		}
-		entry.passRates = [...entry.passRates, ...valid].slice(-64);
-		entry.tokensSpent += Math.max(0, Number.isFinite(tokensSpent) ? tokensSpent : 0);
-		entry.updatedAt = new Date().toISOString();
+		const byHash = new Map(store.map((s) => [s.baselineHash, s]));
+		const floor = appendBaselineNoiseInMemory(store, byHash, baselineHash, passRates, tokensSpent);
 		writeJsonArraySafe(paths.baselineNoise, store);
-		return computeBaselineNoiseFloor(entry.passRates);
+		return floor;
 	});
 }
 
@@ -251,17 +265,19 @@ export function computePairedPromotionEvidence(options: {
 	};
 }
 
-/**
- * Execute one Sleep promotion evaluation under canonical hash + baseline +
- * evaluationId replay guards. Never promotes another candidate or double-counts tokens.
- */
-export function applyScopedPromotionEvaluation(
-	home: string = runtimeHome(),
-	evidence: ScopedPromotionEvidence,
-): SleepPromotionOutcome {
-	const paths = runnerPaths(home);
-	const proposals = readJsonArraySafe<ImprovementProposal>(paths.proposals);
-	const proposal = proposals.find((p) => p.id === evidence.proposalId);
+function applyEvaluationInBatch(options: {
+	ctx: MetaPromotionBatchContext;
+	evidence: ScopedPromotionEvidence;
+	noiseStore: BaselineNoiseEntry[];
+	noiseByHash: Map<string, BaselineNoiseEntry>;
+	queuedByProposalId: Map<string, SleepQueueEntry[]>;
+	recordBaselineMeasurements: boolean;
+	baselineMeasurementTokens: number;
+	markNoiseDirty: () => void;
+	markQueueDirty: () => void;
+}): SleepPromotionOutcome {
+	const { ctx, evidence } = options;
+	const proposal = ctx.proposalsById.get(evidence.proposalId);
 	if (!proposal) {
 		return {
 			proposalId: evidence.proposalId,
@@ -274,14 +290,7 @@ export function applyScopedPromotionEvaluation(
 		};
 	}
 
-	const evaluations = readJsonArraySafe<{
-		evaluationId: string;
-		proposalId: string;
-		decision: PromotionDecision;
-		accepted: boolean;
-		verificationTokens: number;
-	}>(paths.evaluations);
-	const existingEval = evaluations.find((e) => e.evaluationId === evidence.evaluationId);
+	const existingEval = ctx.hasEvaluation(evidence.evaluationId);
 	if (existingEval) {
 		return {
 			proposalId: evidence.proposalId,
@@ -307,28 +316,41 @@ export function applyScopedPromotionEvaluation(
 		};
 	}
 
-	if (evidence.baselineMeasurements?.length) {
-		recordBaselineMeasurement(home, evidence.baselineHash, evidence.baselineMeasurements);
+	if (options.recordBaselineMeasurements && evidence.baselineMeasurements?.length) {
+		appendBaselineNoiseInMemory(
+			options.noiseStore,
+			options.noiseByHash,
+			evidence.baselineHash,
+			evidence.baselineMeasurements,
+			options.baselineMeasurementTokens,
+		);
+		options.markNoiseDirty();
 	}
-	const storedNoise = evidence.noiseFloor ?? getCalibratedBaselineNoise(home, evidence.baselineHash);
+
+	const noiseEntry = options.noiseByHash.get(evidence.baselineHash);
+	const storedNoise =
+		evidence.noiseFloor ??
+		(noiseEntry ? computeBaselineNoiseFloor(noiseEntry.passRates) : undefined);
 	const enriched: ScopedPromotionEvidence =
 		storedNoise !== undefined ? { ...evidence, noiseFloor: storedNoise } : evidence;
 	const decision = evaluatePromotion(enriched);
-	const accepted = acceptProposal(evidence.proposalId, home, enriched);
+	const accepted = ctx.accept(evidence.proposalId, enriched);
 
-	withRunnerLock(home, (lockedPaths) => {
-		const queue = readJsonArraySafe<SleepQueueEntry>(lockedPaths.sleepQueue);
-		let changed = false;
-		for (const item of queue) {
-			if (item.proposalId === evidence.proposalId && item.status === "queued") {
+	const queuedItems = options.queuedByProposalId.get(evidence.proposalId);
+	if (queuedItems) {
+		const evaluatedAt = new Date().toISOString();
+		for (const item of queuedItems) {
+			if (item.status === "queued") {
 				item.status = decision === "reject" ? "rejected" : accepted ? "promoted" : "queued";
-				item.evaluatedAt = new Date().toISOString();
+				item.evaluatedAt = evaluatedAt;
 				item.evaluationId = evidence.evaluationId;
-				changed = true;
+				options.markQueueDirty();
 			}
 		}
-		if (changed) writeJsonArraySafe(lockedPaths.sleepQueue, queue);
-	});
+		if (decision === "reject" || accepted) {
+			options.queuedByProposalId.delete(evidence.proposalId);
+		}
+	}
 
 	return {
 		proposalId: evidence.proposalId,
@@ -338,6 +360,54 @@ export function applyScopedPromotionEvaluation(
 		replayed: false,
 		verificationTokens: Math.max(0, Number.isFinite(enriched.verificationTokens) ? enriched.verificationTokens : 0),
 	};
+}
+
+/**
+ * Execute one Sleep promotion evaluation under canonical hash + baseline +
+ * evaluationId replay guards. Never promotes another candidate or double-counts tokens.
+ */
+export function applyScopedPromotionEvaluation(
+	home: string = runtimeHome(),
+	evidence: ScopedPromotionEvidence,
+): SleepPromotionOutcome {
+	const paths = runnerPaths(home);
+	return withMetaPromotionBatch(home, (ctx) => {
+		const noiseStore = readJsonArraySafe<BaselineNoiseEntry>(paths.baselineNoise);
+		const noiseByHash = new Map(noiseStore.map((s) => [s.baselineHash, s]));
+		const queue = readJsonArraySafe<SleepQueueEntry>(paths.sleepQueue);
+		const queuedByProposalId = new Map<string, SleepQueueEntry[]>();
+		for (const item of queue) {
+			if (item.status === "queued") {
+				let list = queuedByProposalId.get(item.proposalId);
+				if (!list) {
+					list = [];
+					queuedByProposalId.set(item.proposalId, list);
+				}
+				list.push(item);
+			}
+		}
+		let noiseDirty = false;
+		let queueDirty = false;
+
+		const outcome = applyEvaluationInBatch({
+			ctx,
+			evidence,
+			noiseStore,
+			noiseByHash,
+			queuedByProposalId,
+			recordBaselineMeasurements: true,
+			baselineMeasurementTokens: 0,
+			markNoiseDirty: () => { noiseDirty = true; },
+			markQueueDirty: () => { queueDirty = true; },
+		});
+
+		if (noiseDirty) assertNoSymlinkAncestors(paths.baselineNoise, RUNNER_LABEL);
+		if (queueDirty) assertNoSymlinkAncestors(paths.sleepQueue, RUNNER_LABEL);
+		ctx.flush();
+		if (noiseDirty) writeJsonArraySafe(paths.baselineNoise, noiseStore);
+		if (queueDirty) writeJsonArraySafe(paths.sleepQueue, queue);
+		return outcome;
+	});
 }
 
 /**
@@ -359,46 +429,122 @@ export function runSleepPromotionCycle(options: {
 	} | null;
 }): SleepPromotionOutcome[] {
 	const home = options.home ?? runtimeHome();
-	const paths = runnerPaths(home);
-	const proposals = readJsonArraySafe<ImprovementProposal>(paths.proposals);
-
-	for (const p of proposals) {
-		if (
-			!p.holdoutRejected &&
-			(p.status === "validated" || (p.status === "accepted" && p.promotionTier === "scoped"))
-		) {
-			enqueueSleepEvaluation(home, p.id, options.baselineHash);
+	const { proposalById, queuedEntries } = withRunnerLock(home, (paths) => {
+		const proposals = readJsonArraySafe<ImprovementProposal>(paths.proposals);
+		const queue = readJsonArraySafe<SleepQueueEntry>(paths.sleepQueue);
+		const queuedIds = new Set<string>();
+		for (const item of queue) {
+			if (item.status === "queued") queuedIds.add(item.proposalId);
 		}
-	}
+		const byId = new Map<string, ImprovementProposal>();
+		let queueDirty = false;
+		const now = new Date().toISOString();
+		for (const p of proposals) {
+			byId.set(p.id, p);
+			if (
+				!p.holdoutRejected &&
+				(p.status === "validated" || (p.status === "accepted" && p.promotionTier === "scoped")) &&
+				!queuedIds.has(p.id)
+			) {
+				queue.push({
+					proposalId: p.id,
+					proposalHash: p.proposalHash ?? computeProposalHash(p),
+					baselineHash: options.baselineHash,
+					...(p.scope ? { scope: p.scope } : {}),
+					status: "queued",
+					enqueuedAt: now,
+				});
+				queuedIds.add(p.id);
+				queueDirty = true;
+			}
+		}
+		if (queueDirty) writeJsonArraySafe(paths.sleepQueue, queue);
+		return {
+			proposalById: byId,
+			queuedEntries: queue.filter((item) => item.status === "queued"),
+		};
+	});
 
-	const queue = listSleepQueue(home).filter((item) => item.status === "queued");
-	const outcomes: SleepPromotionOutcome[] = [];
-	for (const entry of queue) {
-		const proposal = proposals.find((p) => p.id === entry.proposalId);
+	if (queuedEntries.length === 0) return [];
+
+	const baselineTokens = options.baselineCases.reduce((s, c) => s + Math.max(0, c.tokens), 0);
+	const rejectedHoldoutIds: string[] = [];
+	const pendingEvaluations: ScopedPromotionEvidence[] = [];
+
+	for (const entry of queuedEntries) {
+		const proposal = proposalById.get(entry.proposalId);
 		if (!proposal) continue;
 		if (proposal.holdoutRejected) {
-			rejectProposal(proposal.id, "holdout_regression", home);
+			rejectedHoldoutIds.push(proposal.id);
 			continue;
 		}
 		const run = options.evaluateCandidate(proposal, options.baselineCases);
 		if (!run) continue;
-		if (run.repeatBaselineRates?.length) {
-			recordBaselineMeasurement(
-				home,
-				options.baselineHash,
-				run.repeatBaselineRates,
-				options.baselineCases.reduce((s, c) => s + Math.max(0, c.tokens), 0),
+		pendingEvaluations.push(
+			computePairedPromotionEvidence({
+				proposal,
+				baselineHash: options.baselineHash,
+				evaluationId: run.evaluationId,
+				baselineCases: options.baselineCases,
+				candidateCases: run.candidateCases,
+				repeatBaselineRates: run.repeatBaselineRates,
+			}),
+		);
+	}
+
+	if (rejectedHoldoutIds.length === 0 && pendingEvaluations.length === 0) {
+		return [];
+	}
+
+	const paths = runnerPaths(home);
+	return withMetaPromotionBatch(home, (ctx) => {
+		for (const id of rejectedHoldoutIds) {
+			ctx.reject(id, "holdout_regression");
+		}
+		if (pendingEvaluations.length === 0) {
+			ctx.flush();
+			return [];
+		}
+
+		const noiseStore = readJsonArraySafe<BaselineNoiseEntry>(paths.baselineNoise);
+		const noiseByHash = new Map(noiseStore.map((s) => [s.baselineHash, s]));
+		const queue = readJsonArraySafe<SleepQueueEntry>(paths.sleepQueue);
+		const queuedByProposalId = new Map<string, SleepQueueEntry[]>();
+		for (const item of queue) {
+			if (item.status === "queued") {
+				let list = queuedByProposalId.get(item.proposalId);
+				if (!list) {
+					list = [];
+					queuedByProposalId.set(item.proposalId, list);
+				}
+				list.push(item);
+			}
+		}
+		let noiseDirty = false;
+		let queueDirty = false;
+
+		const outcomes: SleepPromotionOutcome[] = [];
+		for (const evidence of pendingEvaluations) {
+			outcomes.push(
+				applyEvaluationInBatch({
+					ctx,
+					evidence,
+					noiseStore,
+					noiseByHash,
+					queuedByProposalId,
+					recordBaselineMeasurements: true,
+					baselineMeasurementTokens: baselineTokens,
+					markNoiseDirty: () => { noiseDirty = true; },
+					markQueueDirty: () => { queueDirty = true; },
+				}),
 			);
 		}
-		const evidence = computePairedPromotionEvidence({
-			proposal,
-			baselineHash: options.baselineHash,
-			evaluationId: run.evaluationId,
-			baselineCases: options.baselineCases,
-			candidateCases: run.candidateCases,
-			repeatBaselineRates: run.repeatBaselineRates,
-		});
-		outcomes.push(applyScopedPromotionEvaluation(home, evidence));
-	}
-	return outcomes;
+
+		if (noiseDirty) assertNoSymlinkAncestors(paths.baselineNoise, RUNNER_LABEL);
+		if (queueDirty) assertNoSymlinkAncestors(paths.sleepQueue, RUNNER_LABEL);
+		ctx.flush();
+		if (noiseDirty) writeJsonArraySafe(paths.baselineNoise, noiseStore);
+		if (queueDirty) writeJsonArraySafe(paths.sleepQueue, queue);
+		return outcomes;
+	});
 }

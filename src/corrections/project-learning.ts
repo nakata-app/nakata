@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { adaptiveCursorProcessed, setAdaptiveCursors } from "./adaptive-cursor.ts";
+import { adaptiveCursorProcessed, loadAdaptiveCursorSnapshot, setAdaptiveCursors, type AdaptiveCursorSnapshot } from "./adaptive-cursor.ts";
 import { adaptiveTextContainsSecret, sanitizeAdaptiveLearnerText } from "./adaptive-sanitization.ts";
 
 export interface ProjectHistoryCommit { sha: string; subject: string; files: string[]; diff: string }
@@ -10,7 +10,7 @@ export interface ProjectLearningBatch {
   commitCount: number;
   checkpoints: ProjectLearningCheckpoint[];
 }
-export interface ProjectLearningOptions { maxCommits?: number; maxFilesPerCommit?: number; maxDiffChars?: number; home?: string }
+export interface ProjectLearningOptions { maxCommits?: number; maxFilesPerCommit?: number; maxDiffChars?: number; home?: string; cursorSnapshot?: AdaptiveCursorSnapshot }
 const NOISY_FILE = /(?:^|\/)(?:dist|build|coverage|vendor|node_modules|generated|\.next|out|target)\/|(?:^|\/)(?:package-lock\.json|pnpm-lock\.ya?ml|npm-shrinkwrap\.json|composer\.lock|poetry\.lock|Cargo\.lock)$|(?:\.generated|\.gen)\.[cm]?[jt]sx?$|\.(?:lock|min\.(?:js|css|mjs|cjs)|map|png|jpe?g|gif|webp|avif|ico|pdf|zip|gz|tgz|woff2?|ttf|wasm|bin|exe|dll|dylib|so|class|jar|sqlite3?|db|parquet|mp[34]|mov|wav)$/i;
 // File names and directory namespaces that conventionally contain credentials or
 // private state are not useful taste evidence. Exclude the whole hunk, not just
@@ -70,7 +70,8 @@ function sanitizeFile(file: string): string {
 }
 function checkpointIdentity(projectId: string, sha: string): string { return `${projectId}\0git_history\0${sha}`; }
 function checkpointCursor(sha: string): string { return createHash("sha256").update(`project-learning-v2\0${sha}`).digest("hex"); }
-export function projectLearningCommitProcessed(projectId: string, sha: string, home?: string): boolean {
+export function projectLearningCommitProcessed(projectId: string, sha: string, home?: string, cursorSnapshot?: AdaptiveCursorSnapshot): boolean {
+  if (cursorSnapshot) return cursorSnapshot.processed("git_history", checkpointIdentity(projectId, sha), checkpointCursor(sha));
   return adaptiveCursorProcessed("git_history", checkpointIdentity(projectId, sha), checkpointCursor(sha), home);
 }
 
@@ -81,6 +82,7 @@ export function buildProjectLearningBatch(projectId: string, commits: ProjectHis
   const eligible = commits.filter((commit) => !MERGE_SUBJECT.test(commit.subject) && commit.files.some(learnableFile));
   if (!eligible.length) return null;
 
+  const cursorSnapshot = options.cursorSnapshot ?? loadAdaptiveCursorSnapshot(options.home);
   let remaining = maxChars;
   let unprocessedSeen = 0;
   const blocks: string[] = [];
@@ -90,7 +92,7 @@ export function buildProjectLearningBatch(projectId: string, commits: ProjectHis
     if (!rawFiles.length) continue;
     const identity = checkpointIdentity(projectId, commit.sha);
     const itemCursor = checkpointCursor(commit.sha);
-    if (projectLearningCommitProcessed(projectId, commit.sha, options.home)) continue;
+    if (cursorSnapshot.processed("git_history", identity, itemCursor)) continue;
 
     // maxCommits is a BATCH cap, not an input-window cap. Already checkpointed
     // commits must not consume it or a backlog after the first N rows can starve

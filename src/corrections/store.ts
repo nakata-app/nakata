@@ -7,7 +7,7 @@ import { assertNoSymlinkAncestors } from "../utils/private-path.ts";
 import { preferenceTextIsSafe } from "./preference-safety.ts";
 import { validGlobalAggregateMetadata, validSupersessionBindings } from "./store-derived-validation.ts";
 import { correctionStateHash, emptyCorrectionState, GENESIS_EVENT_HASH, reduceCorrectionEvent, sealCorrectionState } from "./reducer.ts";
-import { BEHAVIOR_CODES, ONTOLOGY_CLASSES, type CorrectionCandidate, type CorrectionEvent, type CorrectionEvidence, type CorrectionState, type CorrectionStoreOptions, type OutcomeAggregate } from "./types.ts";
+import { BEHAVIOR_CODES, ONTOLOGY_CLASSES, type CorrectionCandidate, type CorrectionEvent, type CorrectionEvidence, type CorrectionState, type CorrectionStoreOptions, type EvidenceIndexEntry, type OutcomeAggregate } from "./types.ts";
 
 const LOCK_WAIT_MS = 5_000; const MAX_FRAME = 1_000_000; const EVENT_READ_CHUNK_BYTES = MAX_FRAME + 1;
 const INFERRED_SOURCES = new Set<CorrectionEvidence["source"]>(["adaptive_inference", "git_history", "historical_session", "imported_session"]);
@@ -346,7 +346,103 @@ function replay(dir: string, checkpoint?: CorrectionState): { state: CorrectionS
 	const changed = rebuilt || cursor !== initialOffset; state.lastEventOffset = cursor; state.eventCount = seq - 1; state.lastEventHash = expected;
 	return { state: sealCorrectionState(state), changed, trailing };
 }
-export function readCorrectionState(o?: CorrectionStoreOptions): CorrectionState { const home = o?.home ?? runtimeHome(); const dir = dirFor(o); assertStorePath(home, dir); if (!existsSync(dir)) return emptyCorrectionState(); for (let i = 0; i < 2; i++) { const result = replay(dir, parseState(join(dir, "state.json"))); if (!result.trailing || i === 1) return result.state; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } return emptyCorrectionState(); }
+interface FileStatStamp { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }
+interface CachedCorrectionState { stateStamp: FileStatStamp | null; logStamp: FileStatStamp | null; state: CorrectionState }
+const MAX_STATE_CACHE_ENTRIES = 64;
+const READ_STATE_CACHE = new Map<string, CachedCorrectionState>();
+function sameFileStatStamp(a: FileStatStamp | null, b: FileStatStamp | null): boolean {
+	if (a === b) return true;
+	if (a === null || b === null) return false;
+	return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+type StoreFileStatResult = { ok: true; stamp: FileStatStamp | null } | { ok: false };
+function statStoreFile(path: string): StoreFileStatResult {
+	const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	if (!st) return { ok: true, stamp: null };
+	if (st.isSymbolicLink()) assertNotSymlink(path);
+	if (!st.isFile()) return { ok: false };
+	return { ok: true, stamp: { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs } };
+}
+function cloneCandidate(candidate: CorrectionCandidate): CorrectionCandidate {
+	const copy: CorrectionCandidate = {
+		...candidate,
+		evidenceIds: [...candidate.evidenceIds],
+		sessionIds: [...candidate.sessionIds],
+		projectIds: [...candidate.projectIds],
+	};
+	if (candidate.reactivationSessionIds !== undefined) copy.reactivationSessionIds = [...candidate.reactivationSessionIds];
+	return copy;
+}
+function cloneCorrectionState(state: CorrectionState): CorrectionState {
+	const candidates = new Array<CorrectionCandidate>(state.candidates.length);
+	for (let i = 0; i < state.candidates.length; i += 1) candidates[i] = cloneCandidate(state.candidates[i]!);
+	const evidenceIndex: Record<string, EvidenceIndexEntry> = {};
+	const evidenceKeys = Object.keys(state.evidenceIndex);
+	for (let i = 0; i < evidenceKeys.length; i += 1) {
+		const id = evidenceKeys[i]!;
+		const entry = state.evidenceIndex[id]!;
+		evidenceIndex[id] = { candidateId: entry.candidateId, evidence: { ...entry.evidence } };
+	}
+	const aggregates = new Array<OutcomeAggregate>(state.aggregates.length);
+	for (let i = 0; i < state.aggregates.length; i += 1) aggregates[i] = { ...state.aggregates[i]! };
+	return {
+		version: state.version,
+		lastEventOffset: state.lastEventOffset,
+		eventCount: state.eventCount,
+		lastEventHash: state.lastEventHash,
+		stateHash: state.stateHash,
+		candidates,
+		candidateIndex: { ...state.candidateIndex },
+		evidenceIndex,
+		aggregates,
+	};
+}
+function setCachedState(key: string, entry: CachedCorrectionState): void {
+	if (READ_STATE_CACHE.has(key)) READ_STATE_CACHE.delete(key);
+	else if (READ_STATE_CACHE.size >= MAX_STATE_CACHE_ENTRIES) {
+		const oldest = READ_STATE_CACHE.keys().next().value;
+		if (oldest !== undefined) READ_STATE_CACHE.delete(oldest);
+	}
+	READ_STATE_CACHE.set(key, entry);
+}
+export function readCorrectionState(o?: CorrectionStoreOptions): CorrectionState {
+	const home = o?.home ?? runtimeHome(); const dir = dirFor(o); const cacheKey = resolve(dir);
+	assertStorePath(home, dir);
+	const dirStat = lstatSync(cacheKey, { bigint: true, throwIfNoEntry: false });
+	if (!dirStat || !dirStat.isDirectory()) {
+		READ_STATE_CACHE.delete(cacheKey);
+		return emptyCorrectionState();
+	}
+	const statePath = join(cacheKey, "state.json");
+	const logPath = join(cacheKey, "evidence.jsonl");
+	const beforeStateStat = statStoreFile(statePath);
+	const beforeLogStat = statStoreFile(logPath);
+	if (beforeStateStat.ok && beforeLogStat.ok) {
+		const cached = READ_STATE_CACHE.get(cacheKey);
+		if (cached && sameFileStatStamp(cached.stateStamp, beforeStateStat.stamp) && sameFileStatStamp(cached.logStamp, beforeLogStat.stamp)) {
+			READ_STATE_CACHE.delete(cacheKey);
+			READ_STATE_CACHE.set(cacheKey, cached);
+			return cloneCorrectionState(cached.state);
+		}
+	} else {
+		READ_STATE_CACHE.delete(cacheKey);
+	}
+	for (let i = 0; i < 2; i++) {
+		const result = replay(cacheKey, parseState(statePath));
+		if (!result.trailing || i === 1) {
+			if (!result.trailing && beforeStateStat.ok && beforeLogStat.ok) {
+				const afterStateStat = statStoreFile(statePath);
+				const afterLogStat = statStoreFile(logPath);
+				if (afterStateStat.ok && afterLogStat.ok && sameFileStatStamp(beforeStateStat.stamp, afterStateStat.stamp) && sameFileStatStamp(beforeLogStat.stamp, afterLogStat.stamp)) {
+					setCachedState(cacheKey, { stateStamp: afterStateStat.stamp, logStamp: afterLogStat.stamp, state: cloneCorrectionState(result.state) });
+				}
+			}
+			return result.state;
+		}
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+	}
+	return emptyCorrectionState();
+}
 export function readCorrectionEvidence(o?: CorrectionStoreOptions): CorrectionEvidence[] {
 	const home = o?.home ?? runtimeHome(); const dir = dirFor(o); assertStorePath(home, dir); if (!existsSync(dir)) return [];
 	const path = join(dir, "evidence.jsonl"); const checkpoint = parseState(join(dir, "state.json")); if (checkpoint) assertLogCoversCheckpoint(path, checkpoint);
@@ -375,22 +471,29 @@ export function readCorrectionEvidence(o?: CorrectionStoreOptions): CorrectionEv
 	return [];
 }
 export function updateCorrectionStore<T>(o: CorrectionStoreOptions | undefined, fn: (state: CorrectionState) => { result: T | ((s: CorrectionState) => T); event?: CorrectionEvent }): T {
-	return withLock(o, (dir) => { const path = join(dir, "evidence.jsonl"); const current = replay(dir, parseState(join(dir, "state.json"))); if (current.trailing) { truncateSync(path, current.state.lastEventOffset); const fd = openSync(path, "r+"); try { fsyncSync(fd); } finally { closeSync(fd); } }
-		const update = fn(current.state); let changed = current.changed || current.trailing;
-		if (update.event) {
-			if (!validEvent(update.event)) throw new Error("correction event is invalid");
-			if (update.event.kind === "rollback" && current.state.candidateIndex[update.event.candidateId] === undefined) throw new Error("correction rollback references unknown candidate");
-			if (update.event.kind === "evidence" && current.state.evidenceIndex[update.event.evidence.id] !== undefined) throw new Error("correction evidence already exists");
-			const appendOffset = current.state.lastEventOffset;
-			const seq = current.state.eventCount + 1; const prevHash = current.state.lastEventHash; const frame: EventFrame = { version: 1, seq, prevHash, hash: frameHash(seq, prevHash, update.event), event: update.event }; const line = `${JSON.stringify(frame)}\n`; if (Buffer.byteLength(line) - 1 > MAX_FRAME) throw new Error("correction event frame exceeds maximum size"); assertNotSymlink(path); const createsLog = !existsSync(path); const fd = openSync(path, "a", 0o600); try { writeFileSync(fd, line); fsyncSync(fd); } finally { closeSync(fd); } chmodSync(path, 0o600); if (createsLog) { syncDir(dir); point(o, "after_event_parent_fsync"); }
-			try {
-				reduceCorrectionEvent(current.state, update.event);
-			} catch (error) {
-				try { truncateSync(path, appendOffset); const rollbackFd = openSync(path, "r"); try { fsyncSync(rollbackFd); } finally { closeSync(rollbackFd); } } catch { /* best-effort log rollback */ }
-				throw error;
+	return withLock(o, (dir) => {
+		const cacheKey = resolve(dir);
+		READ_STATE_CACHE.delete(cacheKey);
+		try {
+			const path = join(dir, "evidence.jsonl"); const current = replay(dir, parseState(join(dir, "state.json"))); if (current.trailing) { truncateSync(path, current.state.lastEventOffset); const fd = openSync(path, "r+"); try { fsyncSync(fd); } finally { closeSync(fd); } }
+			const update = fn(current.state); let changed = current.changed || current.trailing;
+			if (update.event) {
+				if (!validEvent(update.event)) throw new Error("correction event is invalid");
+				if (update.event.kind === "rollback" && current.state.candidateIndex[update.event.candidateId] === undefined) throw new Error("correction rollback references unknown candidate");
+				if (update.event.kind === "evidence" && current.state.evidenceIndex[update.event.evidence.id] !== undefined) throw new Error("correction evidence already exists");
+				const appendOffset = current.state.lastEventOffset;
+				const seq = current.state.eventCount + 1; const prevHash = current.state.lastEventHash; const frame: EventFrame = { version: 1, seq, prevHash, hash: frameHash(seq, prevHash, update.event), event: update.event }; const line = `${JSON.stringify(frame)}\n`; if (Buffer.byteLength(line) - 1 > MAX_FRAME) throw new Error("correction event frame exceeds maximum size"); assertNotSymlink(path); const createsLog = !existsSync(path); const fd = openSync(path, "a", 0o600); try { writeFileSync(fd, line); fsyncSync(fd); } finally { closeSync(fd); } chmodSync(path, 0o600); if (createsLog) { syncDir(dir); point(o, "after_event_parent_fsync"); }
+				try {
+					reduceCorrectionEvent(current.state, update.event);
+				} catch (error) {
+					try { truncateSync(path, appendOffset); const rollbackFd = openSync(path, "r"); try { fsyncSync(rollbackFd); } finally { closeSync(rollbackFd); } } catch { /* best-effort log rollback */ }
+					throw error;
+				}
+				current.state.lastEventOffset += Buffer.byteLength(line); current.state.eventCount = seq; current.state.lastEventHash = frame.hash; changed = true; point(o, "after_event_append");
 			}
-			current.state.lastEventOffset += Buffer.byteLength(line); current.state.eventCount = seq; current.state.lastEventHash = frame.hash; changed = true; point(o, "after_event_append");
+			if (changed) atomicWrite(join(dir, "state.json"), `${JSON.stringify(sealCorrectionState(current.state), null, 2)}\n`, o); return typeof update.result === "function" ? (update.result as (s: CorrectionState) => T)(current.state) : update.result;
+		} finally {
+			READ_STATE_CACHE.delete(cacheKey);
 		}
-		if (changed) atomicWrite(join(dir, "state.json"), `${JSON.stringify(sealCorrectionState(current.state), null, 2)}\n`, o); return typeof update.result === "function" ? (update.result as (s: CorrectionState) => T)(current.state) : update.result;
 	});
 }
