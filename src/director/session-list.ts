@@ -76,7 +76,7 @@ function memoryEntry(s: SwarmSession, now: number): InspectableSession {
  */
 export function listInspectableSessions(cwd: string, ownerSessionId: string, now = Date.now()): InspectableSession[] {
 	const out = listSessions().map((s) => memoryEntry(s, now));
-	for (const run of listSwarmRuns(cwd, ownerSessionId)) {
+	for (const run of listSwarmRuns(cwd, ownerSessionId, { summaryOnly: true })) {
 		out.push({
 			kind: "swarm",
 			id: run.runId,
@@ -103,7 +103,7 @@ export function sessionDetail(
 	now = Date.now(),
 ): InspectableDetail | undefined {
 	if (kind === "swarm") {
-		const run = listSwarmRuns(cwd, ownerSessionId, { full: true }).find((r) => r.runId === id);
+		const run = listSwarmRuns(cwd, ownerSessionId, { full: true, runId: id })[0];
 		if (!run) return undefined;
 		return {
 			kind, id, label: "Swarm", status: run.status,
@@ -197,7 +197,7 @@ export async function cancelInspectableSession(
 	if (kind === "nest") return cancelNestSession(id);
 	if (kind === "workflow") return cancelWorkflowSession(id);
 	try {
-		const before = listSwarmRuns(cwd, ownerSessionId).find((r) => r.runId === id);
+		const before = listSwarmRuns(cwd, ownerSessionId, { summaryOnly: true, runId: id })[0];
 		if (!before) return { cancelled: false, reason: `unknown swarm run ${id}` };
 		if (before.status !== "running" && before.status !== "interrupted") {
 			return { cancelled: false, reason: `swarm run ${id} already ${before.status}` };
