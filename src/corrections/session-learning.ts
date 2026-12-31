@@ -28,13 +28,23 @@ function checkpointIdentity(identity: string, source: SessionLearningSource, ses
   return `${identity}\0${source}\0${sessionId}`;
 }
 
+const HAS_NON_WHITESPACE = /\S/;
+const preparedSessionCache = new WeakMap<SessionLearningInput, { rawText: string; prepared?: { text: string; cursor: string } }>();
+
 function prepareSessionLearningInput(identity: string, session: SessionLearningInput): PreparedSessionLearningInput | undefined {
-  const text = sanitizeAdaptiveLearnerText(session.text).slice(-MAX_SESSION_CHARS);
-  if (!text.trim()) return undefined;
+  let cached = preparedSessionCache.get(session);
+  if (!cached || cached.rawText !== session.text) {
+    const text = sanitizeAdaptiveLearnerText(session.text).slice(-MAX_SESSION_CHARS);
+    cached = HAS_NON_WHITESPACE.test(text)
+      ? { rawText: session.text, prepared: { text, cursor: createHash("sha256").update(text).digest("hex") } }
+      : { rawText: session.text };
+    preparedSessionCache.set(session, cached);
+  }
+  if (!cached.prepared) return undefined;
   return {
-    text,
+    text: cached.prepared.text,
     identity: checkpointIdentity(identity, session.source, session.id),
-    cursor: createHash("sha256").update(text).digest("hex"),
+    cursor: cached.prepared.cursor,
   };
 }
 
@@ -93,16 +103,20 @@ export function sessionLearningInputProcessed(identity: string, session: Session
 }
 
 export function buildSessionLearningBatch(identity: string, sessions: SessionLearningInput[], home?: string): SessionLearningBatch | null {
-  const eligible = sessions.filter((session) => session.text.trim());
-  if (!eligible.length) return null;
-  const source = eligible[0]!.source;
-  if (eligible.some((session) => session.source !== source)) return null;
+  let source: SessionLearningSource | undefined;
+  for (const session of sessions) {
+    if (!HAS_NON_WHITESPACE.test(session.text)) continue;
+    if (source === undefined) source = session.source;
+    else if (session.source !== source) return null;
+  }
+  if (source === undefined) return null;
 
   let budget = MAX_BATCH_CHARS;
   let unprocessedSeen = 0;
   const parts: string[] = [];
   const checkpoints: SessionLearningCheckpoint[] = [];
-  for (const session of eligible) {
+  for (const session of sessions) {
+    if (!HAS_NON_WHITESPACE.test(session.text)) continue;
     const prepared = prepareSessionLearningInput(identity, session);
     if (!prepared) continue;
     if (adaptiveCursorProcessed(source, prepared.identity, prepared.cursor, home)) continue;

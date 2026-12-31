@@ -162,11 +162,19 @@ function decodePercentHtml(text: string): string {
 
 /** Keep only distinct views, in order of preference for evidence. */
 export function decodeViews(raw: string): DecodedView[] {
+	return decodeViewsForDetector(raw).views;
+}
+
+/** Internal variant for detector.ts that also exposes `rawNoInvisible` so
+ * clean ASCII/Turkish inputs never re-run `stripInvisible` on the raw view. */
+export function decodeViewsForDetector(raw: string): { views: DecodedView[]; rawNoInvisible: string } {
 	const views: DecodedView[] = [{ decoder: "raw", text: raw }];
-	const seen = new Set([raw]);
+	let seen: Set<string> | undefined;
 
 	const push = (decoder: string, text: string) => {
-		if (text && !seen.has(text)) {
+		if (!text || text === raw) return;
+		if (!seen) seen = new Set([raw]);
+		if (!seen.has(text)) {
 			seen.add(text);
 			views.push({ decoder, text });
 		}
@@ -191,5 +199,5 @@ export function decodeViews(raw: string): DecodedView[] {
 	push("base64", decodeBase64Blobs(noInvisible));
 	push("percent-html", decodePercentHtml(noInvisible));
 
-	return views;
+	return { views, rawNoInvisible: noInvisible };
 }

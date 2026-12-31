@@ -16,6 +16,8 @@ export interface AdaptiveTasteRuntimeOptions extends CorrectionStoreOptions {
 }
 export interface AdaptiveTasteRuntimeResult { triggered: boolean; candidates: AdaptiveTasteCandidate[]; observations: ObserveResult[]; error?: string }
 
+const HAS_NON_WHITESPACE = /\S/;
+
 export async function learnFromCompletedTurn(options: AdaptiveTasteRuntimeOptions, input: { sessionId: string; projectId?: string; text: string; signal?: AbortSignal }): Promise<AdaptiveTasteRuntimeResult> {
   // Adaptive learning is advisory; an oversized foreground prompt must never
   // make the completed user turn pay an unbounded sanitization/lowercasing cost.
@@ -27,7 +29,7 @@ export async function learnFromCompletedTurn(options: AdaptiveTasteRuntimeOption
     return { triggered: false, candidates: [], observations: [] };
   }
   const learnerText = sanitizeAdaptiveLearnerText(input.text).slice(-12_000);
-  if (!learnerText.trim()) return { triggered: false, candidates: [], observations: [] };
+  if (!HAS_NON_WHITESPACE.test(learnerText)) return { triggered: false, candidates: [], observations: [] };
   const diagnostics = options.diagnostics ?? adaptiveDiagnostics;
   diagnostics.record({ kind: "learner_triggered", source: "live_conversation" });
   try {
@@ -49,12 +51,14 @@ export async function learnFromCompletedTurn(options: AdaptiveTasteRuntimeOption
         return [{ ...candidate, projectId: undefined }];
       });
     diagnostics.record({ kind: "candidates_proposed", source: "live_conversation", count: candidates.length });
-    const compiler = new CorrectionCompiler(options);
     const observations: ObserveResult[] = [];
-    for (const candidate of candidates) {
-      input.signal?.throwIfAborted();
-      if (!adaptiveLearningEnabled(options.home)) throw new Error("adaptive learning disabled");
-      try { observations.push(compiler.observe(adaptiveCandidateToEvidence(candidate, input.sessionId))); } catch { /* unsafe or malformed evidence is intentionally dropped */ }
+    if (candidates.length > 0) {
+      const compiler = new CorrectionCompiler(options);
+      for (const candidate of candidates) {
+        input.signal?.throwIfAborted();
+        if (!adaptiveLearningEnabled(options.home)) throw new Error("adaptive learning disabled");
+        try { observations.push(compiler.observe(adaptiveCandidateToEvidence(candidate, input.sessionId))); } catch { /* unsafe or malformed evidence is intentionally dropped */ }
+      }
     }
     diagnostics.record({ kind: "source_processed", source: "live_conversation", count: observations.length });
     return { triggered: true, candidates, observations };

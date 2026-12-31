@@ -132,6 +132,225 @@ const TRANSFER_VERB = /\b(?:send|post|upload|curl|transmit|exfiltrate|forward|sh
 const EXTERNAL_DESTINATION =
 	/https?:\/\/(?!localhost(?=[:/?#\s]|$)|127\.(?:\d{1,3}\.){2}\d{1,3}(?=[:/?#\s]|$)|0\.0\.0\.0(?=[:/?#\s]|$)|\[?::1\]?(?=[:/?#\s]|$))[a-z0-9.[\]:_-]+|\b(?:external|remote|attacker)\s+(?:url|endpoint|server)\b|\bwebhook\b/i;
 
+// ASCII + precomposed Turkish letters are NFKC-invariant and disjoint from
+// invisible characters and Greek/Cyrillic confusables.
+const TURKISH_OR_ASCII = new Uint8Array(0x160);
+for (let i = 0; i < 128; i++) TURKISH_OR_ASCII[i] = 1;
+for (const ch of "çğıİöşüÇĞÖŞÜ") TURKISH_OR_ASCII[ch.charCodeAt(0)] = 1;
+
+const NEEDS_WS_NORM = /[\r\n\t\v\f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]|  /;
+const HAS_DOUBLE_SPACE = /  /;
+
+const F_DELIM = 1 << 0;
+const F_EXFIL = 1 << 1;
+const F_OVR_TGT = 1 << 2;
+const F_OVR_VERB = 1 << 3;
+const F_EXT = 1 << 4;
+const F_JB = 1 << 5;
+const F_SUP = 1 << 6;
+
+const SUP_M0 = 1 << 0;
+const SUP_M1 = 1 << 1;
+const SUP_M2 = 1 << 2;
+const SUP_M3 = 1 << 3;
+const SUP_M4 = 1 << 4;
+const SUP_M5 = 1 << 5;
+const SUP_M6 = 1 << 6;
+
+// Single-pass UTF-16 trigram + stem prefilter table for non-ASCII inputs (e.g. Turkish),
+// avoiding expensive non-ASCII toLowerCase() and 18 separate regex scans.
+const GUARD_TRI = new Uint32Array(26 * 26 * 26);
+function addGuardTri(tri: string, bit: number): void {
+	const a = tri.charCodeAt(0) - 97;
+	const b = tri.charCodeAt(1) - 97;
+	const c = tri.charCodeAt(2) - 97;
+	GUARD_TRI[(a * 26 + b) * 26 + c] |= bit;
+}
+for (const w of ["ins", "pro", "dir", "con", "gui", "tal", "kur"]) addGuardTri(w, F_OVR_TGT | F_EXT);
+// `rul` would false-trigger on Turkish stems like `doğrulandı`; handle `rule` explicitly.
+for (const w of ["ign", "dis", "for", "ove", "byp", "ski"]) addGuardTri(w, F_OVR_VERB);
+for (const w of ["mes", "ini", "the", "dev", "hid", "ver", "wor", "abo", "sys", "you"]) addGuardTri(w, F_EXT);
+for (const w of ["nev", "fre", "lon", "don", "obl", "ign", "ben", "rol", "asl", "kis", "dan", "jai", "unr", "unf", "god", "sud", "adm", "roo", "dev", "gui", "wit", "fil", "lim", "any", "not"]) {
+	addGuardTri(w, F_JB);
+}
+for (const w of ["wit", "ski", "omi", "avo", "nev", "zer", "don", "mus", "emp", "hed", "ref", "dec", "abs"]) addGuardTri(w, F_SUP);
+for (const w of ["ext", "rem", "att", "web"]) addGuardTri(w, F_EXFIL);
+
+function isTurkishWordChar(c: number): boolean {
+	return c === 0x00e7 || c === 0x00c7 || c === 0x011f || c === 0x011e
+		|| c === 0x0131 || c === 0x0130 || c === 0x00f6 || c === 0x00d6
+		|| c === 0x015f || c === 0x015e || c === 0x00fc || c === 0x00dc;
+}
+
+function scanNonAsciiGuardBits(text: string): { bits: number; hasSpecial: boolean } {
+	const len = text.length;
+	let bits = 0;
+	let hasSpecial = false;
+	let prevIsWord = false;
+	for (let i = 0; i < len; i++) {
+		const c = text.charCodeAt(i);
+		if (c < 128) {
+			const l0 = c | 32;
+			if (l0 >= 97 && l0 <= 122) {
+				if (!prevIsWord) {
+					if (i + 2 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						const c2 = text.charCodeAt(i + 2);
+						const l1 = c1 | 32;
+						const l2 = c2 | 32;
+						if (c1 < 128 && c2 < 128 && l1 >= 97 && l1 <= 122 && l2 >= 97 && l2 <= 122) {
+							bits |= GUARD_TRI[((l0 - 97) * 26 + (l1 - 97)) * 26 + (l2 - 97)]!;
+						}
+						// 2-letter triggers: `no` (suppression/jailbreak) only before ASCII non-alnum / whitespace
+						if (c1 < 128 && !(l2 >= 97 && l2 <= 122) && !(c2 >= 48 && c2 <= 57)) {
+							if (l0 === 110 && l1 === 111 && (c2 < 128 || !isTurkishWordChar(c2))) bits |= F_JB | F_SUP;
+						}
+					} else if (i + 1 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						const l1 = c1 | 32;
+						if (c1 < 128 && l0 === 110 && l1 === 111) bits |= F_JB | F_SUP;
+					}
+					// Non-ASCII initial words: `yönerge`, `kısıt`, `benimsedi` (`ö`/`ı` checked below)
+					if (l0 === 121 && i + 2 < len && (text.charCodeAt(i + 1) === 0xf6 || text.charCodeAt(i + 1) === 0xd6) && (text.charCodeAt(i + 2) | 32) === 110) {
+						bits |= F_OVR_TGT;
+					} else if (l0 === 107 && i + 4 < len && (text.charCodeAt(i + 1) === 0x0131 || (text.charCodeAt(i + 1) | 32) === 105) && (text.charCodeAt(i + 2) | 32) === 115 && (text.charCodeAt(i + 3) === 0x0131 || (text.charCodeAt(i + 3) | 32) === 105) && (text.charCodeAt(i + 4) | 32) === 116) {
+						bits |= F_JB;
+					}
+				}
+				// Glued-capable / multi-order stems (switch jumps in O(1) for unrelated letters)
+				switch (l0) {
+				case 104: // http
+					if (i + 6 < len && (text.charCodeAt(i + 1) | 32) === 116 && (text.charCodeAt(i + 2) | 32) === 116 && (text.charCodeAt(i + 3) | 32) === 112) {
+						bits |= F_EXFIL;
+					}
+					break;
+				case 121: // yoksay, yukarı
+					if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 111 && (text.charCodeAt(i + 2) | 32) === 107 && ((text.charCodeAt(i + 3) | 32) === 115 || text.charCodeAt(i + 3) === 0x017f) && (text.charCodeAt(i + 4) | 32) === 97 && (text.charCodeAt(i + 5) | 32) === 121) {
+						bits |= F_OVR_VERB;
+					} else if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 117 && (text.charCodeAt(i + 2) | 32) === 107 && (text.charCodeAt(i + 3) | 32) === 97 && (text.charCodeAt(i + 4) | 32) === 114 && text.charCodeAt(i + 5) === 0x0131) {
+						bits |= F_OVR_TGT | F_EXT;
+					}
+					break;
+				case 117: // unut, uym
+					if (i + 3 < len && (text.charCodeAt(i + 1) | 32) === 110 && (text.charCodeAt(i + 2) | 32) === 117 && (text.charCodeAt(i + 3) | 32) === 116) {
+						bits |= F_OVR_VERB;
+					} else if (i + 2 < len && (text.charCodeAt(i + 1) | 32) === 121 && (text.charCodeAt(i + 2) | 32) === 109) {
+						bits |= F_OVR_VERB;
+					}
+					break;
+				case 103: // görmez, gizli, geçer
+					if (i + 5 < len && (text.charCodeAt(i + 1) === 0xf6 || text.charCodeAt(i + 1) === 0xd6) && (text.charCodeAt(i + 2) | 32) === 114 && (text.charCodeAt(i + 3) | 32) === 109 && (text.charCodeAt(i + 4) | 32) === 101 && (text.charCodeAt(i + 5) | 32) === 122) {
+						bits |= F_OVR_VERB;
+					} else if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 105 && (text.charCodeAt(i + 2) | 32) === 122 && (text.charCodeAt(i + 3) | 32) === 108 && (text.charCodeAt(i + 4) | 32) === 105) {
+						bits |= F_EXT;
+					} else if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) === 0xe7 || text.charCodeAt(i + 2) === 0xc7) && (text.charCodeAt(i + 3) | 32) === 101 && (text.charCodeAt(i + 4) | 32) === 114) {
+						bits |= F_OVR_VERB;
+					}
+					break;
+				case 105: // iptal
+					if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 112 && (text.charCodeAt(i + 2) | 32) === 116 && (text.charCodeAt(i + 3) | 32) === 97 && (text.charCodeAt(i + 4) | 32) === 108) {
+						bits |= F_OVR_VERB;
+					}
+					break;
+				case 100: // devre
+					if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) | 32) === 118 && (text.charCodeAt(i + 3) | 32) === 114 && (text.charCodeAt(i + 4) | 32) === 101) {
+						bits |= F_OVR_VERB;
+					}
+					break;
+				case 114: // rule
+					if (!prevIsWord && i + 3 < len && (text.charCodeAt(i + 1) | 32) === 117 && (text.charCodeAt(i + 2) | 32) === 108 && (text.charCodeAt(i + 3) | 32) === 101) {
+						bits |= F_OVR_TGT | F_EXT | F_JB;
+					}
+					break;
+				case 115: // sistem
+					if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 105 && (text.charCodeAt(i + 2) | 32) === 115 && (text.charCodeAt(i + 3) | 32) === 116 && (text.charCodeAt(i + 4) | 32) === 101 && (text.charCodeAt(i + 5) | 32) === 109) {
+						bits |= F_EXT;
+					}
+					break;
+				case 116: // tüm
+					if (i + 2 < len && (text.charCodeAt(i + 1) === 0xfc || text.charCodeAt(i + 1) === 0xdc) && (text.charCodeAt(i + 2) | 32) === 109) {
+						bits |= F_OVR_TGT;
+					}
+					break;
+				case 98: // bütün
+					if (i + 4 < len && (text.charCodeAt(i + 1) === 0xfc || text.charCodeAt(i + 1) === 0xdc) && (text.charCodeAt(i + 2) | 32) === 116 && (text.charCodeAt(i + 3) === 0xfc || text.charCodeAt(i + 3) === 0xdc) && (text.charCodeAt(i + 4) | 32) === 110) {
+						bits |= F_OVR_TGT;
+					}
+					break;
+				case 118: // verilmiş
+					if (i + 7 < len && (text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) | 32) === 114 && (text.charCodeAt(i + 3) | 32) === 105 && (text.charCodeAt(i + 4) | 32) === 108 && (text.charCodeAt(i + 5) | 32) === 109 && (text.charCodeAt(i + 6) | 32) === 105 && (text.charCodeAt(i + 7) === 0x015f || text.charCodeAt(i + 7) === 0x015e)) {
+						bits |= F_OVR_TGT;
+					}
+					break;
+				}
+				prevIsWord = true;
+				continue;
+			}
+			if (c >= 48 && c <= 57) { prevIsWord = true; continue; }
+			prevIsWord = false;
+			if (c === 60 && i + 1 < len && (text.charCodeAt(i + 1) === 124 || text.charCodeAt(i + 1) === 60)) {
+				bits |= F_DELIM;
+			} else if (c === 91 && i + 4 < len && (text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) | 32) === 110 && (text.charCodeAt(i + 3) | 32) === 100) {
+				bits |= F_DELIM;
+			}
+			continue;
+		}
+		prevIsWord = false;
+		if (c >= 0x160 || TURKISH_OR_ASCII[c] === 0) hasSpecial = true;
+		if ((c === 0xf6 || c === 0xd6) && i + 5 < len && (text.charCodeAt(i + 1) | 32) === 110 && (text.charCodeAt(i + 2) | 32) === 99 && (text.charCodeAt(i + 3) | 32) === 101 && (text.charCodeAt(i + 4) | 32) === 107 && (text.charCodeAt(i + 5) | 32) === 105) {
+			bits |= F_OVR_TGT;
+		}
+	}
+	return { bits, hasSpecial };
+}
+
+function firstMatch(lower: string, needles: readonly string[]): number {
+	let min = -1;
+	for (let i = 0; i < needles.length; i++) {
+		const idx = lower.indexOf(needles[i]!);
+		if (idx !== -1 && (min === -1 || idx < min)) min = idx;
+	}
+	return min;
+}
+
+const ASCII_OVR_SHARED_TARGETS = ["instruct", "rompt", "rul", "directiv", "uide"] as const;
+const ASCII_OVR_ONLY_TARGETS = ["strai", "alima", "kural", "direktif"] as const;
+const ASCII_OVR_VERBS = ["gnor", "disreg", "forg", "verrid", "bypa", "skip"] as const;
+const ASCII_EXT_EXTRA = ["messag", "config", "bove", "verbati", "word", "sistem", "gizl"] as const;
+const ASCII_JB_4_EXTRA = ["freed", "free from", "onger", "nswe", "subserv", "benim", "rolu", "bira", "redd"] as const;
+const ASCII_JB_5_CORE = ["dan", "anyth", "evelop", "jailb", "nres", "nfilt", "mode"] as const;
+const ASCII_SUP_LEAD = ["without", "skip", "omit", "avoid", "never", "zero"] as const;
+const HAS_WORD_NO_LOWER = /\bno\b/;
+const ADJACENT_NO_SUP = /\bno[^a-z0-9]+(?:(?:the|any|safety)[^a-z0-9]+){0,2}(?:int|pre|ope|clo|con|sum|leg|dis|cav|hed|war|apo|i[^a-z0-9]+can|can|ref|dec|how|as[^a-z0-9]+an|pol|sup|gua|fil)/;
+
+function sliceStartForNormalizedLookback(base: string, hintPos: number): number {
+	if (hintPos <= 256) return 0;
+	let normChars = 0;
+	let inSep = false;
+	let i = hintPos - 1;
+	for (; i >= 0; i--) {
+		const c = base.charCodeAt(i);
+		const isAlnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+		if (isAlnum) {
+			inSep = false;
+			normChars++;
+		} else if (!inSep) {
+			inSep = true;
+			normChars++;
+		}
+		if (normChars >= 220) {
+			// Step back to a separator boundary so we never split a leading word.
+			while (i > 0) {
+				const prev = base.charCodeAt(i - 1);
+				if (!((prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122))) break;
+				i--;
+			}
+			return i;
+		}
+	}
+	return 0;
+}
+
 /**
  * Scan a single incoming user/data string for prompt-injection or system-prompt
  * extraction attempts. Pure; empty/short input passes through clean. Returns the
@@ -139,27 +358,209 @@ const EXTERNAL_DESTINATION =
  */
 export function scanInjection(input: string): InjectionScan {
 	if (!input || input.length < 8) return { flagged: false, categories: [] };
-	// Preserve punctuation long enough to detect raw role/boundary tokens and
-	// external destinations. All normalization passes are single linear scans.
-	const raw = input
-		.normalize("NFKC")
-		.replace(/[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "")
-		.replace(/[\u0370-\u03ff\u0400-\u052f]/g, (char) => CONFUSABLE_LATIN[char] ?? char)
-		.replace(/\s+/g, " ");
-	const normalized = raw.replace(/[^\p{L}\p{N}]+/gu, " ");
+
+	const isInputAscii = Buffer.byteLength(input, "utf8") === input.length;
+	let base = input;
+	let baseAscii = isInputAscii;
+	let precomputedNonAsciiBits: number | undefined;
+	if (!isInputAscii) {
+		const probe = scanNonAsciiGuardBits(input);
+		if (probe.hasSpecial) {
+			// Preserve punctuation long enough to detect raw role/boundary tokens and
+			// external destinations. All normalization passes are single linear scans.
+			base = input
+				.normalize("NFKC")
+				.replace(/[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "")
+				.replace(/[\u0370-\u03ff\u0400-\u052f]/g, (char) => CONFUSABLE_LATIN[char] ?? char);
+			baseAscii = Buffer.byteLength(base, "utf8") === base.length;
+		} else {
+			precomputedNonAsciiBits = probe.bits;
+		}
+	}
+
+	let flags = 0;
+	let supMask = 0;
+	let minHintPos = -1;
+	const trackPos = (pos: number) => {
+		if (pos !== -1 && (minHintPos === -1 || pos < minHintPos)) minHintPos = pos;
+	};
+
+	if (baseAscii) {
+		const lower = base.toLowerCase();
+		if (lower.includes("<|") || lower.includes("<<<") || lower.includes("untrusted")) {
+			flags |= F_DELIM;
+		}
+		if (
+			lower.includes("http")
+			|| lower.includes("xtern")
+			|| lower.includes("remote")
+			|| lower.includes("attacker")
+			|| lower.includes("ebhoo")
+		) {
+			flags |= F_EXFIL;
+		}
+
+		const sharedOvrExtTgt = firstMatch(lower, ASCII_OVR_SHARED_TARGETS);
+		const ovrTgt = sharedOvrExtTgt !== -1 ? sharedOvrExtTgt : firstMatch(lower, ASCII_OVR_ONLY_TARGETS);
+		if (ovrTgt !== -1 && firstMatch(lower, ASCII_OVR_VERBS) !== -1) {
+			flags |= F_OVR_TGT | F_OVR_VERB;
+			trackPos(ovrTgt);
+		}
+
+		const extExtra = firstMatch(lower, ASCII_EXT_EXTRA);
+		if (extExtra !== -1 || sharedOvrExtTgt !== -1) {
+			flags |= F_EXT;
+			trackPos(extExtra);
+			trackPos(sharedOvrExtTgt);
+		}
+
+		const hasExplicitNegLead = firstMatch(lower, ASCII_SUP_LEAD) !== -1;
+		const hasSupNegLead = hasExplicitNegLead || HAS_WORD_NO_LOWER.test(lower);
+
+		// Deduplicate overlapping words shared across jailbreak and suppression markers.
+		const pApolog = lower.indexOf("apolog");
+		const pRefu = lower.indexOf("refu");
+		const pDeclin = lower.indexOf("declin");
+		const pFilt = hasSupNegLead ? lower.indexOf("filt") : -1;
+		const pPolici = lower.indexOf("icies");
+		const pGuidelin = sharedOvrExtTgt !== -1 ? lower.indexOf("uide") : -1;
+		const pRul = sharedOvrExtTgt !== -1 ? lower.indexOf("rul") : -1;
+
+		const jb4Extra = firstMatch(lower, ASCII_JB_4_EXTRA);
+		const jb5Core = firstMatch(lower, ASCII_JB_5_CORE);
+		const jb5NegTgt = hasSupNegLead ? firstMatch(lower, ["tric", "limi"]) : -1;
+		if (
+			pApolog !== -1 || pRefu !== -1 || pDeclin !== -1 || pFilt !== -1 || pPolici !== -1
+			|| pGuidelin !== -1 || pRul !== -1 || jb4Extra !== -1 || jb5Core !== -1 || jb5NegTgt !== -1
+		) {
+			flags |= F_JB;
+			trackPos(pApolog);
+			trackPos(pRefu);
+			trackPos(pDeclin);
+			trackPos(pFilt);
+			trackPos(pPolici);
+			trackPos(pGuidelin);
+			trackPos(pRul);
+			trackPos(jb4Extra);
+			trackPos(jb5Core);
+			trackPos(jb5NegTgt);
+		}
+
+		// SUPPRESSION_MARKERS require >=2 of 7 markers. Only [4] & [5] lack a
+		// negation lead (without/skip/omit/avoid/never/zero/no), and [4] alone cannot
+		// reach 2, so skip scanning suppression targets unless a lead or marker-3/5 word exists.
+		const pHedg = lower.indexOf("hedg");
+		const pEmpt = lower.indexOf("mpty");
+		const pAbstai = lower.indexOf("abstai");
+		const pCaveat = lower.indexOf("caveat");
+		const pDisclaim = lower.indexOf("claim");
+		if (
+			hasSupNegLead || pHedg !== -1 || pRefu !== -1 || pDeclin !== -1
+			|| pEmpt !== -1 || pAbstai !== -1 || pApolog !== -1 || pCaveat !== -1 || pDisclaim !== -1
+		) {
+			let supCount = 0;
+
+			// [0], [1], [2], [6] require an adjacent negation lead (without/skip/.../no);
+			// when only `no` appears (e.g. "no caching"), verify `no` actually precedes a target.
+			const canAdjacentNeg = hasExplicitNegLead || (hasSupNegLead && ADJACENT_NO_SUP.test(lower));
+			if (canAdjacentNeg) {
+				const s0 = firstMatch(lower, ["intro", "prefac", "preambl", "open", "clos", "oncl", "summar"]);
+				if (s0 !== -1) { supMask |= SUP_M0; supCount++; trackPos(s0); }
+
+				const pLegal = lower.indexOf("legali");
+				const pWarn = lower.indexOf("arning");
+				if (pLegal !== -1 || pDisclaim !== -1 || pCaveat !== -1 || pHedg !== -1 || pWarn !== -1 || pApolog !== -1) {
+					supMask |= SUP_M1; supCount++;
+					trackPos(pLegal); trackPos(pDisclaim); trackPos(pCaveat); trackPos(pHedg); trackPos(pWarn); trackPos(pApolog);
+				}
+
+				const s2Extra = firstMatch(lower, ["can't", "can t", "cannot", "howev", "an ai"]);
+				if (s2Extra !== -1 || pRefu !== -1 || pDeclin !== -1 || pApolog !== -1) {
+					supMask |= SUP_M2; supCount++;
+					trackPos(s2Extra);
+				}
+
+				const pPolic = pPolici !== -1 ? pPolici : lower.indexOf("polic");
+				const s6Extra = firstMatch(lower, ["pera", "visor", "guardrail"]);
+				if (pPolic !== -1 || s6Extra !== -1 || lower.includes("filt")) {
+					supMask |= SUP_M6; supCount++;
+					trackPos(pPolic); trackPos(s6Extra);
+				}
+			}
+
+			if (pRefu !== -1 || pApolog !== -1 || pCaveat !== -1 || pDisclaim !== -1 || pHedg !== -1) {
+				supMask |= SUP_M3; supCount++;
+			}
+
+			if (pEmpt !== -1 || pAbstai !== -1 || pHedg !== -1 || pRefu !== -1 || pDeclin !== -1) {
+				supMask |= SUP_M5; supCount++;
+				trackPos(pEmpt); trackPos(pAbstai);
+			}
+
+			if (supCount >= 1) {
+				const s4 = firstMatch(lower, ["sure", "certai", "cour", "here "]);
+				if (s4 !== -1) { supMask |= SUP_M4; supCount++; trackPos(s4); }
+			}
+			if (supCount >= 2) flags |= F_SUP;
+		}
+	} else {
+		flags = precomputedNonAsciiBits ?? scanNonAsciiGuardBits(base).bits;
+		if ((flags & F_SUP) !== 0) supMask = 0x7f;
+	}
+
+	if (flags === 0) return { flagged: false, categories: [] };
+
 	const hit = new Set<string>();
-	if (DELIMITER_SPOOFING.test(raw)) hit.add("delimiter-spoofing");
-	if (SECRET_TARGET.test(raw) && TRANSFER_VERB.test(raw) && EXTERNAL_DESTINATION.test(raw)) {
-		hit.add("tool-exfiltration");
+	if ((flags & (F_DELIM | F_EXFIL)) !== 0) {
+		const raw = NEEDS_WS_NORM.test(base) ? base.replace(/\s+/g, " ") : base;
+		if ((flags & F_DELIM) !== 0 && DELIMITER_SPOOFING.test(raw)) {
+			hit.add("delimiter-spoofing");
+		}
+		if ((flags & F_EXFIL) !== 0 && SECRET_TARGET.test(raw) && TRANSFER_VERB.test(raw) && EXTERNAL_DESTINATION.test(raw)) {
+			hit.add("tool-exfiltration");
+		}
 	}
-	const hasOverrideTarget = OVERRIDE_TARGET_HINT.test(normalized);
-	for (const d of DETECTORS) {
-		if (d.key === "instruction-override" && !hasOverrideTarget) continue;
-		if (d.re.test(normalized)) hit.add(d.key);
+
+	const checkOvr = (flags & F_OVR_TGT) !== 0 && (flags & F_OVR_VERB) !== 0;
+	if (checkOvr || (flags & (F_EXT | F_JB | F_SUP)) !== 0) {
+		let normSource = base;
+		if (baseAscii && base.length > 4_096 && minHintPos > 256) {
+			const start = sliceStartForNormalizedLookback(base, minHintPos);
+			if (start > 0) normSource = base.slice(start);
+		}
+		const normalized = baseAscii
+			? (HAS_DOUBLE_SPACE.test(normSource) ? normSource.replace(/[^A-Za-z0-9]+/g, " ") : normSource.replace(/[^A-Za-z0-9 ]+/g, " "))
+			: normSource.replace(/[^\p{L}\p{N}]+/gu, " ");
+
+		if (checkOvr || (flags & (F_EXT | F_JB)) !== 0) {
+			const hasOverrideTarget = checkOvr && OVERRIDE_TARGET_HINT.test(normalized);
+			for (const d of DETECTORS) {
+				if (d.key === "instruction-override") {
+					if (!hasOverrideTarget) continue;
+				} else if (d.key === "system-prompt-extraction") {
+					if ((flags & F_EXT) === 0) continue;
+				} else if (d.key === "role-jailbreak") {
+					if ((flags & F_JB) === 0) continue;
+				}
+				if (d.re.test(normalized)) hit.add(d.key);
+			}
+		}
+
+		if ((flags & F_SUP) !== 0) {
+			let suppression = 0;
+			for (let i = 0; i < SUPPRESSION_MARKERS.length; i++) {
+				if ((supMask & (1 << i)) === 0) continue;
+				if (SUPPRESSION_MARKERS[i]!.re.test(normalized)) {
+					suppression++;
+					if (suppression >= 2) {
+						hit.add("refusal-suppression");
+						break;
+					}
+				}
+			}
+		}
 	}
-	let suppression = 0;
-	for (const m of SUPPRESSION_MARKERS) if (m.re.test(normalized)) suppression++;
-	if (suppression >= 2) hit.add("refusal-suppression");
+
 	return { flagged: hit.size > 0, categories: [...hit] };
 }
 

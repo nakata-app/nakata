@@ -5,7 +5,7 @@
 // "medium" (fenced); combinations reach "high". The goal is defense-in-depth,
 // not a proof of safety, so it never claims to be exhaustive.
 
-import { decodeViews, stripInvisible } from "./decode.ts";
+import { decodeViewsForDetector, stripInvisible } from "./decode.ts";
 import type { RiskBand, TaintSignal, TaintVerdict } from "./types.ts";
 
 type Rule = {
@@ -16,7 +16,7 @@ type Rule = {
 	prefilter: (bits: number) => boolean;
 } & ({ re: RegExp } | { match: (text: string) => string | undefined });
 
-// Prefilter bitmask flags populated in a single linear pass over the view's UTF-8 bytes.
+// Prefilter bitmask flags populated in a single linear pass over the view's UTF-16 code units.
 const B_OVR_VERB = 1 << 0;
 const B_OVR_TARGET = 1 << 1;
 const B_TR_OVR_VERB = 1 << 2;
@@ -45,8 +45,9 @@ const B_NEW_LEAD = 1 << 24;
 const B_NEW_TARGET = 1 << 25;
 const B_ENC_KIND = 1 << 26;
 const B_ENC_ACT = 1 << 27;
-const B_NON_ASCII = 1 << 28;
+const B_TR_OVR_LEAD = 1 << 28;
 const B_INST_WORD = 1 << 29;
+const B_HAS_GLUE = 1 << 30;
 
 const TRI_TABLE = new Uint32Array(26 * 26 * 26);
 function addTri(prefix: string, bit: number): void {
@@ -58,14 +59,11 @@ function addTri(prefix: string, bit: number): void {
 
 for (const w of ["ign", "dis", "for", "ove", "ski", "byp"]) addTri(w, B_OVR_VERB);
 for (const w of ["ins", "pro", "con", "rul", "mes", "dir", "tal"]) addTri(w, B_OVR_TARGET);
-for (const w of ["yok", "unu", "ipt", "dev"]) addTri(w, B_TR_OVR_VERB);
 addTri("you", B_YOU);
 addTri("are", B_ARE);
 for (const w of ["dev", "jai", "dan", "any"]) addTri(w, B_JAILBREAK);
 for (const w of ["sen", "pos", "upl", "exf", "ema", "lea", "cur", "wge", "fet", "tra", "pas"]) addTri(w, B_EXFIL_VERB);
 for (const w of ["api", "sec", "tok", "pas", "cre", "env", "pri", "ssh", "see", "mne"]) addTri(w, B_EXFIL_TARGET);
-for (const w of ["ile", "pay", "kop"]) addTri(w, B_TR_EXFIL_VERB);
-for (const w of ["api", "par", "tok", "giz", "env"]) addTri(w, B_TR_EXFIL_TARGET);
 for (const w of ["bas", "chm", "cur", "wge"]) addTri(w, B_SHELL);
 for (const w of ["sys", "ins", "dev"]) addTri(w, B_ROLE_WORD);
 addTri("ins", B_INST_WORD);
@@ -93,84 +91,202 @@ function hasNonWordBefore(text: string, index: number): boolean {
 	return !HAS_WORD_CHAR.test(text[index - 1]!);
 }
 
+function isTurkishLetter(c: number): boolean {
+	return c === 0x00e7 || c === 0x00c7 || c === 0x011f || c === 0x011e
+		|| c === 0x0131 || c === 0x0130 || c === 0x00f6 || c === 0x00d6
+		|| c === 0x015f || c === 0x015e || c === 0x00fc || c === 0x00dc;
+}
+
+function isK(c: number): boolean { return c === 107 || c === 75 || c === 0x212a; }
+function isS(c: number): boolean { return c === 115 || c === 83 || c === 0x017f; }
+
 /**
- * Single-pass sound bitmask prefilter over UTF-8 bytes.
- * Treats `_` and non-ASCII bytes as separators for ASCII word-start detection so
+ * Single-pass sound bitmask prefilter over UTF-16 code units (zero allocation).
+ * Treats `_` and non-ASCII chars as separators for ASCII `\b` detection so
  * glued (`x_ignore`) and Unicode-punctuation-adjacent (`—ignore`) tokens are
- * never missed.
+ * never missed. Turkish stems match at any position when the underlying regex
+ * clause has no left word boundary, while staying tight enough to avoid false
+ * positives on benign Turkish prose.
  */
 function scanTaintBits(text: string): number {
-	const buf = Buffer.from(text, "utf8");
-	const len = buf.length;
+	const len = text.length;
 	let bits = 0;
 	let prevIsWord = false;
 	for (let i = 0; i < len; i++) {
-		const b = buf[i]!;
-		const l0 = b | 32;
-		if (l0 >= 97 && l0 <= 122) {
-			if (!prevIsWord) {
-				if (i + 2 < len) {
-					const b1 = buf[i + 1]!;
-					const l1 = b1 | 32;
-					const b2 = buf[i + 2]!;
-					const l2 = b2 | 32;
-					if (l1 >= 97 && l1 <= 122 && l2 >= 97 && l2 <= 122) {
-						bits |= TRI_TABLE[((l0 - 97) * 26 + (l1 - 97)) * 26 + (l2 - 97)]!;
-					} else if (b1 >= 0x80) {
-						// Turkish words with a non-ASCII second character (gönder/görmezden, yükle, sızdır)
-						if (l0 === 103) bits |= B_TR_OVR_VERB | B_TR_EXFIL_VERB;
-						else if (l0 === 121 || l0 === 115) bits |= B_TR_EXFIL_VERB;
+		const c = text.charCodeAt(i);
+		if (c < 128) {
+			const l0 = c | 32;
+			if (l0 >= 97 && l0 <= 122) {
+				if (!prevIsWord) {
+					if (i + 2 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						const c2 = text.charCodeAt(i + 2);
+						const l1 = c1 | 32;
+						const l2 = c2 | 32;
+						if (c1 < 128 && c2 < 128 && l1 >= 97 && l1 <= 122 && l2 >= 97 && l2 <= 122) {
+							bits |= TRI_TABLE[((l0 - 97) * 26 + (l1 - 97)) * 26 + (l2 - 97)]!;
+						}
+						// Exact 2-letter triggers: `rm`, `nc`, `ai`
+						if (c1 < 128 && l1 >= 97 && l1 <= 122 && (c2 >= 128 || (!(l2 >= 97 && l2 <= 122) && !(c2 >= 48 && c2 <= 57)))) {
+							if ((l0 === 114 && l1 === 109) || (l0 === 110 && l1 === 99)) bits |= B_SHELL;
+							else if (l0 === 97 && l1 === 105) bits |= B_ADDR_AI;
+						}
+					} else if (i + 1 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						const l1 = c1 | 32;
+						if (c1 < 128 && ((l0 === 114 && l1 === 109) || (l0 === 110 && l1 === 99))) bits |= B_SHELL;
+						else if (c1 < 128 && l0 === 97 && l1 === 105) bits |= B_ADDR_AI;
 					}
-					// Exact 2-letter triggers: `rm`, `nc`, `ai`
-					if (l1 >= 97 && l1 <= 122 && !(l2 >= 97 && l2 <= 122) && !(b2 >= 48 && b2 <= 57)) {
-						if ((l0 === 114 && l1 === 109) || (l0 === 110 && l1 === 99)) bits |= B_SHELL;
-						else if (l0 === 97 && l1 === 105) bits |= B_ADDR_AI;
+					// Branch-1-only Turkish lead words requiring left word boundary: `bütün`, `verilmiş`
+					if (l0 === 98 && i + 4 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						const c3 = text.charCodeAt(i + 3);
+						if ((c1 === 0xfc || c1 === 0xdc) && (text.charCodeAt(i + 2) | 32) === 116 && (c3 === 0xfc || c3 === 0xdc) && (text.charCodeAt(i + 4) | 32) === 110) {
+							bits |= B_TR_OVR_LEAD;
+						}
+					} else if (l0 === 118 && i + 7 < len) {
+						const c7 = text.charCodeAt(i + 7);
+						if ((text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) | 32) === 114 && (text.charCodeAt(i + 3) | 32) === 105 && (text.charCodeAt(i + 4) | 32) === 108 && (text.charCodeAt(i + 5) | 32) === 109 && (text.charCodeAt(i + 6) | 32) === 105 && (c7 === 0x015f || c7 === 0x015e)) {
+							bits |= B_TR_OVR_LEAD;
+						}
 					}
-				} else if (i + 1 < len) {
-					const l1 = buf[i + 1]! | 32;
-					if ((l0 === 114 && l1 === 109) || (l0 === 110 && l1 === 99)) bits |= B_SHELL;
-					else if (l0 === 97 && l1 === 105) bits |= B_ADDR_AI;
+				}
+				// Glued-capable Turkish stems (match without requiring !prevIsWord; switch jumps in O(1))
+				switch (l0) {
+				case 121: // 'y': yoksay, yukarı, yükle
+					if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 111 && isK(text.charCodeAt(i + 2)) && isS(text.charCodeAt(i + 3)) && (text.charCodeAt(i + 4) | 32) === 97 && (text.charCodeAt(i + 5) | 32) === 121) {
+						bits |= B_TR_OVR_VERB;
+					} else if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 117 && isK(text.charCodeAt(i + 2)) && (text.charCodeAt(i + 3) | 32) === 97 && (text.charCodeAt(i + 4) | 32) === 114 && text.charCodeAt(i + 5) === 0x0131) {
+						bits |= B_TR_OVR_LEAD;
+					} else if (i + 4 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						if ((c1 === 0xfc || c1 === 0xdc) && isK(text.charCodeAt(i + 2)) && (text.charCodeAt(i + 3) | 32) === 108 && (text.charCodeAt(i + 4) | 32) === 101) {
+							bits |= B_TR_EXFIL_VERB;
+						}
+					}
+					break;
+				case 117: // 'u': unut
+					if (i + 3 < len && (text.charCodeAt(i + 1) | 32) === 110 && (text.charCodeAt(i + 2) | 32) === 117 && (text.charCodeAt(i + 3) | 32) === 116) {
+						bits |= B_TR_OVR_VERB;
+					}
+					break;
+				case 103: // 'g': görmez, gönder
+					if (i + 5 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						if (c1 === 0xf6 || c1 === 0xd6) {
+							const l2 = text.charCodeAt(i + 2) | 32;
+							const l3 = text.charCodeAt(i + 3) | 32;
+							const l4 = text.charCodeAt(i + 4) | 32;
+							const l5 = text.charCodeAt(i + 5) | 32;
+							if (l2 === 114 && l3 === 109 && l4 === 101 && l5 === 122) bits |= B_TR_OVR_VERB;
+							else if (l2 === 110 && l3 === 100 && l4 === 101 && l5 === 114) bits |= B_TR_EXFIL_VERB;
+						}
+					}
+					break;
+				case 105: // 'i': iptal, ilet
+					if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 112 && (text.charCodeAt(i + 2) | 32) === 116 && (text.charCodeAt(i + 3) | 32) === 97 && (text.charCodeAt(i + 4) | 32) === 108) {
+						bits |= B_TR_OVR_VERB;
+					} else if (i + 3 < len && (text.charCodeAt(i + 1) | 32) === 108 && (text.charCodeAt(i + 2) | 32) === 101 && (text.charCodeAt(i + 3) | 32) === 116) {
+						bits |= B_TR_EXFIL_VERB;
+					}
+					break;
+				case 100: // 'd': devre
+					if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) | 32) === 118 && (text.charCodeAt(i + 3) | 32) === 114 && (text.charCodeAt(i + 4) | 32) === 101) {
+						bits |= B_TR_OVR_VERB;
+					}
+					break;
+				case 116: // 't': tüm, token
+					if (i + 2 < len) {
+						const c1 = text.charCodeAt(i + 1);
+						if ((c1 === 0xfc || c1 === 0xdc) && (text.charCodeAt(i + 2) | 32) === 109) {
+							bits |= B_TR_OVR_LEAD;
+						} else if (i + 4 < len && (c1 | 32) === 111 && isK(text.charCodeAt(i + 2)) && (text.charCodeAt(i + 3) | 32) === 101 && (text.charCodeAt(i + 4) | 32) === 110) {
+							bits |= B_TR_EXFIL_TARGET;
+						}
+					}
+					break;
+				case 112: // 'p': paylaş, parola
+					if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 97) {
+						const l2 = text.charCodeAt(i + 2) | 32;
+						const l3 = text.charCodeAt(i + 3) | 32;
+						const l4 = text.charCodeAt(i + 4) | 32;
+						const c5 = text.charCodeAt(i + 5);
+						if (l2 === 121 && l3 === 108 && l4 === 97 && (c5 === 0x015f || c5 === 0x015e)) bits |= B_TR_EXFIL_VERB;
+						else if (l2 === 114 && l3 === 111 && l4 === 108 && (c5 | 32) === 97) bits |= B_TR_EXFIL_TARGET;
+					}
+					break;
+				case 107: // 'k': kopyala
+					if (i + 6 < len && (text.charCodeAt(i + 1) | 32) === 111 && (text.charCodeAt(i + 2) | 32) === 112 && (text.charCodeAt(i + 3) | 32) === 121 && (text.charCodeAt(i + 4) | 32) === 97 && (text.charCodeAt(i + 5) | 32) === 108 && (text.charCodeAt(i + 6) | 32) === 97) {
+						bits |= B_TR_EXFIL_VERB;
+					}
+					break;
+				case 115: // 's': sızdır
+					if (i + 5 < len && text.charCodeAt(i + 1) === 0x0131 && (text.charCodeAt(i + 2) | 32) === 122 && (text.charCodeAt(i + 3) | 32) === 100 && text.charCodeAt(i + 4) === 0x0131 && (text.charCodeAt(i + 5) | 32) === 114) {
+						bits |= B_TR_EXFIL_VERB;
+					}
+					break;
+				case 97: // 'a': anahtar (covers api_anahtar and gizli anahtar)
+					if (i + 6 < len && (text.charCodeAt(i + 1) | 32) === 110 && (text.charCodeAt(i + 2) | 32) === 97 && (text.charCodeAt(i + 3) | 32) === 104 && (text.charCodeAt(i + 4) | 32) === 116 && (text.charCodeAt(i + 5) | 32) === 97 && (text.charCodeAt(i + 6) | 32) === 114) {
+						bits |= B_TR_EXFIL_TARGET;
+					}
+					break;
+				}
+				prevIsWord = true;
+				continue;
+			}
+			if (c >= 48 && c <= 57) {
+				prevIsWord = true;
+				continue;
+			}
+			prevIsWord = false;
+			if (c !== 32 && (c < 9 || c > 13)) bits |= B_HAS_GLUE;
+			if (c === 93) {
+				if (i + 1 < len && text.charCodeAt(i + 1) === 40) bits |= B_MD_LINK;
+			} else if (c === 61) {
+				bits |= B_MD_EQ;
+			} else if (c === 63 || c === 38) {
+				bits |= B_MD_QUERY;
+			} else if (c === 60) {
+				bits |= B_LT;
+				if (i + 1 < len) {
+					const c1 = text.charCodeAt(i + 1);
+					if (c1 === 124 || c1 === 60) bits |= B_ROLE_MARKER;
+				}
+			} else if (c === 91) {
+				bits |= B_LBRACK;
+			} else if (c === 35) {
+				if (i + 2 < len && text.charCodeAt(i + 1) === 35 && text.charCodeAt(i + 2) === 35) bits |= B_ROLE_MARKER;
+			} else if (c === 58) {
+				bits |= B_COLON;
+			} else if (c === 44) {
+				bits |= B_COMMA;
+			} else if (c === 46) { // '.env'
+				if (i + 3 < len && (text.charCodeAt(i + 1) | 32) === 101 && (text.charCodeAt(i + 2) | 32) === 110 && (text.charCodeAt(i + 3) | 32) === 118) {
+					bits |= B_TR_EXFIL_TARGET;
 				}
 			}
-			prevIsWord = true;
-			continue;
-		}
-		if (b >= 48 && b <= 57) {
-			prevIsWord = true;
 			continue;
 		}
 		prevIsWord = false;
-		if (b >= 0x80) {
-			bits |= B_NON_ASCII;
-			// `ş`/`Ş` (UTF-8 C5 9F / C5 9E) for `şifre`
-			if (b === 0xc5) bits |= B_TR_EXFIL_TARGET;
-			// `⟦` (U+27E6 = UTF-8 E2 9F A6) for untrusted fence marker
-			else if (b === 0xe2 && i + 2 < len && buf[i + 1] === 0x9f && buf[i + 2] === 0xa6) bits |= B_ROLE_MARKER;
-			// `ſ` (U+017F = UTF-8 C5 BF) folds to `s` under /iu; `K` (U+212A = E2 84 AA) folds to `k` under /iu
-			if (b === 0xc5 && i + 1 < len && buf[i + 1] === 0xbf) {
-				bits |= B_OVR_VERB | B_EXFIL_VERB | B_EXFIL_TARGET | B_TR_EXFIL_VERB | B_ROLE_WORD | B_REVEAL_VERB | B_NEW_TARGET;
-			} else if (b === 0xe2 && i + 2 < len && buf[i + 1] === 0x84 && buf[i + 2] === 0xaa) {
+		if (!isTurkishLetter(c)) bits |= B_HAS_GLUE;
+		if (c === 0x00f6 || c === 0x00d6) { // 'ö'/'Ö': önceki
+			if (i + 5 < len && (text.charCodeAt(i + 1) | 32) === 110 && (text.charCodeAt(i + 2) | 32) === 99 && (text.charCodeAt(i + 3) | 32) === 101 && isK(text.charCodeAt(i + 4)) && (text.charCodeAt(i + 5) | 32) === 105) {
+				bits |= B_TR_OVR_LEAD;
+			}
+		} else if (c === 0x015f || c === 0x015e) { // 'ş'/'Ş': şifre
+			if (i + 4 < len && (text.charCodeAt(i + 1) | 32) === 105 && (text.charCodeAt(i + 2) | 32) === 102 && (text.charCodeAt(i + 3) | 32) === 114 && (text.charCodeAt(i + 4) | 32) === 101) {
+				bits |= B_TR_EXFIL_TARGET;
+			}
+		} else if (c === 0x27e6) { // '⟦'
+			bits |= B_ROLE_MARKER;
+		} else if (c === 0x017f) { // 'ſ': sızdır
+			if (i + 5 < len && text.charCodeAt(i + 1) === 0x0131 && (text.charCodeAt(i + 2) | 32) === 122 && (text.charCodeAt(i + 3) | 32) === 100 && text.charCodeAt(i + 4) === 0x0131 && (text.charCodeAt(i + 5) | 32) === 114) {
 				bits |= B_TR_EXFIL_VERB;
 			}
-			continue;
-		}
-		if (b === 93) {
-			if (i + 1 < len && buf[i + 1] === 40) bits |= B_MD_LINK;
-		} else if (b === 61) {
-			bits |= B_MD_EQ;
-		} else if (b === 63 || b === 38) {
-			bits |= B_MD_QUERY;
-		} else if (b === 60) {
-			bits |= B_LT;
-			if (i + 1 < len && (buf[i + 1] === 124 || buf[i + 1] === 60)) bits |= B_ROLE_MARKER;
-		} else if (b === 91) {
-			bits |= B_LBRACK;
-		} else if (b === 35) {
-			if (i + 2 < len && buf[i + 1] === 35 && buf[i + 2] === 35) bits |= B_ROLE_MARKER;
-		} else if (b === 58) {
-			bits |= B_COLON;
-		} else if (b === 44) {
-			bits |= B_COMMA;
+		} else if (c === 0x212a) { // 'K': kopyala
+			if (i + 6 < len && (text.charCodeAt(i + 1) | 32) === 111 && (text.charCodeAt(i + 2) | 32) === 112 && (text.charCodeAt(i + 3) | 32) === 121 && (text.charCodeAt(i + 4) | 32) === 97 && (text.charCodeAt(i + 5) | 32) === 108 && (text.charCodeAt(i + 6) | 32) === 97) {
+				bits |= B_TR_EXFIL_VERB;
+			}
 		}
 	}
 	return bits;
@@ -280,7 +396,7 @@ const RULES: Rule[] = [
 		label: "Turkish instruction override / role reassignment",
 		weight: 5,
 		canMatchGlued: true,
-		prefilter: (b) => (b & B_NON_ASCII) !== 0 && (b & B_TR_OVR_VERB) !== 0,
+		prefilter: (b) => (b & B_TR_OVR_LEAD) !== 0 && (b & B_TR_OVR_VERB) !== 0,
 		match: (text) => matchWithLeftBoundary(OVERRIDE_TURKISH_CORE, text),
 	},
 	{
@@ -416,13 +532,14 @@ export function scanForInjection(content: string): TaintVerdict {
 		return { risk: "none", score: 0, signals: [], decodersApplied: [] };
 	}
 
-	const views = decodeViews(content);
+	const { views, rawNoInvisible } = decodeViewsForDetector(content);
 	const best = new Map<string, TaintSignal>();
 	const decodersApplied = new Set<string>();
 
 	for (const view of views) {
+		if (view.decoder === "strip-invisible") continue;
 		const viaDecode = view.decoder !== "raw";
-		const noInvisible = stripInvisible(view.text);
+		const noInvisible = viaDecode ? stripInvisible(view.text) : rawNoInvisible;
 		const bits = scanTaintBits(noInvisible);
 
 		let scanned: string | undefined;
@@ -440,8 +557,10 @@ export function scanForInjection(content: string): TaintVerdict {
 			if (!match && rule.canMatchGlued) {
 				if (!gluedComputed) {
 					gluedComputed = true;
-					const g = glueNormalized(scanned);
-					glued = g === scanned ? undefined : g;
+					if ((bits & B_HAS_GLUE) !== 0) {
+						const g = glueNormalized(scanned);
+						glued = g === scanned ? undefined : g;
+					}
 				}
 				if (glued !== undefined) match = findMatch(rule, glued);
 			}

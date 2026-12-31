@@ -137,25 +137,6 @@ function explicitKeyProbeIndent(line: string): number | undefined {
   return onlyYamlNodePropertiesOrComment(tail) ? visualWidth(explicit[1] ?? "") : undefined;
 }
 
-function containsMultilineExplicitSecret(value: string): boolean {
-  let probeIndent: number | undefined;
-  for (const line of value.split("\n")) {
-    const body = structuralLine(line);
-    if (probeIndent !== undefined) {
-      if (!body.trim()) continue;
-      const currentIndent = indentation(line);
-      if (currentIndent > probeIndent) {
-        if (onlyYamlNodePropertiesOrComment(body)) continue;
-        if (yamlKeyTailIsSecret(body.trim())) return true;
-      }
-      probeIndent = undefined;
-    }
-    const nextProbe = explicitKeyProbeIndent(line);
-    if (nextProbe !== undefined) probeIndent = nextProbe;
-  }
-  return false;
-}
-
 function yamlMappingIndent(line: string, body: string, index: number): number {
   const fallback = indentation(line);
   // Nested block-sequence markers are unambiguous when they survive structural
@@ -347,14 +328,134 @@ function escapedSecretContinuation(line: string, body: string, match: EscapedSec
   return continuationFromTail(body.slice(match.end), yamlMappingIndent(line, body, match.index), true);
 }
 
+const ASCII_ADAPTIVE_NEEDLES = ["token", "secr", "pas", "cred", "aut", "key", "priv", "datab", "nnect", "parola", "\\"] as const;
+const NA_ADAPTIVE_1 = /[tT][oO][kK][eE][nN]|[sS][eE][cC][rR]|[pP][aA][sS][sS]|[cC][rR][eE][dD]/;
+const NA_ADAPTIVE_2 = /[aA][uU][tT][hH]|[kK][eE][yY]|[pP][rR][iI][vV]|[dD][aA][tT][aA][bB]/;
+const NA_ADAPTIVE_3 = /[nN][nN][eE][cC][tT]|[pP][aA][rR][oO][lL][aA]|[iI][fF][rR][eE]/;
+
+const SECRET_LABEL_SHORT = String.raw`(?:api(?:[^\S\n]|[_-])?key|secret(?:[^\S\n]|[_-])?key|private(?:[^\S\n]|[_-])?key|aws(?:[^\S\n]|[_-])?secret(?:[^\S\n]|[_-])?access(?:[^\S\n]|[_-])?key|database(?:[^\S\n]|[_-])?url|connection(?:[^\S\n]|[_-])?string|credentials?|token|secret|password|passwd|passphrase|authorization|parola)`;
+const ASCII_SECRET_ASSIGN_JUMP = new RegExp(
+  String.raw`${SECRET_LABEL_SHORT}["']?[^\S\n]*(?::|=|\bis\b|\bwas\b)`,
+  "g",
+);
+const UNICODE_SECRET_ASSIGN_JUMP = new RegExp(
+  String.raw`(?:${SECRET_LABEL_SHORT}|şifre)["']?[^\S\n]*(?::|=|\bis\b|\bwas\b|şudur(?=$|[^\S\n:=]))`,
+  "giu",
+);
+const EXPLICIT_KEY_JUMP = /^(?:\+(?!\+\+)|-(?!--))?(?:[^\S\n]|-)*\?/gm;
+const ESCAPED_KEY_JUMP = /\\[^\n]*:/g;
+
+function hasAdaptiveCandidate(text: string): { candidate: boolean; ascii: boolean; lower?: string } {
+  const ascii = Buffer.byteLength(text, "utf8") === text.length;
+  if (ascii) {
+    const lower = text.toLowerCase();
+    for (let i = 0; i < ASCII_ADAPTIVE_NEEDLES.length; i++) {
+      if (lower.includes(ASCII_ADAPTIVE_NEEDLES[i]!)) {
+        return { candidate: true, ascii: true, lower };
+      }
+    }
+    return { candidate: false, ascii: true };
+  }
+  const candidate = NA_ADAPTIVE_1.test(text)
+    || NA_ADAPTIVE_2.test(text)
+    || NA_ADAPTIVE_3.test(text)
+    || text.includes("\\")
+    || text.includes("\u017f")
+    || text.includes("\u212a");
+  return { candidate, ascii: false };
+}
+
+function nextCandidateIndex(
+  text: string,
+  from: number,
+  ascii: boolean,
+  lower: string | undefined,
+  hasQuestion: boolean,
+  hasBackslash: boolean,
+): number {
+  let min = -1;
+  const assignRe = ascii ? ASCII_SECRET_ASSIGN_JUMP : UNICODE_SECRET_ASSIGN_JUMP;
+  assignRe.lastIndex = from;
+  const m1 = assignRe.exec(ascii ? lower! : text);
+  if (m1) min = m1.index;
+
+  if (hasQuestion) {
+    EXPLICIT_KEY_JUMP.lastIndex = from;
+    const m2 = EXPLICIT_KEY_JUMP.exec(text);
+    if (m2) {
+      const idx = m2[0].charCodeAt(0) === 10 ? m2.index + 1 : m2.index;
+      if (min === -1 || idx < min) min = idx;
+    }
+  }
+
+  if (hasBackslash) {
+    ESCAPED_KEY_JUMP.lastIndex = from;
+    const m3 = ESCAPED_KEY_JUMP.exec(text);
+    if (m3 && (min === -1 || m3.index < min)) min = m3.index;
+  }
+  return min;
+}
+
 export function adaptiveTextContainsSecret(value: string): boolean {
-  return redactSecrets(value).redacted || value.split("\n").some((line) => {
+  if (redactSecrets(value).redacted) return true;
+  const { candidate, ascii, lower } = hasAdaptiveCandidate(value);
+  if (!candidate) return false;
+
+  const hasQuestion = value.includes("?");
+  const hasBackslash = ascii ? lower!.includes("\\") : value.includes("\\");
+  const len = value.length;
+  let pos = 0;
+  let probeIndent: number | undefined;
+
+  while (pos <= len) {
+    if (probeIndent === undefined) {
+      const hit = nextCandidateIndex(value, pos, ascii, lower, hasQuestion, hasBackslash);
+      if (hit === -1) return false;
+      pos = hit === 0 ? 0 : value.lastIndexOf("\n", hit - 1) + 1;
+    }
+
+    const nl = value.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = value.slice(pos, lineEnd);
     const body = structuralLine(line);
-    return SECRET_ASSIGNMENT.test(body)
+
+    if (probeIndent !== undefined) {
+      if (body.trim()) {
+        const currentIndent = indentation(line);
+        if (currentIndent > probeIndent) {
+          if (onlyYamlNodePropertiesOrComment(body)) {
+            if (nl === -1) return false;
+            pos = nl + 1;
+            continue;
+          }
+          if (yamlKeyTailIsSecret(body.trim())) return true;
+        }
+        probeIndent = undefined;
+      } else {
+        if (nl === -1) return false;
+        pos = nl + 1;
+        continue;
+      }
+    }
+
+    if (
+      SECRET_ASSIGNMENT.test(body)
       || explicitSecretKeyIndent(line) !== undefined
-      || escapedQuotedSecretKeyAssignment(body) !== undefined
-      || escapedBareSecretKeyAssignment(body) !== undefined;
-  }) || containsMultilineExplicitSecret(value);
+      || (hasBackslash && body.includes("\\") && body.includes(":")
+        && (escapedQuotedSecretKeyAssignment(body) !== undefined || escapedBareSecretKeyAssignment(body) !== undefined))
+    ) {
+      return true;
+    }
+
+    if (hasQuestion) {
+      const nextProbe = explicitKeyProbeIndent(line);
+      if (nextProbe !== undefined) probeIndent = nextProbe;
+    }
+
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return false;
 }
 
 /**
@@ -374,18 +475,45 @@ export function adaptiveTextContainsSecret(value: string): boolean {
  */
 export function sanitizeAdaptiveLearnerText(value: string): string {
   const redacted = redactSecrets(value).text;
-  const kept: string[] = [];
-  let continuation: SecretContinuation | undefined;
+  const { candidate, ascii, lower } = hasAdaptiveCandidate(redacted);
+  if (!candidate) return redacted;
 
-  for (const line of redacted.split("\n")) {
+  const hasQuestion = redacted.includes("?");
+  const hasBackslash = ascii ? lower!.includes("\\") : redacted.includes("\\");
+  const len = redacted.length;
+  const keptChunks: string[] = [];
+  let keptFrom = 0;
+  let pos = 0;
+  let continuation: (SecretContinuation & { probeStart?: number }) | undefined;
+
+  const dropRange = (start: number, lineEnd: number) => {
+    if (keptFrom < start) {
+      keptChunks.push(redacted.slice(keptFrom, start - 1));
+    }
+    keptFrom = lineEnd + 1;
+  };
+
+  while (pos <= len) {
+    if (continuation === undefined) {
+      const hit = nextCandidateIndex(redacted, pos, ascii, lower, hasQuestion, hasBackslash);
+      if (hit === -1) break;
+      pos = hit === 0 ? 0 : redacted.lastIndexOf("\n", hit - 1) + 1;
+    }
+
+    const nl = redacted.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = redacted.slice(pos, lineEnd);
     const body = structuralLine(line);
 
     if (continuation?.mode === "delimited") {
-      const candidate = continuation.stripTabs ? body.replace(/^\t+/u, "") : body;
+      const candidateLine = continuation.stripTabs ? body.replace(/^\t+/u, "") : body;
       const closed = continuation.exactLine
-        ? candidate.trim() === continuation.terminator
-        : containsUnescapedTripleQuote(candidate, continuation.terminator as '"""' | "'''");
+        ? candidateLine.trim() === continuation.terminator
+        : containsUnescapedTripleQuote(candidateLine, continuation.terminator as '"""' | "'''");
       if (closed) continuation = undefined;
+      dropRange(pos, lineEnd);
+      if (nl === -1) break;
+      pos = nl + 1;
       continue;
     }
 
@@ -398,6 +526,9 @@ export function sanitizeAdaptiveLearnerText(value: string): string {
         ...(flow.blockComment ? { blockComment: true } : {}),
       };
       else continuation = undefined;
+      dropRange(pos, lineEnd);
+      if (nl === -1) break;
+      pos = nl + 1;
       continue;
     }
 
@@ -412,36 +543,64 @@ export function sanitizeAdaptiveLearnerText(value: string): string {
           ...(flow.quote ? { quote: flow.quote } : {}),
           ...(flow.blockComment ? { blockComment: true } : {}),
         };
+      dropRange(pos, lineEnd);
+      if (nl === -1) break;
+      pos = nl + 1;
       continue;
     }
 
     if (continuation?.mode === "explicit-probe") {
       const probe = continuation;
-      if (!body.trim()) { probe.pending.push(line); continue; }
-      const currentIndent = indentation(line);
-      if (currentIndent > probe.indent) {
-        if (onlyYamlNodePropertiesOrComment(body)) { probe.pending.push(line); continue; }
-        if (yamlKeyTailIsSecret(body.trim())) {
-          continuation = { mode: "explicit", indent: probe.indent };
-          continue;
-        }
-        kept.push(...probe.pending, line);
-        continuation = undefined;
+      if (!body.trim()) {
+        if (nl === -1) break;
+        pos = nl + 1;
         continue;
       }
-      kept.push(...probe.pending);
+      const currentIndent = indentation(line);
+      if (currentIndent > probe.indent) {
+        if (onlyYamlNodePropertiesOrComment(body)) {
+          if (nl === -1) break;
+          pos = nl + 1;
+          continue;
+        }
+        if (yamlKeyTailIsSecret(body.trim())) {
+          dropRange(probe.probeStart ?? pos, lineEnd);
+          continuation = { mode: "explicit", indent: probe.indent };
+          if (nl === -1) break;
+          pos = nl + 1;
+          continue;
+        }
+        // Safe explicit key: leave probeStart..lineEnd inside unbroken kept range.
+        continuation = undefined;
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
       continuation = undefined;
     }
 
     if (continuation?.mode === "explicit") {
-      if (!body.trim()) continue;
+      if (!body.trim()) {
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
       const currentIndent = indentation(line);
-      if (currentIndent > continuation.indent) continue;
+      if (currentIndent > continuation.indent) {
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
       const valueIndicator = currentIndent === continuation.indent
         ? body.trim().match(/^:\s*(.*)$/u)
         : null;
       if (valueIndicator) {
         continuation = continuationFromTail(valueIndicator[1] ?? "", currentIndent, true);
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
         continue;
       }
       // A dedent or another same-level node before ':' ends this explicit key;
@@ -450,13 +609,26 @@ export function sanitizeAdaptiveLearnerText(value: string): string {
     }
 
     if (continuation) {
-      if (!body.trim()) continue;
+      if (!body.trim()) {
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
       const currentIndent = indentation(line);
       if (continuation.mode === "block") {
-        if (currentIndent > continuation.indent) continue;
+        if (currentIndent > continuation.indent) {
+          dropRange(pos, lineEnd);
+          if (nl === -1) break;
+          pos = nl + 1;
+          continue;
+        }
         continuation = undefined;
       } else if (continuation.mode === "sequence") {
         if (currentIndent > continuation.indent || (currentIndent === continuation.indent && startsYamlSequenceItem(body))) {
+          dropRange(pos, lineEnd);
+          if (nl === -1) break;
+          pos = nl + 1;
           continue;
         }
         continuation = undefined;
@@ -464,10 +636,16 @@ export function sanitizeAdaptiveLearnerText(value: string): string {
         // The first indented value establishes a block. Dedent ends that block
         // instead of consuming an unrelated same-level statement as a second value.
         continuation = { mode: "block", indent: continuation.indent };
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
         continue;
       } else if (currentIndent === continuation.indent && !looksLikeMappingKey(body)) {
         if (startsYamlSequenceItem(body)) {
           continuation = { mode: "sequence", indent: continuation.indent };
+          dropRange(pos, lineEnd);
+          if (nl === -1) break;
+          pos = nl + 1;
           continue;
         }
         const flow = scanFlowContainer(body);
@@ -478,6 +656,9 @@ export function sanitizeAdaptiveLearnerText(value: string): string {
           ...(flow.blockComment ? { blockComment: true } : {}),
         };
         else continuation = flow.quote ? { mode: "quoted", quote: flow.quote } : undefined;
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
         continue;
       } else {
         // Dedent or a sibling mapping key means the empty-looking credential key
@@ -486,35 +667,56 @@ export function sanitizeAdaptiveLearnerText(value: string): string {
       }
     }
 
-    const explicitIndent = explicitSecretKeyIndent(line);
-    if (explicitIndent !== undefined) {
-      continuation = { mode: "explicit", indent: explicitIndent };
-      continue;
-    }
-    const probeIndent = explicitKeyProbeIndent(line);
-    if (probeIndent !== undefined) {
-      continuation = { mode: "explicit-probe", indent: probeIndent, pending: [line] };
-      continue;
+    if (hasQuestion) {
+      const explicitIndent = explicitSecretKeyIndent(line);
+      if (explicitIndent !== undefined) {
+        continuation = { mode: "explicit", indent: explicitIndent };
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
+      const probeIndent = explicitKeyProbeIndent(line);
+      if (probeIndent !== undefined) {
+        continuation = { mode: "explicit-probe", indent: probeIndent, pending: [], probeStart: pos };
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
     }
 
     const match = SECRET_ASSIGNMENT.exec(body);
     if (match) {
       continuation = secretContinuation(line, match);
+      dropRange(pos, lineEnd);
+      if (nl === -1) break;
+      pos = nl + 1;
       continue;
     }
-    const escapedQuotedMatch = escapedQuotedSecretKeyAssignment(body);
-    if (escapedQuotedMatch) {
-      continuation = escapedSecretContinuation(line, body, escapedQuotedMatch);
-      continue;
+    if (hasBackslash && body.includes("\\") && body.includes(":")) {
+      const escapedQuotedMatch = escapedQuotedSecretKeyAssignment(body);
+      if (escapedQuotedMatch) {
+        continuation = escapedSecretContinuation(line, body, escapedQuotedMatch);
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
+      const escapedBareMatch = escapedBareSecretKeyAssignment(body);
+      if (escapedBareMatch) {
+        continuation = escapedSecretContinuation(line, body, escapedBareMatch);
+        dropRange(pos, lineEnd);
+        if (nl === -1) break;
+        pos = nl + 1;
+        continue;
+      }
     }
-    const escapedBareMatch = escapedBareSecretKeyAssignment(body);
-    if (escapedBareMatch) {
-      continuation = escapedSecretContinuation(line, body, escapedBareMatch);
-      continue;
-    }
-    kept.push(line);
+
+    if (nl === -1) break;
+    pos = nl + 1;
   }
 
-  if (continuation?.mode === "explicit-probe") kept.push(...continuation.pending);
-  return kept.join("\n");
+  if (keptChunks.length === 0 && keptFrom === 0) return redacted;
+  if (keptFrom <= len) keptChunks.push(redacted.slice(keptFrom, len));
+  return keptChunks.join("\n");
 }

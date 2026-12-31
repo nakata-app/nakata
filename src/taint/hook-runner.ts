@@ -12,8 +12,8 @@ import type { RiskBand, TaintVerdict } from "./types.ts";
 
 const BAND_ORDER: Record<RiskBand, number> = { none: 0, low: 1, medium: 2, high: 3 };
 const MAX_STDIN_BYTES = 4 * 1024 * 1024;
-// 4 MiB fits in this many overlapping windows even at the minimum window size.
-const MAX_SCAN_WINDOWS = 1_201;
+// 4 MiB fits in this many overlapping windows even at the minimum window size (4,000, stride 3,000).
+const MAX_SCAN_WINDOWS = 1_401;
 
 function minBand(): RiskBand {
 	const band = (process.env.SVELKA_TAINT_MIN ?? "low").toLowerCase();
@@ -24,15 +24,17 @@ export function scanBounded(text: string, windowBytes: number): TaintVerdict {
 	const win = Math.max(4_000, Math.min(Math.trunc(windowBytes), 200_000));
 	if (text.length <= win) return scanForInjection(text);
 
+	// Overlap by up to 25% of the window (capped at 8,000 chars) so large
+	// base64/encoded blobs crossing any window boundary are scanned intact
+	// without redundant full-window rescanning on the tail.
+	const overlap = Math.min(8_000, Math.floor(win / 4));
 	const lastStart = text.length - win;
-	const stride = win - 500;
+	const stride = win - overlap;
 	const count = Math.ceil(lastStart / stride) + 1;
 	const windows = Math.min(count, MAX_SCAN_WINDOWS);
 	const parts: TaintVerdict[] = [];
 	for (let index = 0; index < windows; index++) {
 		// Sample evenly beyond the cap so the head, middle, and tail are included.
-		// Within the cap, advance strictly by `stride` so the final window only
-		// overlaps its predecessor by 500 bytes instead of re-scanning up to win-1 bytes.
 		const start = count > MAX_SCAN_WINDOWS
 			? Math.floor((index * lastStart) / (windows - 1))
 			: index * stride;
