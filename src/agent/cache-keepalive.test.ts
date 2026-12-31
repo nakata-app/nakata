@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { PromptCacheKeepalive } from "./cache-keepalive.ts";
+import {
+	DEFAULT_MAX_CONSECUTIVE_PINGS,
+	KEEPALIVE_TIMEOUT_MS,
+	PromptCacheKeepalive,
+} from "./cache-keepalive.ts";
 import type { LLMProvider } from "../provider/provider.ts";
 import type { CompletionRequest, ConversationMessage } from "../types/core.ts";
 
@@ -324,5 +328,146 @@ describe("PromptCacheKeepalive", () => {
 		});
 		expect(await keepaliveWithFallback.executePing()).toBe(true);
 		expect(captured[1]?.reasoningEffort).toBe("high");
+	});
+
+	test("uses 25s timeout and 7-ping (~30m) idle default budget", () => {
+		expect(KEEPALIVE_TIMEOUT_MS).toBe(25_000);
+		expect(DEFAULT_MAX_CONSECUTIVE_PINGS).toBe(7);
+	});
+
+	test("reschedules after a transient timeout and resets failure counter once recovered", async () => {
+		let attempts = 0;
+		const statuses: Array<{ status: string; details?: string }> = [];
+		const provider: LLMProvider = {
+			type: "openai",
+			model: "test-model",
+			complete: async function* () {},
+			completeSync: async (req: CompletionRequest) => {
+				attempts++;
+				if (attempts === 1) {
+					return await new Promise<string>((_resolve, reject) => {
+						req.signal?.addEventListener("abort", () => {
+							const e = new Error("Aborted");
+							e.name = "AbortError";
+							reject(e);
+						});
+					});
+				}
+				return "ok";
+			},
+			healthCheck: async () => true,
+			listModels: async () => [],
+		};
+
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "glm-5.3",
+			getSystemPrompt: () => "sys".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "u1" },
+				{ type: "assistant", content: "a1" },
+			],
+			isBusy: () => false,
+			minPromptChars: 0,
+			intervalMs: 15,
+			timeoutMs: 10,
+			maxPings: 2,
+			maxFailureRetries: 3,
+			onPing: (status, details) => statuses.push({ status, details }),
+		});
+
+		const firstOk = await keepalive.executePing();
+		expect(firstOk).toBe(false);
+		expect(statuses[0]).toEqual({ status: "aborted", details: "timeout" });
+
+		await new Promise((r) => setTimeout(r, 40));
+		keepalive.disarm();
+		expect(attempts).toBeGreaterThanOrEqual(2);
+		expect(statuses.some((s) => s.status === "sent")).toBe(true);
+	});
+
+	test("stops retrying after maxFailureRetries consecutive errors and never reschedules after explicit disarm", async () => {
+		let calls = 0;
+		const provider: LLMProvider = {
+			type: "openai",
+			model: "test-model",
+			complete: async function* () {},
+			completeSync: async () => {
+				calls++;
+				throw new Error("429 upstream");
+			},
+			healthCheck: async () => false,
+			listModels: async () => [],
+		};
+
+		const keepalive = new PromptCacheKeepalive({
+			getProvider: () => provider,
+			getModel: () => "z-ai/glm-5.3:free",
+			getSystemPrompt: () => "sys".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "u1" },
+				{ type: "assistant", content: "a1" },
+			],
+			isBusy: () => false,
+			minPromptChars: 0,
+			intervalMs: 8,
+			maxFailureRetries: 2,
+		});
+
+		await keepalive.executePing();
+		await new Promise((r) => setTimeout(r, 45));
+		// 1 initial attempt + 1 retry (consecutiveFailures reaches maxFailureRetries = 2 and halts)
+		expect(calls).toBe(2);
+		keepalive.disarm();
+
+		let inFlightAborted = false;
+		const hangingProvider: LLMProvider = {
+			type: "openai",
+			model: "test-model",
+			complete: async function* () {},
+			completeSync: async (req: CompletionRequest) =>
+				await new Promise<string>((_resolve, reject) => {
+					req.signal?.addEventListener("abort", () => {
+						inFlightAborted = true;
+						const e = new Error("Aborted");
+						e.name = "AbortError";
+						reject(e);
+					});
+				}),
+			healthCheck: async () => true,
+			listModels: async () => [],
+		};
+		let callsAfterDisarm = 0;
+		const countedProvider: LLMProvider = {
+			...hangingProvider,
+			completeSync: async (req) => {
+				callsAfterDisarm++;
+				return hangingProvider.completeSync!(req);
+			},
+		};
+		const KA2 = new PromptCacheKeepalive({
+			getProvider: () => countedProvider,
+			getModel: () => "glm-5.3",
+			getSystemPrompt: () => "sys".repeat(100),
+			getTools: () => [],
+			getMessages: () => [
+				{ type: "user", content: "u1" },
+				{ type: "assistant", content: "a1" },
+			],
+			isBusy: () => false,
+			minPromptChars: 0,
+			intervalMs: 10,
+			timeoutMs: 500,
+			maxFailureRetries: 3,
+		});
+		const p = KA2.executePing();
+		await new Promise((r) => setTimeout(r, 5));
+		KA2.disarm();
+		expect(await p).toBe(false);
+		expect(inFlightAborted).toBe(true);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(callsAfterDisarm).toBe(1);
 	});
 });

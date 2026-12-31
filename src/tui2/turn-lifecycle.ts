@@ -6,7 +6,7 @@ import type { TurnState } from "../interactive-core/turn-state.ts";
 import { clearTurnAuthorityGate } from "../permission/mode.ts";
 import { modelSupportsVision } from "../provider/vision.ts";
 import type { LoraPendingTurn, TurnClosedFacts } from "./engine-event-bridge.ts";
-import { buildTurnSummary } from "./turn-summary.ts";
+import { buildTurnSummary, turnSummaryLabel } from "./turn-summary.ts";
 import type { TurnSummary } from "./view.ts";
 
 export interface PreparedTurnSubmission {
@@ -71,6 +71,7 @@ export interface FinalizeTurnDeps {
 	getSessionId: () => string;
 	turnState: Pick<TurnState, "apply">;
 	drainQueued: () => boolean;
+	drainPendingSystem?: (opts: { abortedOrFailed: boolean }) => boolean;
 	getQueuedLength: () => number;
 	dispatchContinuation: () => void;
 	armCacheKeepalive: () => void;
@@ -88,18 +89,18 @@ export function finalizeTurn(deps: FinalizeTurnDeps): void {
 	const now = deps.now ?? Date.now;
 	deps.setBusy(false);
 	const closed = deps.getTurnClosed();
-	deps.setTurnSummary(
-		buildTurnSummary({
-			outcome: closed?.outcome,
-			errored: deps.getTurnErrored(),
-			closed: closed !== null,
-			elapsedMs: now() - deps.getTurnStartMs(),
-			tokens:
-				closed && (closed.input > 0 || closed.output > 0)
-					? { input: closed.input, output: closed.output }
-					: undefined,
-		}),
-	);
+	const errored = deps.getTurnErrored();
+	const summary = buildTurnSummary({
+		outcome: closed?.outcome,
+		errored,
+		closed: closed !== null,
+		elapsedMs: now() - deps.getTurnStartMs(),
+		tokens:
+			closed && (closed.input > 0 || closed.output > 0)
+				? { input: closed.input, output: closed.output }
+				: undefined,
+	});
+	deps.setTurnSummary(summary);
 	deps.setTurnClosed(null);
 	deps.setTurnErrored(false);
 
@@ -123,6 +124,11 @@ export function finalizeTurn(deps: FinalizeTurnDeps): void {
 	(deps.clearAuthorityGate ?? clearTurnAuthorityGate)();
 	deps.turnState.apply({ type: "finish" });
 	deps.drainQueued();
+	if (!deps.isBusy() && deps.getQueuedLength() === 0) {
+		const abortedOrFailed =
+			turnSummaryLabel(closed?.outcome, errored, closed !== null).tone === "error";
+		deps.drainPendingSystem?.({ abortedOrFailed });
+	}
 	if (!deps.isBusy() && deps.getQueuedLength() === 0) {
 		deps.dispatchContinuation();
 		deps.armCacheKeepalive();

@@ -143,4 +143,71 @@ describe("finalizeTurn", () => {
 		expect(keepaliveArms).toBe(1);
 		expect(renders).toBe(1);
 	});
+
+	test("routes undrained pending system notices cleanly on normal vs aborted turn end without double-keepalive", () => {
+		const calls: Array<{ abortedOrFailed: boolean }> = [];
+		let busy = true;
+		let keepaliveArms = 0;
+
+		finalizeTurn({
+			setBusy: (v) => {
+				busy = v;
+			},
+			isBusy: () => busy,
+			getTurnStartMs: () => 1000,
+			getTurnClosed: () => ({ outcome: "VERIFIED", input: 10, output: 5 }),
+			setTurnClosed: () => {},
+			getTurnErrored: () => false,
+			setTurnErrored: () => {},
+			setTurnSummary: () => {},
+			getLoraPending: () => null,
+			setLoraPending: () => {},
+			getSessionId: () => "sess-1",
+			turnState: { apply: () => 0 },
+			drainQueued: () => false,
+			drainPendingSystem: (opts) => {
+				calls.push(opts);
+				busy = true;
+				return true;
+			},
+			getQueuedLength: () => 0,
+			dispatchContinuation: () => {},
+			armCacheKeepalive: () => {
+				keepaliveArms += 1;
+			},
+			requestRender: () => {},
+		});
+		expect(calls).toEqual([{ abortedOrFailed: false }]);
+		// Starting a follow-up internalSystem turn must not prematurely arm idle keepalive.
+		expect(keepaliveArms).toBe(0);
+
+		const abortedCalls: Array<{ abortedOrFailed: boolean }> = [];
+		busy = true;
+		finalizeTurn({
+			setBusy: (v) => {
+				busy = v;
+			},
+			isBusy: () => busy,
+			getTurnStartMs: () => 1000,
+			getTurnClosed: () => null,
+			setTurnClosed: () => {},
+			getTurnErrored: () => false,
+			setTurnErrored: () => {},
+			setTurnSummary: () => {},
+			getLoraPending: () => null,
+			setLoraPending: () => {},
+			getSessionId: () => "sess-1",
+			turnState: { apply: () => 0 },
+			drainQueued: () => false,
+			drainPendingSystem: (opts) => {
+				abortedCalls.push(opts);
+				return false;
+			},
+			getQueuedLength: () => 0,
+			dispatchContinuation: () => {},
+			armCacheKeepalive: () => {},
+			requestRender: () => {},
+		});
+		expect(abortedCalls).toEqual([{ abortedOrFailed: true }]);
+	});
 });

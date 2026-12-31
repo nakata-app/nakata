@@ -495,7 +495,6 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 	const markActivity = (): void => {
 		lastActivity = Date.now();
 		recapFired = false;
-		if (!busy) cacheKeepalive?.disarm();
 	};
 	let wireAgents: WireAgent[] = [];
 	let wireDockOpen = false;
@@ -1625,6 +1624,25 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		return busy;
 	};
 
+	const drainPendingSystem = ({ abortedOrFailed }: { abortedOrFailed: boolean }): boolean => {
+		if (pendingSystemRef.current.length === 0 || busy) return busy;
+		if (abortedOrFailed || turnAcRef.current?.signal.aborted) {
+			for (const notice of pendingSystemRef.current.splice(0)) {
+				if (notice.trim()) {
+					appendMessage(runTurnDeps.sessionRef.current, { type: "system", content: notice });
+				}
+			}
+			return busy;
+		}
+		while (pendingSystemRef.current.length > 0 && !busy) {
+			const next = pendingSystemRef.current.shift();
+			if (next?.trim()) {
+				submit(next, undefined, true);
+			}
+		}
+		return busy;
+	};
+
 	const submit = (
 		text: string,
 		effortOverride?: "low" | "medium" | "high" | "xhigh" | "max" | "ultracode",
@@ -1661,7 +1679,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		const liveSlash = /^\/\S/.test(text);
 		if (busy && internalSystem) {
 			pendingSystemRef.current.push(text);
-			appendMessage(runTurnDeps.sessionRef.current, { type: "system", content: text });
+			// Engine drains pendingSystemRef and persists once via context_message in exact wire order;
+			// writing to disk here too created duplicate out-of-order system entries that broke the KV prefix.
 			turnState.apply({ type: "system", content: text.slice(0, 120_000), isError: false });
 			steeringAcRef.current.abort();
 			requestRender();
@@ -1886,6 +1905,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		toolOverlayCtl.clearBatch();
 		clearTodosIfAllDone();
 		turnState.unpinCompletedPlan();
+		cacheKeepalive?.disarm();
 		busy = true;
 		turnStartMs = Date.now();
 		turnState.apply(internalSystem
@@ -1923,6 +1943,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 				getSessionId: () => runTurnDeps.sessionRef.current.id,
 				turnState,
 				drainQueued,
+				drainPendingSystem,
 				getQueuedLength: () => queued.length,
 				dispatchContinuation: () => loopCtl.dispatchContinuation(),
 				armCacheKeepalive: () => cacheKeepalive?.arm(),
