@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import type { VoiceConfig } from "./config.ts";
 import { VOICE_STT_SCRIPT } from "./scripts.ts";
 
@@ -21,14 +22,18 @@ function transcribeLocal(
 		});
 		let stdout = "";
 		let stderr = "";
+		const outDec = new StringDecoder("utf8");
+		const errDec = new StringDecoder("utf8");
 		child.stdout.on("data", (d: Buffer) => {
-			stdout += d.toString();
+			stdout += outDec.write(d);
 		});
 		child.stderr.on("data", (d: Buffer) => {
-			stderr += d.toString();
+			stderr += errDec.write(d);
 		});
 		child.on("error", reject);
 		child.on("exit", (code) => {
+			stdout += outDec.end();
+			stderr += errDec.end();
 			if (code === 0) {
 				resolve(stdout.trim());
 			} else {
