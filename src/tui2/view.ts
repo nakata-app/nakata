@@ -14,7 +14,7 @@ import { clampSelectionRows, highlightSelection } from "./mouse-selection.ts";
 import { catMascotEnabled } from "./shared/mascot-mode.ts";
 import { paint, paintBold, RESET } from "./shared/paint.ts";
 import { humanArgHint } from "./shared/reducer.ts";
-import { colorToAnsi } from "./shared/theme.ts";
+import { colorToAnsi, type Theme } from "./shared/theme.ts";
 import { wrapLine } from "./shared/wrap-line.ts";
 import { sparkleLines } from "./sparkle.ts";
 import { sliceTranscriptLines } from "./transcript-layout.ts";
@@ -208,6 +208,39 @@ export { humanArgHint };
 
 // Foreground sampled from the reference terminal screenshot, 2026-09-13.
 const WELCOME_SPARKLE = [147, 155, 142] as const;
+
+const scratchSimpleAssistantRow: TranscriptRow = {
+	id: "",
+	revision: 0,
+	kind: "assistant",
+	content: "",
+	status: "complete",
+};
+
+function measureAssistantRowHeightWithTimestamp(
+	row: TranscriptRow,
+	width: number,
+	theme: Theme,
+	timestampStage: number,
+): number | undefined {
+	if (
+		width < 1 ||
+		row.kind !== "assistant" ||
+		row.status !== "complete" ||
+		theme.presentation === "studio" ||
+		theme.presentation === "zen" ||
+		theme.presentation === "ledger"
+	) {
+		return undefined;
+	}
+	if (row.createdAt === undefined && timestampStage < 1) {
+		return measureSimpleAssistantRowHeight(row, width, theme, 0);
+	}
+	scratchSimpleAssistantRow.content = row.content;
+	const bodyHeight = measureSimpleAssistantRowHeight(scratchSimpleAssistantRow, width, theme, 0);
+	if (bodyHeight === undefined) return undefined;
+	return bodyHeight + (row.createdAt !== undefined ? 1 : 0);
+}
 
 /** Compose the full frame: transcript + queued + input + status. */
 let toolHoverBlockByScreenRow: number[] = [];
@@ -626,13 +659,18 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		? transcriptRows.filter(row => row.id !== state.pinnedPlan?.id)
 		: transcriptRows;
 	view.transcriptCache?.beginFrame(sourceRows, width, theme, state.timestampStage);
-	const directLayout = view.onLayout && !welcomeShown && sourceRows.length > 0
-		? view.transcriptCache?.layoutSimpleRows(
-			sourceRows, width, theme, state.timestampStage ?? 0, measureSimpleAssistantRowHeight,
+	const resolvedLayout = view.onLayout && !welcomeShown && sourceRows.length > 0 && view.transcriptCache
+		? view.transcriptCache.layoutTranscriptRows(
+			sourceRows,
+			Boolean(state.toolCollapseExplicit),
+			(rows) => buildActivityStream(rows, { toolCollapseExplicit: state.toolCollapseExplicit }),
+			measureAssistantRowHeightWithTimestamp,
+			state.animationTimeMs ?? 0,
 		)
 		: undefined;
-	const displayRows = directLayout ? sourceRows as TranscriptRow[] :
-		buildActivityStream(sourceRows, { toolCollapseExplicit: state.toolCollapseExplicit });
+	const displayRows = resolvedLayout
+		? (resolvedLayout.displayRows as TranscriptRow[])
+		: buildActivityStream(sourceRows, { toolCollapseExplicit: state.toolCollapseExplicit });
 	let fastLayout: {
 		fullTranscriptLines: number;
 		reportedMax: number;
@@ -643,15 +681,12 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		hiddenAfter: number;
 	} | undefined;
 	if (view.onLayout && !welcomeShown && displayRows.length > 0) {
-		const cachedLayout = directLayout ??
-			(sourceRows !== displayRows ? view.transcriptCache?.layoutSimpleRows(
-				displayRows, width, theme, state.timestampStage ?? 0, measureSimpleAssistantRowHeight,
-			) : undefined);
-		let rowStarts = cachedLayout?.starts;
-		let rowHeights = cachedLayout?.heights;
-		const geometryIds = cachedLayout?.ids;
-		let totalRowLines = cachedLayout?.total ?? 0;
-		let supported = cachedLayout !== undefined;
+		let rowStarts = resolvedLayout?.starts;
+		let rowHeights = resolvedLayout?.heights;
+		const geometryIds = resolvedLayout?.ids;
+		let totalRowLines = resolvedLayout?.total ?? 0;
+		const layoutTrailingSpacerCount = resolvedLayout?.trailingSpacerCount ?? 0;
+		let supported = resolvedLayout !== undefined;
 
 		if (!view.transcriptCache) {
 			rowStarts = new Uint32Array(displayRows.length);
@@ -668,7 +703,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		}
 		if (supported && rowStarts && rowHeights) {
 			const prefixLines = welcomeTopSpacerLines.length + welcomeLines.length + welcomeBottomSpacerLines.length;
-			const fullTranscriptLines = prefixLines + totalRowLines;
+			const fullTranscriptLines = prefixLines + totalRowLines + layoutTrailingSpacerCount;
 			const reportedMax = Math.max(0, fullTranscriptLines - (transcriptHeight - 1));
 			let geometry: { id: string; start: number; height: number }[] | undefined;
 			const getGeometry = () => {
@@ -722,16 +757,20 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 				const to = Math.min(rowHeight, windowEnd - rowStart);
 				if (to <= from) continue;
 				const row = displayRows[index]!;
-				const lines = view.transcriptCache
+				let lines = view.transcriptCache
 					? view.transcriptCache.render(row, state.animationTimeMs)
 					: renderTranscriptRow(row, width, theme, state.timestampStage, state.animationTimeMs, hoveredOutputRow);
+				if (resolvedLayout?.sectionSpacers[index]) {
+					lines = ["", ...lines];
+				}
 				const visible = lines.slice(from, to);
 				transcriptChunks.push(visible);
 				if (row.kind === "assistant") assistantSources.set(visible, row.content);
-				transcriptChunkIsTool.push(false);
-				transcriptChunkGroupSize.push(0);
+				transcriptChunkIsTool.push(row.kind === "tool");
+				transcriptChunkGroupSize.push(row.group?.length ?? 0);
 				transcriptLineCount += visible.length;
 			}
+			trailingSpacerCount = layoutTrailingSpacerCount;
 			fastLayout = {
 				fullTranscriptLines,
 				reportedMax,
@@ -739,7 +778,7 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 				budget,
 				windowStart,
 				hiddenBefore: Math.max(0, windowStart - prefixLines),
-				hiddenAfter: Math.max(0, fullTranscriptLines - windowEnd),
+				hiddenAfter: Math.max(0, prefixLines + totalRowLines - windowEnd),
 			};
 			transcriptRowsLeft = 0;
 		}
@@ -909,8 +948,9 @@ export function renderView(state: ViewState, view: Viewport): string[] {
 		}
 		const source = assistantSources.get(orderedChunks[chunkIndex]!);
 		if (source) view.onAssistantLine?.(topPad + i + 1, source);
-		const rowIndex = toolRowCount - 1 - (chunkIndex - 3);
-		if (chunkIndex < 3 || rowIndex < 0 || !transcriptChunkIsTool[rowIndex]) {
+		const chunkOffset = fastLayout ? 4 : 3;
+		const rowIndex = toolRowCount - 1 - (chunkIndex - chunkOffset);
+		if (chunkIndex < chunkOffset || rowIndex < 0 || !transcriptChunkIsTool[rowIndex]) {
 			blockOfClipped.push(-1);
 			continue;
 		}

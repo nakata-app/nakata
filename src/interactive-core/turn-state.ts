@@ -312,6 +312,9 @@ export function createTurnState(options: {
 		};
 	}
 
+	const rowByteSizes = new Map<TranscriptRow, number>();
+	let cachedTranscriptBytes = 0;
+
 	function rowBytes(row: TranscriptRow): number {
 		let bytes =
 			liveAssistant?.row === row
@@ -319,12 +322,14 @@ export function createTurnState(options: {
 				: liveThinking?.row === row
 					? liveThinking.buffer.byteLength
 					: Buffer.byteLength(row.content, "utf8");
-		for (const value of [row.name, row.preview, row.diff]) {
-			if (value) bytes += Buffer.byteLength(value, "utf8");
-		}
-		for (const item of row.planItems ?? []) {
-			bytes += Buffer.byteLength(item.text, "utf8");
-			bytes += Buffer.byteLength(item.status, "utf8");
+		if (row.name) bytes += Buffer.byteLength(row.name, "utf8");
+		if (row.preview) bytes += Buffer.byteLength(row.preview, "utf8");
+		if (row.diff) bytes += Buffer.byteLength(row.diff, "utf8");
+		if (row.planItems) {
+			for (const item of row.planItems) {
+				bytes += Buffer.byteLength(item.text, "utf8");
+				bytes += Buffer.byteLength(item.status, "utf8");
+			}
 		}
 		if (row.attachments?.length) {
 			bytes += Buffer.byteLength(JSON.stringify(row.attachments), "utf8");
@@ -332,8 +337,28 @@ export function createTurnState(options: {
 		return bytes;
 	}
 
+	function updateRowBytes(row: TranscriptRow): void {
+		const next = rowBytes(row);
+		const prev = rowByteSizes.get(row);
+		if (prev === undefined) {
+			cachedTranscriptBytes += next;
+			rowByteSizes.set(row, next);
+		} else if (next !== prev) {
+			cachedTranscriptBytes += next - prev;
+			rowByteSizes.set(row, next);
+		}
+	}
+
+	function removeRowBytes(row: TranscriptRow): void {
+		const prev = rowByteSizes.get(row);
+		if (prev !== undefined) {
+			cachedTranscriptBytes -= prev;
+			rowByteSizes.delete(row);
+		}
+	}
+
 	function transcriptBytes(): number {
-		return rows.reduce((total, row) => total + rowBytes(row), 0);
+		return cachedTranscriptBytes;
 	}
 
 	function appendLiveTail(buffer: BoundedStreamBuffer, content: string): void {
@@ -365,6 +390,7 @@ export function createTurnState(options: {
 		) {
 			if (rows[0]?.status === "live") break;
 			const removed = rows.shift()!;
+			removeRowBytes(removed);
 			hiddenRows += 1;
 			// Retire (do not destroy) so manual scroll / showAll can reach it again.
 			retiredRows.push(removed);
@@ -377,10 +403,12 @@ export function createTurnState(options: {
 
 	function sealAssistant() {
 		if (!liveAssistant) return;
-		liveAssistant.row.content = liveAssistant.buffer.finish();
-		liveAssistant.row.status = "complete";
-		liveAssistant.row.revision += 1;
+		const row = liveAssistant.row;
+		row.content = liveAssistant.buffer.finish();
+		row.status = "complete";
+		row.revision += 1;
 		liveAssistant = undefined;
+		updateRowBytes(row);
 	}
 
 	// A turn whose last CONTENT row is provider reasoning and which produced no
@@ -426,14 +454,16 @@ export function createTurnState(options: {
 
 	function sealThinking() {
 		if (!liveThinking) return;
-		liveThinking.row.content = liveThinking.buffer.finish();
-		liveThinking.row.status = "complete";
-		liveThinking.row.durationMs = Math.max(
+		const row = liveThinking.row;
+		row.content = liveThinking.buffer.finish();
+		row.status = "complete";
+		row.durationMs = Math.max(
 			0,
 			(options.now ?? Date.now)() - liveThinking.startedAt,
 		);
-		liveThinking.row.revision += 1;
+		row.revision += 1;
 		liveThinking = undefined;
+		updateRowBytes(row);
 	}
 
 	function appendThinking(content: string, createdAt?: number) {
@@ -463,6 +493,7 @@ export function createTurnState(options: {
 		}
 		appendLiveTail(liveThinking.buffer, content);
 		liveThinking.row.revision += 1;
+		updateRowBytes(liveThinking.row);
 		trimRows();
 	}
 
@@ -478,6 +509,7 @@ export function createTurnState(options: {
 				createdAt: createdAt ?? (options.now ?? Date.now)(),
 			};
 			rows.push(row);
+			rowByteSizes.set(row, 0);
 			liveAssistant = {
 				row,
 				buffer: new BoundedStreamBuffer({
@@ -489,6 +521,7 @@ export function createTurnState(options: {
 		}
 		appendLiveTail(liveAssistant.buffer, content);
 		liveAssistant.row.revision += 1;
+		updateRowBytes(liveAssistant.row);
 		trimRows();
 	}
 
@@ -502,7 +535,7 @@ export function createTurnState(options: {
 		// A notification is not an assistant message boundary, even when it
 		// reports an error that the ongoing run can recover from.
 		suspendAssistant();
-		rows.push({
+		const row: TranscriptRow = {
 			id: `system-${nextRowId++}`,
 			revision: 0,
 			kind: "system",
@@ -510,7 +543,9 @@ export function createTurnState(options: {
 			status: isError ? "error" : "complete",
 			createdAt: createdAt ?? (options.now ?? Date.now)(),
 			...(dismissOnEsc ? { dismissOnEsc: true } : {}),
-		});
+		};
+		rows.push(row);
+		updateRowBytes(row);
 		trimRows();
 	}
 
@@ -522,7 +557,7 @@ export function createTurnState(options: {
 	) {
 		sealThinking();
 		sealAssistant();
-		rows.push({
+		const row: TranscriptRow = {
 			id: `user-${nextRowId++}`,
 			revision: 0,
 			kind: "user",
@@ -531,7 +566,9 @@ export function createTurnState(options: {
 			createdAt: createdAt ?? (options.now ?? Date.now)(),
 			...(attachments?.length ? { attachments: attachments.map((item) => ({ ...item })) } : {}),
 			...(steered ? { steered: true } : {}),
-		});
+		};
+		rows.push(row);
+		updateRowBytes(row);
 		trimRows();
 	}
 
@@ -595,6 +632,7 @@ export function createTurnState(options: {
 						existing.planItems = event.planItems;
 						if (event.planItems) pinnedPlan = event.planItems.length ? existing : undefined;
 						existing.revision += 1;
+						updateRowBytes(existing);
 						recordToolDiff(event.id, event.diff);
 						changed = true;
 						break;
@@ -625,6 +663,7 @@ export function createTurnState(options: {
 							pinnedPlan = event.planItems.length ? planCard : undefined;
 							planCard.status = "live";
 							planCard.revision += 1;
+							updateRowBytes(planCard);
 							// Register the refresh id so the follow-up tool_finish seals
 							// the card (complete) instead of leaving it live forever —
 							// a permanently-live row also blocks transcript eviction.
@@ -659,6 +698,7 @@ export function createTurnState(options: {
 					toolRows.set(event.id, row);
 					if (event.planItems) pinnedPlan = event.planItems.length ? row : undefined;
 					recordToolDiff(event.id, event.diff);
+					updateRowBytes(row);
 					trimRows();
 					changed = true;
 					break;
@@ -669,6 +709,7 @@ export function createTurnState(options: {
 					row.content = event.content;
 					row.status = event.isError ? "error" : "complete";
 					row.revision += 1;
+					updateRowBytes(row);
 					trimRows();
 					changed = true;
 					break;
@@ -694,6 +735,7 @@ export function createTurnState(options: {
 						row.content = next;
 					}
 					row.revision += 1;
+					updateRowBytes(row);
 					changed = true;
 					break;
 				}
@@ -707,6 +749,7 @@ export function createTurnState(options: {
 					if (existing) {
 						existing.content = event.message;
 						existing.revision += 1;
+						updateRowBytes(existing);
 						changed = true;
 						break;
 					}
@@ -716,7 +759,7 @@ export function createTurnState(options: {
 					// resumes into the same logical assistant row instead of
 					// opening a new paragraph below the card.
 					suspendAssistant();
-					rows.push({
+					const row: TranscriptRow = {
 						id: event.id ?? `activity-${nextRowId++}`,
 						revision: 0,
 						kind: "activity",
@@ -725,7 +768,9 @@ export function createTurnState(options: {
 						createdAt: event.createdAt ?? (options.now ?? Date.now)(),
 						...(event.phase ? { phase: event.phase } : {}),
 						...(event.importance ? { importance: event.importance } : {}),
-					});
+					};
+					rows.push(row);
+					updateRowBytes(row);
 					trimRows();
 					changed = true;
 					break;
@@ -762,6 +807,8 @@ export function createTurnState(options: {
 			rows.length = 0;
 			retiredRows.length = 0;
 			toolRows.clear();
+			rowByteSizes.clear();
+			cachedTranscriptBytes = 0;
 			if (!clearOptions?.preserveSessionDiff) pinnedPlan = undefined;
 			if (!clearOptions?.preserveSessionDiff) toolDiffCounts.clear();
 			liveAssistant = undefined;
@@ -816,7 +863,8 @@ export function createTurnState(options: {
 				prev &&
 				prev.kind === "user"
 			) {
-				rows.splice(rows.length - 2, 2);
+				const removed = rows.splice(rows.length - 2, 2);
+				for (const r of removed) removeRowBytes(r);
 				version += 1;
 			}
 			return version;
@@ -825,7 +873,10 @@ export function createTurnState(options: {
 			const before = rows.length;
 			for (let i = rows.length - 1; i >= 0; i--) {
 				const row = rows[i]!;
-				if (row.kind === "system" && row.content.startsWith(prefix)) rows.splice(i, 1);
+				if (row.kind === "system" && row.content.startsWith(prefix)) {
+					rows.splice(i, 1);
+					removeRowBytes(row);
+				}
 			}
 			if (rows.length !== before) version += 1;
 			return version;
