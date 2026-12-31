@@ -45,6 +45,33 @@ export function transcriptRoleLabel(role) {
 	return String(role || "LINE").toUpperCase();
 }
 
+const PIN_SVG_HTML =
+	'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 6 3.5 3.5H6.5L10 10z"/><path d="M12 13.5V20"/></svg>';
+const MORE_SVG_HTML =
+	'<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5.5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="18.5" r="1.6"/></svg>';
+
+let cachedSvgDoc = null;
+let pinSvgTemplate = null;
+let moreSvgTemplate = null;
+
+function appendSvgTemplate(target, which) {
+	if (cachedSvgDoc !== document) {
+		cachedSvgDoc = document;
+		const pinHost = document.createElement("span");
+		pinHost.innerHTML = PIN_SVG_HTML;
+		pinSvgTemplate = pinHost.firstChild;
+		const moreHost = document.createElement("span");
+		moreHost.innerHTML = MORE_SVG_HTML;
+		moreSvgTemplate = moreHost.firstChild;
+	}
+	const tpl = which === "pin" ? pinSvgTemplate : moreSvgTemplate;
+	if (tpl && typeof tpl.cloneNode === "function") {
+		target.append(tpl.cloneNode(true));
+	} else {
+		target.innerHTML = which === "pin" ? PIN_SVG_HTML : MORE_SVG_HTML;
+	}
+}
+
 /**
  * Wire the persisted sessions sidebar, context menus, bulk actions, and search.
  */
@@ -87,8 +114,11 @@ export function setupSessionsPanel(deps) {
 	let sessionSearchPending = false;
 	let sessionSelectMode = false;
 	const selectedSessions = new Set();
+	let selectedVersion = 0;
 	let bulkDeleteArmed = false;
 	let sessionMenu = null;
+	const sessionRowCache = new Map();
+	let lastRenderSig = null;
 	let pinnedSessions = (() => {
 		try {
 			const value = JSON.parse(prefs.get("pinned", "[]"));
@@ -227,11 +257,12 @@ export function setupSessionsPanel(deps) {
 	function setSessionSelectMode(on) {
 		sessionSelectMode = on;
 		selectedSessions.clear();
+		selectedVersion++;
 		bulkDeleteArmed = false;
 		renderSessions();
 	}
 
-	function renderSessionBulk() {
+	function renderSessionBulk(visibleCount = null) {
 		const toggle = document.querySelector("#session-select-toggle");
 		const count = document.querySelector("#session-bulk-count");
 		const actions = document.querySelector("#session-bulk-actions");
@@ -250,15 +281,47 @@ export function setupSessionsPanel(deps) {
 		if (n === 0) bulkDeleteArmed = false;
 		del.textContent = bulkDeleteArmed ? i18n("Delete {n}?", { n }) : i18n("Delete");
 		del.classList.toggle("armed", bulkDeleteArmed);
-		const visible = sessions.filter((x) => !x.archivedAt).length;
+		let visible = visibleCount;
+		if (visible === null) {
+			visible = 0;
+			for (const x of sessions) if (!x.archivedAt) visible++;
+		}
 		all.textContent = n > 0 && n >= visible ? i18n("None") : i18n("All");
 	}
 
-	function sessionButton(session, activeId = null) {
+	function sessionButton(session, ctx) {
+		const { activeId, signature, botSessions, botColors, pinnedSet, now } = ctx;
+		const isActive = Boolean(activeId && session.id === activeId);
+		const isPinned = pinnedSet.has(session.id);
+		const isSelected = sessionSelectMode && selectedSessions.has(session.id);
+		const botName = botSessions[session.id] ?? "";
+		const botColor = botName ? (botColors.get(botName) ?? "") : "";
+		const mtimeMs = session.mtimeMs ?? 0;
+		const cached = sessionRowCache.get(session.id);
+		const rel =
+			cached && cached.mtimeMs === mtimeMs && (cached.minuteBucket === ctx.minuteBucket || ctx.now - mtimeMs >= 7 * 86_400_000) && cached.lang === ctx.lang
+				? cached.rel
+				: relativeTime(mtimeMs, now);
+
+		if (
+			cached &&
+			cached.session === session &&
+			cached.isActive === isActive &&
+			cached.signature === signature &&
+			cached.botName === botName &&
+			cached.botColor === botColor &&
+			cached.isPinned === isPinned &&
+			cached.selectMode === sessionSelectMode &&
+			cached.isSelected === isSelected &&
+			cached.rel === rel
+		) {
+			return cached.button;
+		}
+
 		const button = document.createElement("button");
 		button.type = "button";
 		button.className = "thread session-thread";
-		if (activeId && session.id === activeId) {
+		if (isActive) {
 			button.classList.add("active");
 			button.setAttribute("aria-current", "true");
 		}
@@ -266,23 +329,19 @@ export function setupSessionsPanel(deps) {
 		const name = document.createElement("span");
 		name.className = "session-snippet";
 		name.textContent = capitalizeFirst(readableTitle(session.firstUserLine) || "(untitled)");
-		const botName = getBotSessionMap()[session.id];
 		if (botName) {
 			const dot = document.createElement("span");
 			dot.className = "session-bot-dot";
 			dot.title = botName;
-			const color = getBotCache().find((b) => b.name === botName)?.color;
-			if (color) dot.style.setProperty("--bot-color", color);
+			if (botColor) dot.style.setProperty("--bot-color", botColor);
 			name.prepend(dot);
 		}
 		const meta = document.createElement("span");
 		meta.className = "session-meta";
-		meta.textContent = document.documentElement.classList.contains("ui-signature")
-			? `${relativeTime(session.mtimeMs ?? 0)}`
-			: `${relativeTime(session.mtimeMs ?? 0)} · ${session.id.slice(0, 8)}`;
+		meta.textContent = signature ? rel : `${rel} · ${session.id.slice(0, 8)}`;
 		button.append(i, name, meta);
 		button.title = session.firstUserLine || session.id;
-		button.draggable = true;
+		button.draggable = !sessionSelectMode;
 		button.addEventListener("dragstart", (event) => {
 			event.dataTransfer.setData("text/plain", session.id);
 			event.dataTransfer.effectAllowed = "move";
@@ -293,8 +352,10 @@ export function setupSessionsPanel(deps) {
 			if (sessionSelectMode) {
 				if (selectedSessions.has(session.id)) selectedSessions.delete(session.id);
 				else selectedSessions.add(session.id);
-				button.classList.toggle("selected", selectedSessions.has(session.id));
-				button.setAttribute("aria-checked", String(selectedSessions.has(session.id)));
+				selectedVersion++;
+				const nowSelected = selectedSessions.has(session.id);
+				button.classList.toggle("selected", nowSelected);
+				button.setAttribute("aria-checked", String(nowSelected));
 				renderSessionBulk();
 				return;
 			}
@@ -315,9 +376,8 @@ export function setupSessionsPanel(deps) {
 		if (sessionSelectMode) {
 			button.classList.add("selecting");
 			button.setAttribute("role", "checkbox");
-			button.setAttribute("aria-checked", String(selectedSessions.has(session.id)));
-			button.classList.toggle("selected", selectedSessions.has(session.id));
-			button.draggable = false;
+			button.setAttribute("aria-checked", String(isSelected));
+			button.classList.toggle("selected", isSelected);
 			const check = document.createElement("span");
 			check.className = "session-check";
 			check.setAttribute("aria-hidden", "true");
@@ -330,10 +390,9 @@ export function setupSessionsPanel(deps) {
 		const pin = document.createElement("button");
 		pin.type = "button";
 		pin.className = "session-pin";
-		pin.innerHTML =
-			'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 6 3.5 3.5H6.5L10 10z"/><path d="M12 13.5V20"/></svg>';
-		pin.classList.toggle("active", pinnedSessions.includes(session.id));
-		pin.setAttribute("aria-label", pinnedSessions.includes(session.id) ? "Unpin session" : "Pin session");
+		appendSvgTemplate(pin, "pin");
+		pin.classList.toggle("active", isPinned);
+		pin.setAttribute("aria-label", isPinned ? "Unpin session" : "Pin session");
 		pin.addEventListener("click", (event) => {
 			event.stopPropagation();
 			togglePin(session.id);
@@ -379,18 +438,32 @@ export function setupSessionsPanel(deps) {
 		more.type = "button";
 		more.className = "session-more";
 		more.setAttribute("aria-label", "Session actions");
-		more.innerHTML =
-			'<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5.5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="18.5" r="1.6"/></svg>';
+		appendSvgTemplate(more, "more");
 		more.addEventListener("click", (event) => {
 			event.stopPropagation();
 			openSessionMenu(more, [
-				{ label: pinnedSessions.includes(session.id) ? i18n("Unpin") : i18n("Pin"), run: () => pin.click() },
+				{ label: isPinned ? i18n("Unpin") : i18n("Pin"), run: () => pin.click() },
 				{ label: i18n("Show transcript"), run: () => expand.click() },
 				{ label: isArchived ? i18n("Restore") : i18n("Archive"), run: () => archive.click() },
 				{ label: i18n("Delete"), danger: true, run: () => del.click() },
 			]);
 		});
 		button.append(more);
+		sessionRowCache.set(session.id, {
+			button,
+			session,
+			mtimeMs,
+			minuteBucket: ctx.minuteBucket,
+			lang: ctx.lang,
+			isActive,
+			signature,
+			botName,
+			botColor,
+			isPinned,
+			selectMode: sessionSelectMode,
+			isSelected,
+			rel,
+		});
 		return button;
 	}
 
@@ -433,16 +506,63 @@ export function setupSessionsPanel(deps) {
 		const activeId = signature
 			? runnerById(activeThreadId)?.sessionId ?? threads.tabs.find((tab) => tab.id === activeThreadId)?.sessionId ?? null
 			: null;
-		const groups = (signature ? groupSignatureSessions : groupSessions)(sessions.filter((session) => !session.archivedAt && sessionMatches(session)), {
-			now: Date.now(),
+		const now = Date.now();
+		const minuteBucket = Math.floor(now / 60_000);
+		const lang = document.documentElement.lang || "";
+		const botSessions = getBotSessionMap() || {};
+		const botCache = getBotCache() || [];
+		const container = sessionGroups;
+
+		// Fast path: if all visual inputs and container children are unchanged, skip full rebuild
+		if (
+			lastRenderSig &&
+			lastRenderSig.sessions === sessions &&
+			lastRenderSig.activeId === activeId &&
+			lastRenderSig.signature === signature &&
+			lastRenderSig.botSessions === botSessions &&
+			lastRenderSig.botCache === botCache &&
+			lastRenderSig.pinnedSessions === pinnedSessions &&
+			lastRenderSig.sessionFilter === sessionFilter &&
+			lastRenderSig.sessionContentHits === sessionContentHits &&
+			lastRenderSig.sessionSearchPending === sessionSearchPending &&
+			lastRenderSig.sessionSelectMode === sessionSelectMode &&
+			lastRenderSig.selectedVersion === selectedVersion &&
+			lastRenderSig.minuteBucket === minuteBucket &&
+			lastRenderSig.lang === lang &&
+			!signature &&
+			container.childNodes.length > 0
+		) {
+			renderSessionBulk(lastRenderSig.totalUnarchived);
+			return;
+		}
+
+		const botColors = new Map();
+		for (const b of botCache) {
+			if (b?.name && b.color) botColors.set(b.name, b.color);
+		}
+		const pinnedSet = new Set(pinnedSessions);
+		const ctx = { activeId, signature, botSessions, botColors, pinnedSet, now, minuteBucket, lang };
+
+		const activeList = [];
+		const archivedMatched = [];
+		const listed = new Set();
+		let totalUnarchived = 0;
+		for (const session of sessions) {
+			listed.add(session.id);
+			if (!session.archivedAt) totalUnarchived++;
+			if (!sessionMatches(session)) continue;
+			if (session.archivedAt) archivedMatched.push(session);
+			else activeList.push(session);
+		}
+
+		const groups = (signature ? groupSignatureSessions : groupSessions)(activeList, {
+			now,
 			pinned: pinnedSessions,
 			filter: "",
 			activeId,
 		});
-		const container = sessionGroups;
-		container.replaceChildren();
+		const frag = document.createDocumentFragment();
 		let count = 0;
-		const listed = new Set(sessions.map((session) => session.id));
 		const liveTabs = signature && !sessionFilter && !sessionSelectMode
 			? threads.tabs.filter((tab) => {
 					const sid = runnerById(tab.id)?.sessionId ?? tab.sessionId;
@@ -450,60 +570,81 @@ export function setupSessionsPanel(deps) {
 					return runningThreads.has(tab.id) || (tab.state?.messages?.length ?? 0) > 0;
 				})
 			: [];
+		let activeListEl = null;
 		if (liveTabs.length) {
 			const heading = document.createElement("p");
 			heading.className = "session-group";
 			heading.textContent = i18n("ACTIVE");
-			container.append(heading);
+			frag.append(heading);
 			const listEl = document.createElement("div");
 			listEl.className = "session-group-list";
 			for (const tab of liveTabs) listEl.append(liveThreadButton(tab));
-			container.append(listEl);
+			frag.append(listEl);
+			activeListEl = listEl;
 			count += liveTabs.length;
 		}
 		for (const [key, label] of signature ? [["active", "ACTIVE"], ...SESSION_GROUP_LABELS] : SESSION_GROUP_LABELS) {
 			const list = groups[key];
 			if (list.length === 0) continue;
 			count += list.length;
-			if (key === "active" && liveTabs.length) {
-				const listEl = container.lastElementChild;
-				for (const session of list) listEl.append(sessionButton(session, activeId));
+			if (key === "active" && liveTabs.length && activeListEl) {
+				for (const session of list) activeListEl.append(sessionButton(session, ctx));
 				continue;
 			}
 			const heading = document.createElement("p");
 			heading.className = "session-group";
 			heading.textContent = i18n(label);
 			if (key !== "active") makeGroupDropTarget(heading, key);
-			container.append(heading);
+			frag.append(heading);
 			const listEl = document.createElement("div");
 			listEl.className = "session-group-list";
-			for (const session of list) listEl.append(sessionButton(session, activeId));
-			container.append(listEl);
+			for (const session of list) listEl.append(sessionButton(session, ctx));
+			frag.append(listEl);
 		}
-		const archived = Object.values(
-			groupSessions(sessions.filter((session) => session.archivedAt && sessionMatches(session)), {
-				now: Date.now(),
-				pinned: [],
-				filter: "",
-			}),
-		).flat();
+		const archived = archivedMatched.length > 0
+			? Object.values(
+					groupSessions(archivedMatched, {
+						now,
+						pinned: [],
+						filter: "",
+					}),
+				).flat()
+			: [];
 		if (archived.length > 0) {
 			count += archived.length;
 			const heading = document.createElement("p");
 			heading.className = "session-group";
 			heading.textContent = "ARCHIVED";
-			container.append(heading);
+			frag.append(heading);
 			const listEl = document.createElement("div");
 			listEl.className = "session-group-list";
-			for (const session of archived) listEl.append(sessionButton(session, activeId));
-			container.append(listEl);
+			for (const session of archived) listEl.append(sessionButton(session, ctx));
+			frag.append(listEl);
 		}
+		container.replaceChildren(frag);
 		sessionEmpty.hidden = count > 0;
 		sessionEmpty.textContent = sessionFilter
 			? (sessionSearchPending ? "Searching messages…" : "No conversations match")
 			: "No previous sessions";
-		for (const id of [...selectedSessions]) if (!sessions.some((x) => x.id === id)) selectedSessions.delete(id);
-		renderSessionBulk();
+		for (const id of [...selectedSessions]) if (!listed.has(id)) selectedSessions.delete(id);
+		for (const id of sessionRowCache.keys()) if (!listed.has(id)) sessionRowCache.delete(id);
+		lastRenderSig = {
+			sessions,
+			activeId,
+			signature,
+			botSessions,
+			botCache,
+			pinnedSessions,
+			sessionFilter,
+			sessionContentHits,
+			sessionSearchPending,
+			sessionSelectMode,
+			selectedVersion,
+			minuteBucket,
+			lang,
+			totalUnarchived,
+		};
+		renderSessionBulk(totalUnarchived);
 	}
 
 	let sessionsLoadInFlight = null;
@@ -588,6 +729,7 @@ export function setupSessionsPanel(deps) {
 		const visible = sessions.filter((x) => !x.archivedAt).map((x) => x.id);
 		if (selectedSessions.size >= visible.length) selectedSessions.clear();
 		else for (const id of visible) selectedSessions.add(id);
+		selectedVersion++;
 		bulkDeleteArmed = false;
 		renderSessions();
 	});

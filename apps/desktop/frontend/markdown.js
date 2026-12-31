@@ -127,67 +127,78 @@ const KEYWORDS = new Set([
   "False", "self", "None", "lambda", "with", "pass", "raise", "except",
 ]);
 
-export function highlightLine(line, lang) {
-  const frag = document.createDocumentFragment();
+const CODE_TOKEN_RE = /("(?:[^"\\]|\\.)*")|('(?:[^'\\]|\\.)*')|(`(?:[^`\\]|\\.)*`)|(\/\/.*$)|(#.*$)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][A-Za-z0-9_$]*)/g;
+
+function highlightLineTo(target, line, lang) {
   // Order matters: strings/comments first (so keywords inside them are not
   // matched), then numbers, then keywords via word-boundary token scan.
-  const tokenRe = /("(?:[^"\\]|\\.)*")|('(?:[^'\\]|\\.)*')|(`(?:[^`\\]|\\.)*`)|(\/\/.*$)|(#.*$)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][A-Za-z0-9_$]*)/g;
+  CODE_TOKEN_RE.lastIndex = 0;
   let last = 0;
   let m;
-  while ((m = tokenRe.exec(line))) {
-    if (m.index > last) frag.append(document.createTextNode(line.slice(last, m.index)));
+  while ((m = CODE_TOKEN_RE.exec(line))) {
+    if (m.index > last) target.append(document.createTextNode(line.slice(last, m.index)));
     const [full, dq, sq, bq, lineComment, hashComment, num, word] = m;
     if (dq || sq || bq) {
       const s = el("span", "tok-str");
       s.textContent = full;
-      frag.append(s);
+      target.append(s);
     } else if (lineComment || (hashComment && (lang === "python" || lang === "py" || lang === "bash" || lang === "sh" || lang === "yaml" || lang === "yml"))) {
       const s = el("span", "tok-comment");
       s.textContent = full;
-      frag.append(s);
+      target.append(s);
       last = line.length;
       break;
     } else if (num) {
       const s = el("span", "tok-num");
       s.textContent = full;
-      frag.append(s);
+      target.append(s);
     } else if (word && KEYWORDS.has(word)) {
       const s = el("span", "tok-kw");
       s.textContent = full;
-      frag.append(s);
+      target.append(s);
     } else {
-      frag.append(document.createTextNode(full));
+      target.append(document.createTextNode(full));
     }
     last = m.index + full.length;
   }
-  if (last < line.length) frag.append(document.createTextNode(line.slice(last)));
+  if (last < line.length) target.append(document.createTextNode(line.slice(last)));
+}
+
+export function highlightLine(line, lang) {
+  const frag = document.createDocumentFragment();
+  highlightLineTo(frag, line, lang);
   return frag;
+}
+
+function renderCodeLines(codeEl, lines, lowerLang, startLineNumber = 1) {
+  for (let i = 0; i < lines.length; i++) {
+    const row = el("div", "md-code-line");
+    const gutter = el("span", "md-code-gutter");
+    gutter.textContent = String(startLineNumber + i);
+    row.append(gutter);
+    const content = el("span", "md-code-content");
+    highlightLineTo(content, lines[i], lowerLang);
+    row.append(content);
+    codeEl.append(row);
+  }
 }
 
 function renderCodeSource(code, lang) {
   const pre = el("pre", "md-code-pre");
   const codeEl = el("code", "md-code");
   const lines = code.replace(/\n$/, "").split("\n");
-  lines.forEach((line, i) => {
-    const row = el("div", "md-code-line");
-    const gutter = el("span", "md-code-gutter");
-    gutter.textContent = String(i + 1);
-    row.append(gutter);
-    const content = el("span", "md-code-content");
-    content.append(highlightLine(line, (lang || "").toLowerCase()));
-    row.append(content);
-    codeEl.append(row);
-  });
+  renderCodeLines(codeEl, lines, (lang || "").toLowerCase(), 1);
   pre.append(codeEl);
   return pre;
 }
 
-function copyButton(code, cls = "md-code-copy") {
+function copyButton(codeOrGetter, cls = "md-code-copy") {
   const copyBtn = el("button", cls);
   copyBtn.type = "button";
   copyBtn.textContent = t("copy");
   copyBtn.onclick = () => {
-    navigator.clipboard?.writeText(code).catch(() => {});
+    const text = typeof codeOrGetter === "function" ? codeOrGetter() : codeOrGetter;
+    navigator.clipboard?.writeText(text).catch(() => {});
     copyBtn.textContent = t("copied");
     setTimeout(() => { copyBtn.textContent = t("copy"); }, 1200);
   };
@@ -297,25 +308,26 @@ function tableAlignments(header, sep) {
   if (sepCells.length !== splitRow(header).length) return null;
   return sepCells.map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : ""));
 }
+function renderTableCell(tag, text, align) {
+  const c = el(tag, align ? "md-align-" + align : "");
+  renderInline(text ?? "", c);
+  return c;
+}
+function renderTableRow(rowText, aligns) {
+  const tr = el("tr");
+  const cells = splitRow(rowText);
+  for (let k = 0; k < aligns.length; k++) tr.append(renderTableCell("td", cells[k], aligns[k]));
+  return tr;
+}
 function renderTable(header, rows, aligns) {
   const wrap = el("div", "md-table-wrap");
   const table = el("table", "md-table");
-  const cell = (tag, text, k) => {
-    const c = el(tag, aligns[k] ? "md-align-" + aligns[k] : "");
-    renderInline(text ?? "", c);
-    return c;
-  };
   const thead = el("thead");
   const headRow = el("tr");
-  splitRow(header).forEach((text, k) => headRow.append(cell("th", text, k)));
+  splitRow(header).forEach((text, k) => headRow.append(renderTableCell("th", text, aligns[k])));
   thead.append(headRow);
   const tbody = el("tbody");
-  for (const row of rows) {
-    const tr = el("tr");
-    const cells = splitRow(row);
-    aligns.forEach((_, k) => tr.append(cell("td", cells[k], k)));
-    tbody.append(tr);
-  }
+  for (const row of rows) tbody.append(renderTableRow(row, aligns));
   table.append(thead, tbody);
   wrap.append(table);
   return wrap;
@@ -434,6 +446,35 @@ function renderDiagramBlock(source) {
   return figure;
 }
 
+function renderListItem(item) {
+  if (item && typeof item === "object" && item.task) {
+    const li = el("li", "md-task-item");
+    const checkbox = el("input", "md-task-checkbox");
+    checkbox.type = "checkbox";
+    checkbox.disabled = true;
+    checkbox.checked = !!item.checked;
+    const label = el("span", "md-task-label");
+    renderInline(item.text, label);
+    li.append(checkbox, label);
+    return li;
+  }
+  const li = el("li");
+  renderInline(String(item), li);
+  return li;
+}
+
+function parseListLine(line) {
+  const task = line.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/);
+  if (task) return { ordered: false, item: { task: true, checked: task[1].toLowerCase() === "x", text: task[2] } };
+  const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+  if (ul) return { ordered: false, item: ul[1] };
+  const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+  if (ol) return { ordered: true, item: ol[1] };
+  return null;
+}
+
+const VISUAL_FENCE_LANGS = new Set(["svg", "html", "htm", "chart", "mermaid", "diagram", "flowchart"]);
+
 // ── block parsing ────────────────────────────────────────────────────────────
 export function renderMarkdown(text) {
   const root = el("div", "md-root");
@@ -452,23 +493,7 @@ export function renderMarkdown(text) {
   const flushList = () => {
     if (!listBuf) return;
     const listEl = el(listBuf.ordered ? "ol" : "ul", "md-list");
-    for (const item of listBuf.items) {
-      if (item && typeof item === "object" && item.task) {
-        const li = el("li", "md-task-item");
-        const checkbox = el("input", "md-task-checkbox");
-        checkbox.type = "checkbox";
-        checkbox.disabled = true;
-        checkbox.checked = !!item.checked;
-        const label = el("span", "md-task-label");
-        renderInline(item.text, label);
-        li.append(checkbox, label);
-        listEl.append(li);
-      } else {
-        const li = el("li");
-        renderInline(String(item), li);
-        listEl.append(li);
-      }
-    }
+    for (const item of listBuf.items) listEl.append(renderListItem(item));
     root.append(listEl);
     listBuf = null;
   };
@@ -633,26 +658,246 @@ export function markdownStableBoundary(text) {
  * Incremental renderer for one streamed assistant message.
  *
  * `node` is a constant `.md-root` element the caller mounts once. Each update
- * appends the newly-completed blocks and re-parses only the unstable tail, so
- * the DOM produced is identical to `renderMarkdown(fullText)` while the work
- * per token stays proportional to the tail instead of the whole reply.
+ * commits completed blocks and appends completed code-fence lines, list items,
+ * and table rows incrementally, so the DOM produced matches
+ * `renderMarkdown(fullText)` while per-token work stays O(delta).
  */
 export function createStreamingMarkdown() {
   const root = el("div", "md-root");
-  let stableChars = 0; // characters already materialized as stable blocks
-  let stableNodes = 0; // child count owned by those blocks (everything else is tail)
+  let cursor = 0; // characters before cursor are finalized in root.childNodes[0..committedNodes-1]
+  let committedNodes = 0;
   let lastText = "";
+  let active = null; // incremental state for open fence / list / table starting at cursor
 
-  const truncateTo = (count) => {
-    while (root.childNodes.length > count) {
-      const last = root.childNodes[root.childNodes.length - 1];
-      if (typeof root.removeChild === "function") root.removeChild(last);
-      else root.childNodes.pop();
+  const truncate = (parent, count) => {
+    while (parent.childNodes.length > count) {
+      const last = parent.childNodes[parent.childNodes.length - 1];
+      if (typeof parent.removeChild === "function") parent.removeChild(last);
+      else parent.childNodes.pop();
     }
   };
   const appendBlocks = (fragment) => {
-    // renderMarkdown returns a .md-root wrapper; its children are the blocks.
     for (const child of [...fragment.childNodes]) root.append(child);
+  };
+
+  const renderTail = (tailStr) => {
+    if (tailStr) appendBlocks(renderMarkdown(tailStr));
+  };
+
+  const syncFenceTailLines = (s, endIdx, isClosed) => {
+    const codeEl = active.codeEl;
+    const lowerLang = active.lowerLang;
+    // Remove previous provisional tail lines
+    truncate(codeEl, active.committedLines);
+    const tailRaw = isClosed
+      ? s.slice(active.lineOffset, Math.max(active.lineOffset, endIdx - 1))
+      : s.slice(active.lineOffset);
+    let tailLines;
+    if (active.committedLines === 0) {
+      tailLines = tailRaw.replace(/\n$/, "").split("\n");
+    } else if (tailRaw === "") {
+      tailLines = [];
+    } else {
+      tailLines = tailRaw.replace(/\n$/, "").split("\n");
+    }
+    if (tailLines.length) {
+      renderCodeLines(codeEl, tailLines, lowerLang, active.committedLines + 1);
+    }
+  };
+
+  const updateActiveFence = (s) => {
+    // Scan new \n-terminated lines from active.scanOffset
+    let pos = active.scanOffset;
+    let closeStart = -1;
+    let closeNl = -1;
+    while (pos < s.length) {
+      const nl = s.indexOf("\n", pos);
+      if (nl === -1) {
+        const lastLine = s.slice(pos);
+        if (/^```\s*$/.test(lastLine)) closeStart = pos;
+        break;
+      }
+      const line = s.slice(pos, nl);
+      if (/^```\s*$/.test(line)) {
+        closeStart = pos;
+        closeNl = nl;
+        break;
+      }
+      if (line.length > 0) {
+        // Every non-empty \n-terminated line (and any preceding held-back blank lines) is permanent.
+        const countBefore = active.committedLines;
+        const segment = s.slice(active.lineOffset, nl);
+        const newLines = segment.split("\n");
+        truncate(active.codeEl, countBefore);
+        renderCodeLines(active.codeEl, newLines, active.lowerLang, countBefore + 1);
+        active.committedLines = countBefore + newLines.length;
+        active.lineOffset = nl + 1;
+      }
+      pos = nl + 1;
+      active.scanOffset = pos;
+    }
+
+    const isClosed = closeStart !== -1;
+    const bodyEnd = isClosed ? Math.max(active.bodyStart, closeStart - 1) : s.length;
+    active.bodyEnd = bodyEnd;
+
+    // Check if an unlabelled fence turned out to be a complete SVG/HTML artifact
+    let upgradedKind = null;
+    if (!active.lang && active.bodyEnd > active.bodyStart) {
+      const headChunk = s.slice(active.bodyStart, Math.min(active.bodyEnd, active.bodyStart + 64)).trimStart();
+      if (headChunk.startsWith("<")) {
+        upgradedKind = artifactKind("", s.slice(active.bodyStart, active.bodyEnd));
+      }
+    }
+    if (upgradedKind) {
+      const codeText = s.slice(active.bodyStart, active.bodyEnd);
+      truncate(root, committedNodes);
+      root.append(renderArtifactBlock(codeText, active.lang, upgradedKind));
+      if (closeNl !== -1) {
+        committedNodes = root.childNodes.length;
+        cursor = closeNl + 1;
+        active = null;
+        return true; // continue parsing after closing fence
+      }
+      return false;
+    }
+
+    // Ensure active.wrap is mounted right after committedNodes (in case it was temporarily replaced)
+    if (root.childNodes[committedNodes] !== active.wrap) {
+      truncate(root, committedNodes);
+      root.append(active.wrap);
+    } else {
+      truncate(root, committedNodes + 1);
+    }
+    syncFenceTailLines(s, closeStart, isClosed);
+
+    if (closeNl !== -1) {
+      committedNodes = root.childNodes.length;
+      cursor = closeNl + 1;
+      active = null;
+      return true;
+    }
+    return false;
+  };
+
+  const updateActiveList = (s) => {
+    const listEl = active.listEl;
+    truncate(listEl, active.committedItems);
+    while (active.lineOffset < s.length) {
+      const nl = s.indexOf("\n", active.lineOffset);
+      if (nl === -1) {
+        const rem = s.slice(active.lineOffset);
+        const parsed = parseListLine(rem);
+        if (parsed && parsed.ordered === active.ordered) {
+          truncate(root, committedNodes + 1);
+          listEl.append(renderListItem(parsed.item));
+        } else {
+          truncate(root, committedNodes + 1);
+          renderTail(rem);
+        }
+        return false;
+      }
+      const line = s.slice(active.lineOffset, nl);
+      const parsed = parseListLine(line);
+      if (parsed && parsed.ordered === active.ordered) {
+        listEl.append(renderListItem(parsed.item));
+        active.committedItems += 1;
+        active.lineOffset = nl + 1;
+      } else {
+        // List ended before this line
+        truncate(root, committedNodes + 1);
+        committedNodes = root.childNodes.length;
+        cursor = active.lineOffset;
+        active = null;
+        return true;
+      }
+    }
+    truncate(root, committedNodes + 1);
+    return false;
+  };
+
+  const updateActiveTable = (s) => {
+    const tbody = active.tbody;
+    truncate(tbody, active.committedRows);
+    while (active.lineOffset < s.length) {
+      const nl = s.indexOf("\n", active.lineOffset);
+      if (nl === -1) {
+        const rem = s.slice(active.lineOffset);
+        if (rem.includes("|") && rem.trim()) {
+          truncate(root, committedNodes + 1);
+          tbody.append(renderTableRow(rem, active.aligns));
+        } else {
+          truncate(root, committedNodes + 1);
+          renderTail(rem);
+        }
+        return false;
+      }
+      const line = s.slice(active.lineOffset, nl);
+      if (line.includes("|") && line.trim()) {
+        tbody.append(renderTableRow(line, active.aligns));
+        active.committedRows += 1;
+        active.lineOffset = nl + 1;
+      } else {
+        truncate(root, committedNodes + 1);
+        committedNodes = root.childNodes.length;
+        cursor = active.lineOffset;
+        active = null;
+        return true;
+      }
+    }
+    truncate(root, committedNodes + 1);
+    return false;
+  };
+
+  const stepActive = (s) => {
+    if (active.kind === "fence") return updateActiveFence(s);
+    if (active.kind === "list") return updateActiveList(s);
+    if (active.kind === "table") return updateActiveTable(s);
+    return false;
+  };
+
+  const openFenceActive = (s, lang, bodyStart) => {
+    const wrap = el("div", "md-code-block");
+    const head = el("div", "md-code-head");
+    const langEl = el("span", "md-code-lang");
+    langEl.textContent = lang || "text";
+    const pre = el("pre", "md-code-pre");
+    const codeEl = el("code", "md-code");
+    pre.append(codeEl);
+    active = {
+      kind: "fence",
+      lang,
+      lowerLang: (lang || "").toLowerCase(),
+      bodyStart,
+      bodyEnd: bodyStart,
+      scanOffset: bodyStart,
+      lineOffset: bodyStart,
+      committedLines: 0,
+      wrap,
+      codeEl,
+    };
+    const stateRef = active;
+    head.append(langEl, copyButton(() => lastText.slice(stateRef.bodyStart, stateRef.bodyEnd)));
+    wrap.append(head, pre);
+    truncate(root, committedNodes);
+    root.append(wrap);
+  };
+
+  const startsBlock = (s, pos, nl) => {
+    const line = s.slice(pos, nl);
+    const trimmed = line.trim();
+    if (!trimmed) return true;
+    if (/^```\s*([A-Za-z0-9_+-]*)\s*$/.test(line)) return true;
+    if (trimmed === "$$" || trimmed.startsWith("$$") || trimmed === "\\[" || trimmed.startsWith("\\[")) return true;
+    if (/^(#{1,6})\s+(.*)$/.test(line)) return true;
+    if (/^>\s?/.test(line)) return true;
+    if (/^(---+|\*\*\*+|___+)\s*$/.test(trimmed) && trimmed.length >= 3) return true;
+    if (parseListLine(line)) return true;
+    if (line.includes("|")) {
+      const nl2 = s.indexOf("\n", nl + 1);
+      if (nl2 !== -1 && tableAlignments(line, s.slice(nl + 1, nl2))) return true;
+    }
+    return false;
   };
 
   return {
@@ -660,16 +905,217 @@ export function createStreamingMarkdown() {
     update(text) {
       const s = String(text ?? "");
       if (s === lastText) return;
-      lastText = s;
-      const boundary = markdownStableBoundary(s);
-      if (boundary > stableChars) {
-        truncateTo(stableNodes);
-        appendBlocks(renderMarkdown(s.slice(stableChars, boundary)));
-        stableChars = boundary;
-        stableNodes = root.childNodes.length;
+      if (!s.startsWith(lastText)) {
+        truncate(root, 0);
+        cursor = 0;
+        committedNodes = 0;
+        active = null;
       }
-      truncateTo(stableNodes);
-      appendBlocks(renderMarkdown(s.slice(stableChars)));
+      lastText = s;
+
+      while (cursor < s.length) {
+        if (active) {
+          if (!stepActive(s)) return;
+          continue;
+        }
+
+        const nl = s.indexOf("\n", cursor);
+        if (nl === -1) {
+          truncate(root, committedNodes);
+          renderTail(s.slice(cursor));
+          return;
+        }
+
+        const line = s.slice(cursor, nl);
+        const trimmed = line.trim();
+
+        // Blank line
+        if (!trimmed) {
+          cursor = nl + 1;
+          continue;
+        }
+
+        // Fenced code block
+        const fence = line.match(/^```\s*([A-Za-z0-9_+-]*)\s*$/);
+        if (fence) {
+          const lang = fence[1];
+          if (VISUAL_FENCE_LANGS.has(lang.toLowerCase())) {
+            // Visual blocks wait for a \n-terminated closing fence before committing
+            let p = nl + 1;
+            let closeEnd = -1;
+            while (p < s.length) {
+              const fnl = s.indexOf("\n", p);
+              if (fnl === -1) break;
+              if (/^```\s*$/.test(s.slice(p, fnl))) {
+                closeEnd = fnl + 1;
+                break;
+              }
+              p = fnl + 1;
+            }
+            if (closeEnd === -1) {
+              truncate(root, committedNodes);
+              renderTail(s.slice(cursor));
+              return;
+            }
+            truncate(root, committedNodes);
+            appendBlocks(renderMarkdown(s.slice(cursor, closeEnd)));
+            committedNodes = root.childNodes.length;
+            cursor = closeEnd;
+            continue;
+          }
+          openFenceActive(s, lang, nl + 1);
+          continue;
+        }
+
+        // Display math
+        const dollarOpen = trimmed === "$$" || trimmed.startsWith("$$");
+        const bracketOpen = trimmed === "\\[" || trimmed.startsWith("\\[");
+        if (dollarOpen || bracketOpen) {
+          const delimiter = dollarOpen ? "$$" : "\\[";
+          const close = dollarOpen ? "$$" : "\\]";
+          const sameLine = trimmed.length > 2 && trimmed.endsWith(close) && trimmed !== delimiter;
+          let closeEnd = sameLine ? nl + 1 : -1;
+          if (!sameLine) {
+            let p = nl + 1;
+            while (p < s.length) {
+              const mnl = s.indexOf("\n", p);
+              if (mnl === -1) break;
+              if (s.slice(p, mnl).trim() === close) {
+                closeEnd = mnl + 1;
+                break;
+              }
+              p = mnl + 1;
+            }
+          }
+          if (closeEnd === -1) {
+            truncate(root, committedNodes);
+            renderTail(s.slice(cursor));
+            return;
+          }
+          truncate(root, committedNodes);
+          appendBlocks(renderMarkdown(s.slice(cursor, closeEnd)));
+          committedNodes = root.childNodes.length;
+          cursor = closeEnd;
+          continue;
+        }
+
+        // Heading (single line, already \n-terminated)
+        const heading = line.match(/^(#{1,6})\s+(.*)$/);
+        if (heading) {
+          truncate(root, committedNodes);
+          const h = el("h" + heading[1].length, "md-h md-h" + heading[1].length);
+          renderInline(heading[2], h);
+          root.append(h);
+          committedNodes = root.childNodes.length;
+          cursor = nl + 1;
+          continue;
+        }
+
+        // Blockquote
+        if (/^>\s?/.test(line)) {
+          let p = nl + 1;
+          let quoteEnd = -1;
+          while (p < s.length) {
+            const qnl = s.indexOf("\n", p);
+            if (qnl === -1) break;
+            if (!/^>\s?/.test(s.slice(p, qnl))) {
+              quoteEnd = p;
+              break;
+            }
+            p = qnl + 1;
+          }
+          if (quoteEnd === -1) {
+            truncate(root, committedNodes);
+            renderTail(s.slice(cursor));
+            return;
+          }
+          truncate(root, committedNodes);
+          appendBlocks(renderMarkdown(s.slice(cursor, quoteEnd)));
+          committedNodes = root.childNodes.length;
+          cursor = quoteEnd;
+          continue;
+        }
+
+        // Horizontal rule
+        if (/^(---+|\*\*\*+|___+)\s*$/.test(trimmed) && trimmed.length >= 3) {
+          truncate(root, committedNodes);
+          root.append(el("hr", "md-hr"));
+          committedNodes = root.childNodes.length;
+          cursor = nl + 1;
+          continue;
+        }
+
+        // List item
+        const list = parseListLine(line);
+        if (list) {
+          const listEl = el(list.ordered ? "ol" : "ul", "md-list");
+          listEl.append(renderListItem(list.item));
+          truncate(root, committedNodes);
+          root.append(listEl);
+          active = {
+            kind: "list",
+            ordered: list.ordered,
+            listEl,
+            committedItems: 1,
+            lineOffset: nl + 1,
+          };
+          continue;
+        }
+
+        // Table: wait until separator line is \n-terminated
+        if (line.includes("|")) {
+          const nl2 = s.indexOf("\n", nl + 1);
+          if (nl2 === -1) {
+            truncate(root, committedNodes);
+            renderTail(s.slice(cursor));
+            return;
+          }
+          const sepLine = s.slice(nl + 1, nl2);
+          const aligns = tableAlignments(line, sepLine);
+          if (aligns) {
+            const wrap = renderTable(line, [], aligns);
+            const tbody = wrap.childNodes[0].childNodes[1];
+            truncate(root, committedNodes);
+            root.append(wrap);
+            active = {
+              kind: "table",
+              aligns,
+              wrap,
+              tbody,
+              committedRows: 0,
+              lineOffset: nl2 + 1,
+            };
+            continue;
+          }
+        }
+
+        // Paragraph: collect lines until a following \n-terminated line begins a different block
+        let p = nl + 1;
+        let paraEnd = -1;
+        while (p < s.length) {
+          const pnl = s.indexOf("\n", p);
+          if (pnl === -1) break;
+          if (startsBlock(s, p, pnl)) {
+            paraEnd = p;
+            break;
+          }
+          p = pnl + 1;
+        }
+        if (paraEnd === -1) {
+          truncate(root, committedNodes);
+          renderTail(s.slice(cursor));
+          return;
+        }
+        truncate(root, committedNodes);
+        const paraNode = el("p", "md-p");
+        renderInline(s.slice(cursor, paraEnd - 1), paraNode);
+        root.append(paraNode);
+        committedNodes = root.childNodes.length;
+        cursor = paraEnd;
+      }
+
+      // If cursor reached s.length (e.g. trailing blank line after committed blocks), ensure no leftover tail
+      if (!active) truncate(root, committedNodes);
     },
   };
 }
