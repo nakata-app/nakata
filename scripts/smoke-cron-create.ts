@@ -84,7 +84,7 @@ async function call(
 	return { c: typeof r.content === "string" ? r.content : "", err: Boolean(r.isError) };
 }
 
-async function main(): Promise<void> {
+async function main(): Promise<number> {
 	cleanupDarwinSmokePlists();
 	// ── validation errors ──────────────────────────────────────────────────────
 
