@@ -139,4 +139,159 @@ export default definePlugin({
 		expect(pluginManager.getHandlers("PreToolUse")).toHaveLength(0);
 	});
 
+	test("loads plugins concurrently while preserving deterministic config order, state handoff, and error isolation", async () => {
+		const paths: string[] = [];
+
+		// Plugin 0: slowest (45ms) — must STILL register first!
+		const p0 = join(dir, "p0-slow.ts");
+		writeFileSync(
+			p0,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "p0-slow",
+	name: "Slow",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async (ctx) => ({ reason: String(ctx.state.tag) }) }],
+	activate: async (ctx) => {
+		await new Promise((r) => setTimeout(r, 45));
+		ctx.state.tag = "from-p0";
+	},
+});
+`,
+		);
+		paths.push(p0);
+
+		// Plugin 1: activation throws — must be isolated and leave no hooks behind.
+		const p1 = join(dir, "p1-fail.ts");
+		writeFileSync(
+			p1,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "p1-fail",
+	name: "Fail",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async () => ({ reason: "must-not-register" }) }],
+	activate: async () => {
+		await new Promise((r) => setTimeout(r, 5));
+		throw new Error("boom during activate");
+	},
+});
+`,
+		);
+		paths.push(p1);
+
+		// Plugin 2: fastest (5ms) — finishes before p0, must STILL register AFTER p0.
+		const p2 = join(dir, "p2-fast.ts");
+		writeFileSync(
+			p2,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "p2-fast",
+	name: "Fast",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async (ctx) => ({ reason: String(ctx.state.tag) }) }],
+	activate: async (ctx) => {
+		await new Promise((r) => setTimeout(r, 5));
+		ctx.state.tag = "from-p2";
+	},
+});
+`,
+		);
+		paths.push(p2);
+
+		// Plugin 3: duplicate plugin ID of p2 from a different file — must be rejected cleanly.
+		const p3 = join(dir, "p3-dup-id.ts");
+		writeFileSync(
+			p3,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "p2-fast",
+	name: "Dup",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async () => ({ reason: "dup-must-not-register" }) }],
+});
+`,
+		);
+		paths.push(p3);
+
+		// Plugin 4: medium (20ms).
+		const p4 = join(dir, "p4-mid.ts");
+		writeFileSync(
+			p4,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "p4-mid",
+	name: "Mid",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async (ctx) => ({ reason: String(ctx.state.tag) }) }],
+	activate: async (ctx) => {
+		await new Promise((r) => setTimeout(r, 20));
+		ctx.state.tag = "from-p4";
+	},
+});
+`,
+		);
+		paths.push(p4);
+
+		const loaded = await loadConfiguredPlugins(paths, dir);
+		expect(loaded).toBe(3);
+		expect(pluginManager.getPlugins().map((p) => p.id)).toEqual(["p0-slow", "p2-fast", "p4-mid"]);
+		expect(pluginManager.getHandlers("PreToolUse").map((h) => h.pluginId)).toEqual([
+			"p0-slow",
+			"p2-fast",
+			"p4-mid",
+		]);
+
+		// Verify isolated activation state handed off to hooks intact and in config order.
+		const results = await pluginManager.executeHook(
+			"PreToolUse",
+			{ sessionId: "s1", cwd: dir },
+			{ toolName: "Read" },
+		);
+		expect(results.map((r) => r.reason)).toEqual(["from-p0", "from-p2", "from-p4"]);
+	});
+
+	test("a hanging plugin under timeoutMs does not starve healthy concurrent siblings", async () => {
+		const hung = join(dir, "hung-sibling.ts");
+		writeFileSync(
+			hung,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "hung-sibling",
+	name: "Hung",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async () => ({ reason: "never" }) }],
+	activate: async () => { await new Promise(() => {}); },
+});
+`,
+		);
+		const healthy = join(dir, "healthy-sibling.ts");
+		writeFileSync(
+			healthy,
+			`
+import { definePlugin } from "${definePluginPath}";
+export default definePlugin({
+	id: "healthy-sibling",
+	name: "Healthy",
+	version: "1.0.0",
+	hooks: [{ event: "PreToolUse", handler: async () => ({ reason: "ok" }) }],
+	activate: async () => { await new Promise((r) => setTimeout(r, 5)); },
+});
+`,
+		);
+
+		const started = Date.now();
+		const loaded = await loadConfiguredPlugins([hung, healthy], dir, { timeoutMs: 60 });
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(loaded).toBe(1);
+		expect(pluginManager.getPlugins().map((p) => p.id)).toEqual(["healthy-sibling"]);
+		expect(pluginManager.getHandlers("PreToolUse").map((h) => h.pluginId)).toEqual(["healthy-sibling"]);
+	});
+
 });

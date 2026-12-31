@@ -92,6 +92,8 @@ async function awaitWithTimeout<T>(
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Prevent unhandled rejections if the underlying promise rejects after timing out.
+  promise.catch(() => {});
   try {
     return await Promise.race([
       promise,
@@ -114,6 +116,67 @@ export class PluginManager {
     handler: HookHandler;
   }>>();
   private pluginStates = new Map<string, Record<string, unknown>>();
+
+  /** Check whether a plugin ID is already registered. */
+  has(pluginId: string): boolean {
+    return this.plugins.has(pluginId);
+  }
+
+  /**
+   * Run a plugin's `activate()` callback in isolation without mutating the
+   * manager's registry or hook tables yet. Used by concurrent batch loaders so
+   * activation I/O overlaps while registration/hooks commit in deterministic
+   * config order without leaking hooks on failure or timeout.
+   */
+  async activateIsolated(
+    plugin: Plugin,
+    options: { activationTimeoutMs?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    const state: Record<string, unknown> = {};
+    if (!plugin.activate) return state;
+
+    const ctx: PluginContext = {
+      sessionId: process.env.SVELKA_SESSION_ID ?? "unknown",
+      cwd: process.cwd(),
+      state,
+      log: (message: string) => {
+        ctxLog(`[${plugin.id}] ${message}`);
+      },
+    };
+    const activation = Promise.resolve().then(() => plugin.activate!(ctx));
+    const timeoutMs = options.activationTimeoutMs;
+    if (timeoutMs === undefined) {
+      await activation;
+    } else {
+      await awaitWithTimeout(
+        activation,
+        timeoutMs,
+        `Plugin "${plugin.id}" activation`,
+      );
+    }
+    return state;
+  }
+
+  /**
+   * Commit a previously activated plugin and its isolated state into the
+   * registry and hook tables synchronously in deterministic order.
+   */
+  registerActivated(plugin: Plugin, state: Record<string, unknown>): void {
+    if (this.plugins.has(plugin.id)) {
+      throw new Error(`Plugin "${plugin.id}" is already registered`);
+    }
+
+    this.plugins.set(plugin.id, plugin);
+    this.pluginStates.set(plugin.id, state);
+
+    if (plugin.hooks) {
+      for (const hook of plugin.hooks) {
+        const handlers = this.hookHandlers.get(hook.event) ?? [];
+        handlers.push({ pluginId: plugin.id, handler: hook });
+        this.hookHandlers.set(hook.event, handlers);
+      }
+    }
+  }
 
   /** Register a plugin. Activation failures/timeouts roll registration back. */
   async register(

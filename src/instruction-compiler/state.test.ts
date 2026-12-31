@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -158,5 +158,81 @@ describe("jsonMemoryProvider peer isolation", () => {
 
 		process.env.SVELKA_PEER = "peer-a";
 		expect(jsonMemoryProvider.getRawMessages(cwd, "task_a")).toHaveLength(1);
+	});
+});
+
+describe("getRawMessages bounded tail scan & edge cases", () => {
+	test("handles multi-chunk 10k-line logs, corrupt lines, UTF-8 chunk boundaries, and escaped taskIds", () => {
+		const cwd = fixtureCwd();
+		cleanupCwds.push(cwd);
+		const sessionId = `tail-scan-${randomUUID()}`;
+		const provider = createSessionMemoryProvider(sessionId);
+
+		// Create dir via initial append.
+		provider.appendRawMessage(cwd, {
+			messageId: "seed",
+			taskId: "seed",
+			text: "seed",
+			createdAt: "2026-01-01T00:00:00.000Z",
+		});
+		const rawPath = join(
+			homedir(),
+			".svelka",
+			"projects",
+			encodeCwd(cwd),
+			"sessions",
+			encodeCwd(sessionId),
+			"instruction-raw.jsonl",
+		);
+
+		// Build >250KB file with multi-byte Turkish UTF-8 characters spanning 64KB chunk boundaries,
+		// corrupt JSON lines, primitive JSON lines, and unicode-escaped taskId.
+		const turkishPad = "ğşıöüçİĞŞÖÜÇ🚀".repeat(12);
+		const lines: string[] = [];
+		lines.push(JSON.stringify({ messageId: "early_1", taskId: "early_task", text: "ilk mesaj", createdAt: "2026-01-01T00:00:00.000Z" }));
+		lines.push("{corrupt json line");
+		lines.push("null");
+		lines.push("12345");
+		// Unicode-escaped taskId ("escaped_task" with \u0065 for 'e')
+		lines.push('{"messageId":"esc_1","taskId":"\\u0065scaped_task","text":"escaped match","createdAt":"2026-01-01T00:00:00.000Z"}');
+		for (let i = 0; i < 1200; i++) {
+			const tid = i % 200 === 0 ? "sparse_task" : `other_${i % 20}`;
+			lines.push(JSON.stringify({
+				messageId: `m_${i}`,
+				taskId: tid,
+				text: `mesaj ${i} ${turkishPad}`,
+				createdAt: "2026-01-01T00:00:00.000Z",
+			}));
+		}
+		// Tail messages for target_task with a corrupt line sandwiched between them.
+		lines.push(JSON.stringify({ messageId: "t_1", taskId: "target_task", text: "birinci ğşıöüç", createdAt: "2026-01-01T00:00:01.000Z" }));
+		lines.push("BROKEN{{{LINE");
+		lines.push(JSON.stringify({ messageId: "t_2", taskId: "target_task", text: "ikinci ğşıöüç", createdAt: "2026-01-01T00:00:02.000Z" }));
+		lines.push(JSON.stringify({ messageId: "t_3", taskId: "target_task", text: "üçüncü ğşıöüç", createdAt: "2026-01-01T00:00:03.000Z" }));
+
+		writeFileSync(rawPath, `${lines.join("\n")}\n`, "utf8");
+
+		// Tail limit=2 returns exact last 2 in chronological order.
+		const tail2 = provider.getRawMessages(cwd, "target_task", 2);
+		expect(tail2.map((m) => m.messageId)).toEqual(["t_2", "t_3"]);
+		expect(tail2[0]!.text).toBe("ikinci ğşıöüç");
+		expect(tail2[1]!.text).toBe("üçüncü ğşıöüç");
+
+		// Limit larger than matches spans backward across chunks without corrupting UTF-8.
+		const sparse = provider.getRawMessages(cwd, "sparse_task", 4);
+		expect(sparse.map((m) => m.messageId)).toEqual(["m_400", "m_600", "m_800", "m_1000"]);
+		for (const msg of sparse) {
+			expect(msg.text).toContain(turkishPad);
+		}
+
+		// Match at very start of file still found when limit=5 requires scanning back to byte 0.
+		expect(provider.getRawMessages(cwd, "early_task", 5).map((m) => m.messageId)).toEqual(["early_1"]);
+
+		// Unicode-escaped taskId is never skipped by byte fast-reject.
+		expect(provider.getRawMessages(cwd, "escaped_task", 5).map((m) => m.messageId)).toEqual(["esc_1"]);
+		expect(provider.getRawMessages(cwd, "escaped_task").map((m) => m.messageId)).toEqual(["esc_1"]);
+
+		// Missing taskId returns empty array cleanly.
+		expect(provider.getRawMessages(cwd, "nonexistent", 5)).toEqual([]);
 	});
 });
