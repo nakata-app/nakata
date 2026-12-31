@@ -936,10 +936,19 @@ const swarmSummaryCache = new Map<string, CachedSwarmRunSnapshot>();
 function statFileSignature(path: string): SwarmFileSignature | null {
 	try {
 		const s = statSync(path);
+		if (!s.isFile()) return null;
 		return { mtimeMs: s.mtimeMs, ctimeMs: s.ctimeMs, size: s.size, ino: s.ino };
 	} catch {
 		return null;
 	}
+}
+
+const MIN_SQLITE_HEADER_BYTES = 100;
+
+function canFallbackToSwarmQueue(path: string, error: unknown): boolean {
+	if (!shouldFallbackToSwarmQueue(error)) return false;
+	const sig = statFileSignature(path);
+	return sig !== null && sig.size >= MIN_SQLITE_HEADER_BYTES;
 }
 
 function sameFileSignature(a: SwarmFileSignature | null, b: SwarmFileSignature | null): boolean {
@@ -1012,7 +1021,7 @@ function materializeSwarmRunSummary(
 		metrics,
 		omittedTasks: snapshot.omittedTasks,
 		status,
-		tasks: snapshot.tasks.slice(),
+		tasks: snapshot.tasks.length === 0 ? [] : snapshot.tasks.map((task) => ({ ...task })),
 	};
 }
 
@@ -1024,8 +1033,11 @@ function readSwarmRunSummary(
 	const mode = swarmSummaryMode(opts);
 	const cacheKey = `${path}\0${mode}`;
 	const canCache = !active.has(path);
-	const sig = canCache ? readDbSignature(path) : null;
-	if (sig) {
+	const sig = readDbSignature(path);
+	if (!sig || sig.db.size < MIN_SQLITE_HEADER_BYTES) {
+		return null;
+	}
+	if (canCache) {
 		const cached = swarmSummaryCache.get(cacheKey);
 		if (cached && sameFileSignature(cached.sig.db, sig.db) && sameFileSignature(cached.sig.wal, sig.wal)) {
 			return materializeSwarmRunSummary(id, path, cached);
@@ -1036,7 +1048,7 @@ function readSwarmRunSummary(
 	try {
 		db = new Database(path, { readonly: true });
 	} catch (error) {
-		if (shouldFallbackToSwarmQueue(error)) {
+		if (canFallbackToSwarmQueue(path, error)) {
 			return readSwarmRunViaQueue(id, path, opts);
 		}
 		return null;
@@ -1122,7 +1134,7 @@ function readSwarmRunSummary(
 			tasks,
 			omittedTasks,
 		};
-		if (sig) {
+		if (canCache) {
 			const afterSig = readDbSignature(path);
 			if (afterSig && sameFileSignature(sig.db, afterSig.db) && sameFileSignature(sig.wal, afterSig.wal)) {
 				setCachedSwarmSnapshot(cacheKey, snapshot);
@@ -1130,7 +1142,7 @@ function readSwarmRunSummary(
 		}
 		return materializeSwarmRunSummary(id, path, snapshot);
 	} catch (error) {
-		if (shouldFallbackToSwarmQueue(error)) {
+		if (canFallbackToSwarmQueue(path, error)) {
 			db.close();
 			return readSwarmRunViaQueue(id, path, opts);
 		}
