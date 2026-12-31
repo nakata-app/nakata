@@ -191,3 +191,37 @@ describe("ChatGptNativeAxAdvisorProvider — protocol + invariants (stub spawn)"
 		await withFlag(true, () => expect(p.requestReview(checkpoint() as never)).rejects.toThrow(/evidence context/));
 	});
 });
+
+// Split UTF-8 across stdout chunks: a multi-byte char split between two data
+// events must not become U+FFFD in the parsed protocol line.
+function fakeSpawnSplitLine(scriptLine: string, splitAtByte: number) {
+	return ((_bin: string, _args: string[]) => {
+		const child = new EventEmitter() as EventEmitter & {
+			stdin: { write: () => void; end: () => void };
+			stdout: EventEmitter;
+			stderr: EventEmitter;
+			kill: () => void;
+		};
+		child.stdin = { write: () => {}, end: () => {} };
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		child.kill = () => {};
+		setTimeout(() => {
+			const bytes = Buffer.from(`${scriptLine}\n`, "utf8");
+			child.stdout.emit("data", bytes.subarray(0, splitAtByte));
+			child.stdout.emit("data", bytes.subarray(splitAtByte));
+			child.emit("close", 0);
+		}, 5);
+		return child;
+	}) as never;
+}
+
+describe("ChatGptNativeAxAdvisorProvider split UTF-8 stdout", () => {
+	test("a multi-byte char split across stdout chunks stays intact in the parsed line", async () => {
+		const { ctx } = fixtureCtx();
+		const line = JSON.stringify({ v: 1, ok: false, stage: "compose_dirty", error: "ğ-hatası" });
+		const splitAt = Buffer.from(line, "utf8").indexOf(Buffer.from("ğ", "utf8"));
+		const p = TestProvider({ evidenceContext: ctx, spawnImpl: fakeSpawnSplitLine(line, splitAt + 1) });
+		await withFlag(true, () => expect(p.requestReview(checkpoint() as never)).rejects.toThrow(/compose_dirty: ğ-hatası/));
+	});
+});

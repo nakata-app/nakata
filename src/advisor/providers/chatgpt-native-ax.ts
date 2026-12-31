@@ -23,6 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { AdvisorContext } from "../context.ts";
 import { buildEvidencePacket, type EvidencePacketBudget } from "../evidence-packet.ts";
 import { AX_HELPER_PROTOCOL_VERSION, AX_HELPER_SWIFT } from "../native/ax-helper.swift.ts";
@@ -187,10 +188,13 @@ export class ChatGptNativeAxAdvisorProvider implements AdvisorProvider {
 			signal?.addEventListener("abort", onAbort);
 
 			child.on("error", (e) => done(() => reject(new Error(`native-ax: spawn failed: ${e.message}`))));
+			const stdoutDecoder = new StringDecoder("utf8");
 			child.stdout?.on("data", (d: Buffer) => {
-				stdout += d.toString("utf8");
+				// StringDecoder keeps a multi-byte char split across stdout chunks intact.
+				stdout += stdoutDecoder.write(d);
 			});
 			child.on("close", () => {
+				stdout += stdoutDecoder.end();
 				done(() => {
 					const line = stdout.split("\n").find((l) => l.trim().startsWith("{"));
 					if (!line) {
