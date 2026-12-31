@@ -53,6 +53,8 @@ let processAgentId: string | null = null;
 let processAgentRelay: string | undefined;
 const ownedClaims = new Set<string>();
 let leaseTimer: ReturnType<typeof setInterval> | undefined;
+let outboxDrainTimer: ReturnType<typeof setInterval> | undefined;
+let outboxDrainInFlight = false;
 /**
  * Auto-reply target for a triggering ask/delegate message.
  * `to` is the peer to answer (its id); `correlationId` is the id of the exact
@@ -399,6 +401,25 @@ export function startWireListener(relay?: string): string {
 	void resumeUnresolvedOutbox().catch(() => {
 		/* best-effort: a stuck record stays queued and is retried on the next start */
 	});
+	// Periodic drain (offline-peer inbox): a record queued for an OFFLINE peer
+	// only clears when that peer's listener returns, which can happen long after
+	// this listener started. Retry the unresolved queue on an interval so a
+	// returning peer gets its messages without anyone restarting the listener.
+	// Skips work while a drain is already in flight; best-effort in background.
+	if (!outboxDrainTimer) {
+		outboxDrainTimer = setInterval(() => {
+			if (outboxDrainInFlight) return;
+			outboxDrainInFlight = true;
+			resumeUnresolvedOutbox()
+					.catch(() => {
+						/* best-effort: retried on the next interval tick */
+					})
+					.finally(() => {
+						outboxDrainInFlight = false;
+					});
+		}, 60_000);
+		outboxDrainTimer.unref();
+	}
 	return agent;
 }
 
@@ -409,6 +430,9 @@ export function stopWireListener(): void {
  autoListenPaused = true;
 	if (leaseTimer) clearInterval(leaseTimer);
 	leaseTimer = undefined;
+	if (outboxDrainTimer) clearInterval(outboxDrainTimer);
+	outboxDrainTimer = undefined;
+	outboxDrainInFlight = false;
 
 	if (listener) {
 		listener.stop();
