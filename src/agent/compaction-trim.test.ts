@@ -1,19 +1,22 @@
 import { describe, it, expect } from "bun:test";
 import {
+	compactObservationDilation,
+	contextBudgetFits,
+	DEFAULT_THRESHOLD_TOKENS,
 	estimateTokens,
+	fitContextBudget,
+	messageTokens,
+	OBSERVATION_DILATION_THRESHOLD_TOKENS,
+	observationTokens,
 	parseToolResultTrimMode,
+	resolveCompactionThreshold,
+	resolveRecentToolOutputCap,
+	sanitizeToolPairs,
+	shouldCompact,
+	toolCallsJsonLength,
 	trimAgedToolResults,
 	trimAgedToolResultsDependencyAware,
 	trimToolOutputs,
-	sanitizeToolPairs,
-	fitContextBudget,
-	resolveCompactionThreshold,
-	resolveRecentToolOutputCap,
-	shouldCompact,
-	DEFAULT_THRESHOLD_TOKENS,
-	OBSERVATION_DILATION_THRESHOLD_TOKENS,
-	observationTokens,
-	compactObservationDilation,
 } from "./compaction.ts";
 import { rememberContextWindow } from "./context-window.ts";
 import type { ConversationMessage } from "../types/core.ts";
@@ -688,4 +691,126 @@ describe("working set under pressure", () => {
 it("fails explicitly when an unanswered image cannot fit", () => {
 	const photo = msg({ type: "user", content: "inspect", images: [{ url: "data:image/png;base64,a" }] } as any);
 	expect(() => fitContextBudget([photo], 512)).toThrow("context budget exceeded");
+});
+
+describe("toolCallsJsonLength memoization & mutation safety", () => {
+	it("matches JSON.stringify().length for empty, normal, and mutated toolCalls", () => {
+		const emptyMsg = msg({ type: "assistant", content: "none", toolCalls: [] });
+		expect(toolCallsJsonLength([])).toBe(2);
+		expect(messageTokens(emptyMsg)).toBe(Math.ceil((4 + 2) / 2.5));
+
+		const tc = { id: "c1", name: "Write", input: { file_path: "a.ts", content: "hello" } };
+		const assistant = msg({ type: "assistant", content: "ok", toolCalls: [tc] });
+		if (assistant.type !== "assistant" || !assistant.toolCalls) throw new Error("expected assistant");
+
+		expect(toolCallsJsonLength(assistant.toolCalls)).toBe(JSON.stringify(assistant.toolCalls).length);
+		const t1 = messageTokens(assistant);
+
+		// Replace input object reference in place -> cache must invalidate immediately.
+		tc.input = { file_path: "a.ts", content: "x".repeat(5_000) };
+		expect(toolCallsJsonLength(assistant.toolCalls)).toBe(JSON.stringify(assistant.toolCalls).length);
+		expect(messageTokens(assistant)).toBeGreaterThan(t1 + 1_000);
+
+		// Push an additional tool call -> array length change invalidates cache.
+		assistant.toolCalls.push({ id: "c2", name: "Read", input: { file_path: "b.ts" } });
+		expect(toolCallsJsonLength(assistant.toolCalls)).toBe(JSON.stringify(assistant.toolCalls).length);
+
+		// Mutate id/name/element reference -> invalidates cache.
+		assistant.toolCalls[1]!.name = "CustomVeryLongToolNameForInvalidation";
+		expect(toolCallsJsonLength(assistant.toolCalls)).toBe(JSON.stringify(assistant.toolCalls).length);
+		assistant.toolCalls[1] = { id: "c3", name: "Bash", input: { command: "echo ok" } };
+		expect(toolCallsJsonLength(assistant.toolCalls)).toBe(JSON.stringify(assistant.toolCalls).length);
+
+		// In-place mutation inside tc.input (property value, added/deleted key, nested array/object) -> invalidates cache.
+		const multi = msg({
+			type: "assistant",
+			content: "multi",
+			toolCalls: [
+				{
+					id: "m1",
+					name: "MultiEdit",
+					input: { file_path: "x.ts", edits: [{ old_string: "a", new_string: "b" }] },
+				},
+			],
+		});
+		if (multi.type !== "assistant" || !multi.toolCalls) throw new Error("expected assistant");
+		expect(toolCallsJsonLength(multi.toolCalls)).toBe(JSON.stringify(multi.toolCalls).length);
+		const multiTc = multi.toolCalls[0]!;
+		(multiTc.input.edits as Array<{ old_string: string; new_string: string }>)[0]!.new_string = "y".repeat(3_000);
+		expect(toolCallsJsonLength(multi.toolCalls)).toBe(JSON.stringify(multi.toolCalls).length);
+		(multiTc.input.edits as Array<{ old_string: string; new_string: string }>).push({
+			old_string: "c",
+			new_string: "z".repeat(1_500),
+		});
+		expect(toolCallsJsonLength(multi.toolCalls)).toBe(JSON.stringify(multi.toolCalls).length);
+		multiTc.input.extra = "added-in-place";
+		expect(toolCallsJsonLength(multi.toolCalls)).toBe(JSON.stringify(multi.toolCalls).length);
+		delete multiTc.input.extra;
+		expect(toolCallsJsonLength(multi.toolCalls)).toBe(JSON.stringify(multi.toolCalls).length);
+		multiTc.thoughtSignature = "sig-".repeat(200);
+		expect(toolCallsJsonLength(multi.toolCalls)).toBe(JSON.stringify(multi.toolCalls).length);
+
+		// Mutating assistant.content directly affects messageTokens immediately.
+		const beforeContent = messageTokens(multi);
+		multi.content = "w".repeat(1_000);
+		expect(messageTokens(multi)).toBeGreaterThan(beforeContent + 300);
+	});
+
+	it("handles custom toJSON objects without stale caching", () => {
+		let count = 0;
+		const calls = [
+			{
+				id: "dyn",
+				name: "Write",
+				input: {
+					toJSON() {
+						count++;
+						return { payload: "x".repeat(count * 100) };
+					},
+				},
+			},
+		] as unknown as NonNullable<Extract<ConversationMessage, { type: "assistant" }>["toolCalls"]>;
+		const len1 = toolCallsJsonLength(calls);
+		const len2 = toolCallsJsonLength(calls);
+		expect(len2).toBeGreaterThan(len1);
+	});
+
+	it("contextBudgetFits matches fitContextBudget early return across boundary budgets", () => {
+		const messages: ConversationMessage[] = [
+			msg({ type: "user", content: "start" }),
+			msg({
+				type: "assistant",
+				content: "writing",
+				toolCalls: [{ id: "w1", name: "Write", input: { file_path: "f.ts", content: "a".repeat(2_000) } }],
+			}),
+			msg({ type: "tool_result", toolCallId: "w1", toolName: "Write", content: "ok" }),
+		];
+		const exactCost = messages.reduce((sum, m) => sum + messageTokens(m) + 16, 0);
+		expect(contextBudgetFits(messages, exactCost)).toBe(true);
+		expect(fitContextBudget(messages, exactCost).changed).toBe(false);
+		expect(contextBudgetFits(messages, exactCost - 1)).toBe(false);
+		expect(contextBudgetFits(messages, Number.NaN)).toBe(false);
+	});
+
+	it("60 assistant turns with 52KB Write toolCalls complete 20 fitContextBudget passes fast", () => {
+		const payload = "x".repeat(52_000);
+		const messages: ConversationMessage[] = [msg({ type: "user", content: "start" })];
+		for (let i = 0; i < 60; i++) {
+			messages.push(
+				msg({
+					type: "assistant",
+					content: `turn ${i}`,
+					toolCalls: [{ id: `w-${i}`, name: "Write", input: { file_path: `f${i}.ts`, content: payload } }],
+				}),
+			);
+			messages.push(msg({ type: "tool_result", toolCallId: `w-${i}`, toolName: "Write", content: "ok" }));
+		}
+		const t0 = performance.now();
+		for (let i = 0; i < 20; i++) {
+			const res = fitContextBudget(messages, 2_000_000);
+			expect(res.changed).toBe(false);
+		}
+		const elapsed = performance.now() - t0;
+		expect(elapsed).toBeLessThan(50);
+	});
 });

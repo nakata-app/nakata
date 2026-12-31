@@ -50,6 +50,10 @@ const MAX_WALK_MS = 15_000;
 /** Per-directory readdir timeout (ms) so macOS TCC / hung mounts never stall the walk. */
 const READDIR_TIMEOUT_MS = 1_500;
 
+/** Maximum concurrent directory reads during a Glob walk. */
+const WALK_CONCURRENCY = 16;
+/** Maximum concurrent `stat()` calls when sorting matched files by mtime. */
+const STAT_CONCURRENCY = 64;
 /**
  * Entries processed between event-loop yields during the walk.
  */
@@ -201,7 +205,9 @@ export function extractGlobBaseDirectory(pattern: string): {
 //     the "exclude from Glob" use-case and add last-match-wins complexity.
 //     PARITY NOTE: if needed, adopt the `ignore` package (npm i ignore).
 
-type GitignoreMatcher = (relPath: string) => boolean;
+type GitignoreMatcher = (relPath: string, entryName: string, segments: readonly string[]) => boolean;
+
+const GLOB_META_RE = /[*?[{(\\]/;
 
 /**
  * Build a matcher from a single .gitignore line.
@@ -217,32 +223,46 @@ function buildLineMatcher(rawLine: string): GitignoreMatcher | null {
 
 	// Anchor: pattern has a slash in it (not counting a trailing slash already removed)
 	const hasSlash = p.includes("/");
+	const hasGlob = GLOB_META_RE.test(p);
 
 	if (hasSlash) {
 		// Leading slash → anchored to this .gitignore's root; strip it.
 		if (p.startsWith("/")) p = p.slice(1);
-		// Match the exact relative path or anything under it (dir-prefix).
+		if (!hasGlob) {
+			const prefix = `${p}/`;
+			return (relPath: string) => relPath === p || relPath.startsWith(prefix);
+		}
+		const subPattern = `${p}/**`;
 		return (relPath: string) =>
 			matchesGlob(relPath, p) ||
-			matchesGlob(relPath, `${p}/**`);
+			matchesGlob(relPath, subPattern);
 	}
 
+	if (!hasGlob) {
+		return (_relPath: string, entryName: string, segments: readonly string[]) => {
+			if (entryName === p) return true;
+			for (let i = 0; i < segments.length - 1; i++) {
+				if (segments[i] === p) return true;
+			}
+			return false;
+		};
+	}
+
+	const deepPattern = `**/${p}`;
 	// No slash: match against every path segment (any depth), and also the
 	// full relative path (handles patterns like 'dist' matching 'dist/index.js'
 	// by matching the 'dist' segment which triggers directory pruning in walk).
-	return (relPath: string) => {
-		// Test full relative path with '**/' prefix (catches files at any depth).
-		if (matchesGlob(relPath, `**/${p}`)) return true;
-		// Test each segment (so bare 'node_modules' prunes the dir node early).
-		for (const seg of relPath.split("/")) {
-			if (matchesGlob(seg, p)) return true;
+	return (relPath: string, entryName: string, segments: readonly string[]) => {
+		if (matchesGlob(entryName, p)) return true;
+		for (let i = 0; i < segments.length - 1; i++) {
+			if (matchesGlob(segments[i]!, p)) return true;
 		}
-		return false;
+		return matchesGlob(relPath, deepPattern);
 	};
 }
 
-/** A .gitignore scope: matchers derived from one .gitignore file + its base dir. */
-type IgnoreFrame = { base: string; matchers: GitignoreMatcher[] };
+/** A .gitignore scope: matchers derived from one .gitignore file + its base dir relative to searchRoot. */
+type IgnoreFrame = { relBaseFwd: string; matchers: GitignoreMatcher[] };
 
 /** Load .gitignore matchers for a directory. Returns null if no .gitignore. */
 async function loadGitignore(dir: string): Promise<GitignoreMatcher[] | null> {
@@ -259,17 +279,29 @@ async function loadGitignore(dir: string): Promise<GitignoreMatcher[] | null> {
 }
 
 /**
- * True if any in-scope .gitignore matches `fullPath`.
+ * True if any in-scope .gitignore matches `relFwdFromRoot`.
  * Each frame tests the path RELATIVE TO ITS OWN base directory.
  */
-function gitIgnored(fullPath: string, frames: IgnoreFrame[]): boolean {
-	for (const { base, matchers } of frames) {
-		const rel = relative(base, fullPath);
-		if (!rel || rel.startsWith("..")) continue;
-		// Normalize to forward slashes for matchesGlob consistency.
-		const relFwd = rel.split(sep).join("/");
-		for (const m of matchers) {
-			if (m(relFwd)) return true;
+function gitIgnored(relFwdFromRoot: string, entryName: string, frames: IgnoreFrame[]): boolean {
+	let rootSegments: string[] | undefined;
+	for (let f = 0; f < frames.length; f++) {
+		const { relBaseFwd, matchers } = frames[f]!;
+		let relFwd: string;
+		if (relBaseFwd === "") {
+			relFwd = relFwdFromRoot;
+		} else {
+			if (!relFwdFromRoot.startsWith(relBaseFwd) || relFwdFromRoot.charCodeAt(relBaseFwd.length) !== 47) {
+				continue;
+			}
+			relFwd = relFwdFromRoot.slice(relBaseFwd.length + 1);
+			if (!relFwd) continue;
+		}
+		const segments =
+			relBaseFwd === ""
+				? (rootSegments ??= relFwd.split("/"))
+				: relFwd.split("/");
+		for (let m = 0; m < matchers.length; m++) {
+			if (matchers[m]!(relFwd, entryName, segments)) return true;
 		}
 	}
 	return false;
@@ -277,13 +309,19 @@ function gitIgnored(fullPath: string, frames: IgnoreFrame[]): boolean {
 
 // ─── core walk ───────────────────────────────────────────────────────────────
 
-async function walk(
-	dir: string,
+interface WalkItem {
+	dir: string;
+	relDir: string;
+	relDirFwd: string;
+	frames: IgnoreFrame[];
+	isRoot: boolean;
+}
+
+async function walkConcurrent(
 	searchRoot: string,
 	pattern: string,
 	hidden: boolean,
 	respectGitignore: boolean,
-	frames: IgnoreFrame[],
 	matches: string[],
 	hitLimit: { value: boolean },
 	counter: { value: number },
@@ -291,90 +329,154 @@ async function walk(
 	skipHomeAtRoot: boolean,
 	signal: AbortSignal | undefined,
 ): Promise<void> {
-	if (hitLimit.value || signal?.aborted) return;
-	if (Date.now() >= deadlineMs || counter.value >= MAX_VISITED_ENTRIES) {
-		hitLimit.value = true;
-		return;
-	}
+	const queue: (WalkItem | undefined)[] = [
+		{ dir: searchRoot, relDir: "", relDirFwd: "", frames: [], isRoot: true },
+	];
+	let head = 0;
+	let inFlight = 0;
+	let finished = false;
+	let resolveDone!: () => void;
+	const done = new Promise<void>((res) => {
+		resolveDone = res;
+	});
 
-	let localFrames = frames;
-	if (respectGitignore) {
-		const m = await loadGitignore(dir);
-		if (m) localFrames = [...frames, { base: dir, matchers: m }];
-	}
+	const finishIfIdle = () => {
+		if (!finished && inFlight === 0 && (head >= queue.length || hitLimit.value || signal?.aborted)) {
+			finished = true;
+			resolveDone();
+		}
+	};
 
-	const entries = await readdirWithTimeout(dir, signal);
-	if (!entries) return; // unreadable, aborted, or hung TCC/mount dir
-
-	const isRoot = dir === searchRoot;
-	for (const entry of entries) {
+	const processDir = async (item: WalkItem): Promise<void> => {
 		if (hitLimit.value || signal?.aborted) return;
+		if (Date.now() >= deadlineMs || counter.value >= MAX_VISITED_ENTRIES) {
+			hitLimit.value = true;
+			return;
+		}
 
-		// Periodically hand control back to the event loop and check time/entry budgets.
-		if (++counter.value % YIELD_EVERY === 0) {
-			if (Date.now() >= deadlineMs || counter.value >= MAX_VISITED_ENTRIES) {
-				hitLimit.value = true;
-				return;
+		const entries = await readdirWithTimeout(item.dir, signal);
+		if (!entries || hitLimit.value || signal?.aborted) return;
+
+		let localFrames = item.frames;
+		if (respectGitignore) {
+			let hasGitignore = false;
+			for (let i = 0; i < entries.length; i++) {
+				const e = entries[i]!;
+				if (e.name === ".gitignore" && !e.isDirectory()) {
+					hasGitignore = true;
+					break;
+				}
 			}
-			await yieldToEventLoop();
+			if (hasGitignore) {
+				const m = await loadGitignore(item.dir);
+				if (m) localFrames = [...item.frames, { relBaseFwd: item.relDirFwd, matchers: m }];
+			}
 		}
 
-		// Hidden gate: when disabled, skip all dot-entries (files + dirs).
-		if (!hidden && entry.name.startsWith(".")) continue;
+		for (let i = 0; i < entries.length; i++) {
+			if (hitLimit.value || signal?.aborted) return;
 
-		// Skip macOS TCC / cache / media directories when globbing from ~ unless targeted.
-		if (
-			isRoot &&
-			skipHomeAtRoot &&
-			entry.isDirectory() &&
-			HOME_SKIP_DIRS.has(entry.name) &&
-			!pattern.includes(entry.name)
-		) {
-			continue;
-		}
-
-		// Always prune VCS dirs and massive node_modules dependencies unless explicitly targeted
-		if (
-			entry.isDirectory() &&
-			(VCS_DIRS.has(entry.name) ||
-				(entry.name === "node_modules" && !pattern.includes("node_modules")))
-		) {
-			continue;
-		}
-
-		const fullPath = join(dir, entry.name);
-
-		// Drop gitignore'd paths (files and dirs) before any further work.
-		if (respectGitignore && gitIgnored(fullPath, localFrames)) continue;
-
-		// isDirectory() / isFile() return false for symlinks → symlinks skipped
-		// (no cycle following), matching ripgrep's default behaviour.
-		if (entry.isDirectory()) {
-			await walk(
-				fullPath,
-				searchRoot,
-				pattern,
-				hidden,
-				respectGitignore,
-				localFrames,
-				matches,
-				hitLimit,
-				counter,
-				deadlineMs,
-				false,
-				signal,
-			);
-		} else if (entry.isFile()) {
-			const relativePath = relative(searchRoot, fullPath);
-			if (matchesGlob(relativePath, pattern)) {
-				matches.push(fullPath);
-				if (matches.length >= MAX_SCAN_MATCHES) {
+			if (++counter.value % YIELD_EVERY === 0) {
+				if (Date.now() >= deadlineMs || counter.value >= MAX_VISITED_ENTRIES) {
 					hitLimit.value = true;
 					return;
 				}
+				await yieldToEventLoop();
+				if (hitLimit.value || signal?.aborted) return;
+			}
+
+			const entry = entries[i]!;
+			const name = entry.name;
+
+			// Hidden gate: when disabled, skip all dot-entries (files + dirs).
+			if (!hidden && name.startsWith(".")) continue;
+
+			const isDir = entry.isDirectory();
+			const isFile = !isDir && entry.isFile();
+			// isDirectory() / isFile() return false for symlinks → symlinks skipped.
+			if (!isDir && !isFile) continue;
+
+			// Skip macOS TCC / cache / media directories when globbing from ~ unless targeted.
+			if (
+				item.isRoot &&
+				skipHomeAtRoot &&
+				isDir &&
+				HOME_SKIP_DIRS.has(name) &&
+				!pattern.includes(name)
+			) {
+				continue;
+			}
+
+			// Always prune VCS dirs and massive node_modules dependencies unless explicitly targeted
+			if (
+				isDir &&
+				(VCS_DIRS.has(name) ||
+					(name === "node_modules" && !pattern.includes("node_modules")))
+			) {
+				continue;
+			}
+
+			const relPath = item.relDir ? `${item.relDir}${sep}${name}` : name;
+			const relFwd =
+				sep === "/"
+					? relPath
+					: item.relDirFwd
+						? `${item.relDirFwd}/${name}`
+						: name;
+
+			// Drop gitignore'd paths (files and dirs) before any further work.
+			if (respectGitignore && localFrames.length > 0 && gitIgnored(relFwd, name, localFrames)) {
+				continue;
+			}
+
+			const fullPath = `${item.dir}${sep}${name}`;
+
+			if (isDir) {
+				queue.push({
+					dir: fullPath,
+					relDir: relPath,
+					relDirFwd: relFwd,
+					frames: localFrames,
+					isRoot: false,
+				});
+			} else if (matchesGlob(relPath, pattern)) {
+				if (matches.length < MAX_SCAN_MATCHES) {
+					matches.push(fullPath);
+					if (matches.length >= MAX_SCAN_MATCHES) {
+						hitLimit.value = true;
+						return;
+					}
+				}
 			}
 		}
-	}
+	};
+
+	const pump = () => {
+		if (finished) return;
+		if (hitLimit.value || signal?.aborted) {
+			finishIfIdle();
+			return;
+		}
+		while (
+			inFlight < WALK_CONCURRENCY &&
+			head < queue.length &&
+			!hitLimit.value &&
+			!signal?.aborted
+		) {
+			const item = queue[head];
+			queue[head++] = undefined;
+			if (!item) continue;
+			inFlight++;
+			processDir(item).finally(() => {
+				inFlight--;
+				pump();
+			});
+		}
+		finishIfIdle();
+	};
+
+	pump();
+	await done;
 }
 
 // ─── Tool implementation ──────────────────────────────────────────────────────
@@ -473,21 +575,20 @@ export const globTool: Tool = {
 		}
 
 		// ── walk ─────────────────────────────────────────────────────────────
+		const normRoot = resolve(searchRoot);
 		const hidden = globHidden();
 		const respectGitignore = !globNoIgnore();
 		const matches: string[] = [];
 		const hitLimit = { value: false };
 		const counter = { value: 0 };
 		const deadlineMs = Date.now() + MAX_WALK_MS;
-		const skipHomeAtRoot = resolve(searchRoot) === resolve(homedir());
+		const skipHomeAtRoot = normRoot === resolve(homedir());
 
-		await walk(
-			searchRoot,
-			searchRoot,
+		await walkConcurrent(
+			normRoot,
 			searchPattern,
 			hidden,
 			respectGitignore,
-			[],
 			matches,
 			hitLimit,
 			counter,
@@ -509,19 +610,29 @@ export const globTool: Tool = {
 		}
 
 		// ── sort by mtime descending (newest first) ──────────────────────────
-		const withMtime: { path: string; mtime: number }[] = [];
-		for (let i = 0; i < matches.length; i++) {
-			if (ctx.signal?.aborted) break;
-			if (i > 0 && i % YIELD_EVERY === 0) await yieldToEventLoop();
-			let mtime = 0;
-			try {
-				mtime = (await stat(matches[i])).mtimeMs;
-			} catch {
-				// raced deletion, treat as oldest
+		const withMtime: { path: string; mtime: number }[] = new Array(matches.length);
+		const statWorkers = Math.min(STAT_CONCURRENCY, matches.length);
+		let nextIdx = 0;
+		const runStatWorker = async () => {
+			while (true) {
+				if (ctx.signal?.aborted) return;
+				const idx = nextIdx++;
+				if (idx >= matches.length) return;
+				const p = matches[idx]!;
+				let mtime = 0;
+				try {
+					mtime = (await stat(p)).mtimeMs;
+				} catch {
+					// raced deletion, treat as oldest
+				}
+				withMtime[idx] = { path: p, mtime };
 			}
-			withMtime.push({ path: matches[i], mtime });
+		};
+		await Promise.all(Array.from({ length: statWorkers }, runStatWorker));
+		if (ctx.signal?.aborted) {
+			return { content: "Glob search cancelled.", isError: true };
 		}
-		withMtime.sort((a, b) => b.mtime - a.mtime);
+		withMtime.sort((a, b) => b.mtime - a.mtime || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
 		// ── cap + relativize ─────────────────────────────────────────────────
 		const truncated = withMtime.length > DEFAULT_LIMIT || hitLimit.value;

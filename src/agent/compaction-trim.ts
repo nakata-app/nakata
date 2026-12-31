@@ -3,12 +3,160 @@
 // compression, and dependency-aware aged tool-result trimming extracted from
 // src/agent/compaction.ts.
 
-import type { ConversationMessage } from "../types/core.ts";
+import type { ConversationMessage, ToolCall } from "../types/core.ts";
 
 export const CHARS_PER_TOKEN = 2.5;
 const DEFAULT_KEEP_RECENT = 6;
 const DEFAULT_MAX_TOOL_CHARS = 60_000;
 const DEFAULT_DILATED_OBSERVATION_CHARS = 2_000;
+
+interface ObjectGuard {
+	kind: "obj";
+	target: Record<string, unknown>;
+	keyCount: number;
+	keys: string[];
+	vals: unknown[];
+}
+
+interface ArrayGuard {
+	kind: "arr";
+	target: unknown[];
+	len: number;
+	vals: unknown[];
+}
+
+type ContainerGuard = ObjectGuard | ArrayGuard;
+
+interface ToolCallsMemoEntry {
+	len: number;
+	elements: ToolCall[];
+	guards: ContainerGuard[];
+	chars: number;
+}
+
+const toolCallsLengthCache = new WeakMap<readonly ToolCall[], ToolCallsMemoEntry>();
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (value == null || typeof value !== "object" || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function collectContainerGuards(
+	root: unknown,
+	guards: ContainerGuard[],
+	seen: Set<object>,
+	budget: { remaining: number },
+	depth: number,
+): boolean {
+	if (root == null || typeof root !== "object") {
+		return typeof root !== "function";
+	}
+	if (seen.has(root)) return true;
+	if (depth > 4 || budget.remaining <= 0) return false;
+	if (typeof (root as { toJSON?: unknown }).toJSON === "function") return false;
+	seen.add(root);
+
+	if (Array.isArray(root)) {
+		const len = root.length;
+		if (len > budget.remaining) return false;
+		budget.remaining -= len + 1;
+		const vals = new Array<unknown>(len);
+		for (let i = 0; i < len; i++) {
+			const desc = Object.getOwnPropertyDescriptor(root, i);
+			if (desc && (desc.get || desc.set)) return false;
+			const v = root[i];
+			if (!collectContainerGuards(v, guards, seen, budget, depth + 1)) return false;
+			vals[i] = v;
+		}
+		guards.push({ kind: "arr", target: root, len, vals });
+		return true;
+	}
+
+	if (!isPlainObject(root)) return false;
+	const keys = Object.keys(root);
+	if (keys.length > budget.remaining) return false;
+	budget.remaining -= keys.length + 1;
+
+	const vals = new Array<unknown>(keys.length);
+	for (let i = 0; i < keys.length; i++) {
+		const k = keys[i]!;
+		const desc = Object.getOwnPropertyDescriptor(root, k);
+		if (!desc || desc.get || desc.set) return false;
+		const v = desc.value;
+		if (!collectContainerGuards(v, guards, seen, budget, depth + 1)) return false;
+		vals[i] = v;
+	}
+	guards.push({ kind: "obj", target: root, keyCount: keys.length, keys, vals });
+	return true;
+}
+
+function guardsValid(guards: readonly ContainerGuard[]): boolean {
+	for (let i = 0; i < guards.length; i++) {
+		const g = guards[i]!;
+		if (g.kind === "arr") {
+			const arr = g.target;
+			if (arr.length !== g.len) return false;
+			for (let j = 0; j < g.len; j++) {
+				const v = arr[j];
+				const expected = g.vals[j];
+				if (v !== expected && !(Number.isNaN(v) && Number.isNaN(expected))) return false;
+			}
+		} else {
+			const obj = g.target;
+			if (Object.keys(obj).length !== g.keyCount) return false;
+			const { keys, vals } = g;
+			for (let j = 0; j < keys.length; j++) {
+				const k = keys[j]!;
+				if (!Object.hasOwn(obj, k)) return false;
+				const v = obj[k];
+				const expected = vals[j];
+				if (v !== expected && !(Number.isNaN(v) && Number.isNaN(expected))) return false;
+			}
+		}
+	}
+	return true;
+}
+
+/**
+ * Serialized char length of `toolCalls` (`JSON.stringify(toolCalls).length`),
+ * memoized per `toolCalls` array reference with an O(k) structural guard
+ * covering array length, element identity, `ToolCall` fields, and shallow/nested
+ * `input` plain containers so any in-place or reference replacement invalidates immediately.
+ */
+export function toolCallsJsonLength(toolCalls: readonly ToolCall[]): number {
+	const len = toolCalls.length;
+	if (len === 0) return 2;
+	const cached = toolCallsLengthCache.get(toolCalls);
+	if (cached && cached.len === len) {
+		let valid = true;
+		for (let i = 0; i < len; i++) {
+			if (toolCalls[i] !== cached.elements[i]) {
+				valid = false;
+				break;
+			}
+		}
+		if (valid && guardsValid(cached.guards)) return cached.chars;
+	}
+	const chars = JSON.stringify(toolCalls).length;
+	const elements = new Array<ToolCall>(len);
+	const guards: ContainerGuard[] = [];
+	const seen = new Set<object>();
+	const budget = { remaining: Math.max(128, len * 32) };
+	let cacheable = true;
+	for (let i = 0; i < len; i++) {
+		const tc = toolCalls[i]!;
+		if (tc == null || typeof tc !== "object" || !collectContainerGuards(tc, guards, seen, budget, 0)) {
+			cacheable = false;
+			break;
+		}
+		elements[i] = tc;
+	}
+	if (cacheable) {
+		toolCallsLengthCache.set(toolCalls, { len, elements, guards, chars });
+	}
+	return chars;
+}
 
 /**
  * Proactive observation-dilation ceiling (arXiv:2610.22192 Section 1 & 3.1):
@@ -22,7 +170,7 @@ export function messageTokens(m: ConversationMessage): number {
 	let chars = m.content.length;
 	if (m.type === "assistant") {
 		if (m.thinking) chars += m.thinking.length;
-		if (m.toolCalls) chars += JSON.stringify(m.toolCalls).length;
+		if (m.toolCalls) chars += toolCallsJsonLength(m.toolCalls);
 	}
 	if (m.type === "tool_result") {
 		chars += m.toolName.length;

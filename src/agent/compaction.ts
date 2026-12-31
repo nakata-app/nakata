@@ -60,6 +60,7 @@ export {
 	type RetainWindow,
 	sanitizeToolPairs,
 	type ToolResultTrimMode,
+	toolCallsJsonLength,
 	trimAgedToolResults,
 	trimAgedToolResultsDependencyAware,
 	trimToolOutputs,
@@ -117,6 +118,20 @@ const DEFAULT_KEEP_RECENT = 6;
 const DEFAULT_MAX_TOOL_CHARS = 60_000;
 const COMPACT_MAX_OUTPUT_TOKENS = 4_096;
 
+function messageBudgetCost(m: ConversationMessage): number {
+	return messageTokens(m) + 16 + (m.type === "user" ? (m.images?.length ?? 0) * 4096 : 0);
+}
+
+/** Fast O(n) check matching `fitContextBudget`'s exact early-return condition (`originalTotal <= budgetTokens`). */
+export function contextBudgetFits(messages: readonly ConversationMessage[], budgetTokens: number): boolean {
+	let total = 0;
+	for (let i = 0; i < messages.length; i++) {
+		total += messageBudgetCost(messages[i]!);
+		if (total > budgetTokens) return false;
+	}
+	return total <= budgetTokens;
+}
+
 /** Bound one request without another model call. Keep instructions and the
  * newest assistant/tool group; older groups are evicted only as whole units.
  * This changes the provider working set, never the persisted transcript. */
@@ -126,8 +141,7 @@ export function fitContextBudget(
 ): { messages: ConversationMessage[]; changed: boolean } {
 	// Cache exact per-message costs including the original per-message rounding.
 	// Only changed payloads will trigger a new toolCalls serialization.
-	const messageCost = (m: ConversationMessage): number => messageTokens(m) + 16
-		+ (m.type === "user" ? (m.images?.length ?? 0) * 4096 : 0);
+	const messageCost = messageBudgetCost;
 	const originalCosts = messages.map(messageCost);
 	const originalTotal = originalCosts.reduce((sum, cost) => sum + cost, 0);
 	if (originalTotal <= budgetTokens) return { messages, changed: false };
@@ -142,24 +156,28 @@ export function fitContextBudget(
 	// Recent tool blobs are not exempt from the global budget. Start with a
 	// fair share, retaining a head/tail excerpt and explicit truncation marker.
 	// The latest group is excluded here; it is protected below.
-	const results = messages.filter(m => m.type === "tool_result");
+	let resultCount = 0;
 	let nonResultCost = 0;
 	for (let i = 0; i < messages.length; i++) {
-		if (messages[i]!.type !== "tool_result") nonResultCost += originalCosts[i]!;
+		if (messages[i]!.type === "tool_result") resultCount++;
+		else nonResultCost += originalCosts[i]!;
 	}
-	const perResultRaw = Math.max(256, Math.floor((budgetTokens - nonResultCost - results.length * 16) * CHARS_PER_TOKEN / Math.max(1, results.length)));
+	const perResultRaw = Math.max(256, Math.floor((budgetTokens - nonResultCost - resultCount * 16) * CHARS_PER_TOKEN / Math.max(1, resultCount)));
 	// Quantize the per-blob cap to powers of two: the fair share drifts by a few
 	// chars on every turn, and re-truncating already-sent blobs at a new length
 	// rewrites the prompt prefix, which invalidates the provider prompt cache on
 	// every single turn. Bucketing keeps earlier blobs byte-identical until the
 	// share crosses a doubling boundary.
-	const perResult = results.length && perResultRaw > 256
+	const perResult = resultCount && perResultRaw > 256
 		? 2 ** Math.floor(Math.log2(perResultRaw))
 		: perResultRaw;
-	let bounded = [
-		...trimToolOutputs(messages.slice(0, latestStart), perResult),
-		...messages.slice(latestStart),
-	];
+	let bounded = messages.slice();
+	for (let i = 0; i < latestStart; i++) {
+		const m = bounded[i]!;
+		if (m.type === "tool_result" && m.content.length > perResult) {
+			bounded[i] = { ...m, content: truncateWithDiagnostics(m.content, perResult) };
+		}
+	}
 	const marker: ConversationMessage = { type: "system", content: "[Context budget: older assistant/tool history omitted; full results remain in the session transcript. Re-read specific files if needed.]" };
 	// The latest group may hold required retained reasoning/tool arguments.
 	// Never splice that group. Its payloads shrink only as a last resort below
@@ -249,15 +267,19 @@ export function fitContextBudget(
 	// invariant. Incremental cost updates avoid rescoring untouched toolCalls.
 	const lastRetainedAssistant = bounded.findLastIndex((m) => m.type === "assistant");
 	const update = (mapper: (m: ConversationMessage, index: number) => ConversationMessage): void => {
-		bounded = bounded.map((m, i) => {
+		let nextArr: ConversationMessage[] | undefined;
+		for (let i = 0; i < bounded.length; i++) {
+			const m = bounded[i]!;
 			const next = mapper(m, i);
 			if (next !== m) {
+				nextArr ??= bounded.slice();
+				nextArr[i] = next;
 				const cost = messageCost(next);
 				total += cost - costs[i]!;
 				costs[i] = cost;
 			}
-			return next;
-		});
+		}
+		if (nextArr) bounded = nextArr;
 	};
 	// Under pressure, discard stale generated context before cutting the
 	// user's actual request. Never remove the active turn's instructions.
