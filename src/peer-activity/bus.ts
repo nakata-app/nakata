@@ -132,6 +132,36 @@ function assertPeerActivityPathSafe(
 	}
 }
 
+// Length of an incomplete UTF-8 sequence at the end of a byte window (0 when
+// the window ends on a character boundary). Only lead + continuation bytes are
+// considered; invalid lead bytes (0xC0/0xC1, 0xF5-0xFF) are left in the decoded
+// text as before so a malformed file cannot stall the cursor on a byte that will
+// never become a valid character.
+function incompleteUtf8TailLength(buf: Buffer): number {
+	for (let back = 1; back <= 3 && back <= buf.length; back++) {
+		const lead = buf[buf.length - back];
+		if (lead === undefined) break;
+		if (lead >= 0xc0) {
+			const expected =
+				lead >= 0xf0 && lead <= 0xf4
+					? 4
+					: lead >= 0xe0 && lead <= 0xef
+						? 3
+						: lead >= 0xc2 && lead <= 0xdf
+							? 2
+							: 0;
+			if (expected === 0) return 0;
+			for (let j = buf.length - back + 1; j < buf.length; j++) {
+				const c = buf[j]!;
+				if (c < 0x80 || c > 0xbf) return 0;
+			}
+			return expected > back ? back : 0;
+		}
+		if (lead < 0x80) return 0;
+	}
+	return 0;
+}
+
 function bounded(value: string | undefined, max = MAX_EVENT_CHARS): string | undefined {
 	if (value === undefined) return undefined;
 	return value.length <= max ? value : `${value.slice(0, max)}\n[truncated]`;
@@ -333,8 +363,13 @@ export function createPeerActivityPoller(options: PeerActivityPollerOptions): {
 		try {
 			const buffer = Buffer.alloc(available);
 			const read = readSync(fd, buffer, 0, available, cursor.offset);
-			cursor.offset += read;
-			let text = cursor.partial + buffer.subarray(0, read).toString("utf8");
+			// A read can land in the middle of a multi-byte UTF-8 sequence. Hold
+			// back the incomplete trailing bytes (do not advance the byte offset
+			// past them) so the next poll re-reads them from the char boundary.
+			const decodedBytes = buffer.subarray(0, read);
+			const utf8Tail = incompleteUtf8TailLength(decodedBytes);
+			cursor.offset += read - utf8Tail;
+			let text = cursor.partial + decodedBytes.subarray(0, read - utf8Tail).toString("utf8");
 			if (cursor.skipLeadingPartial) {
 				const firstNewline = text.indexOf("\n");
 				if (firstNewline >= 0) text = text.slice(firstNewline + 1);

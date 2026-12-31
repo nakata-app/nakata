@@ -37,7 +37,14 @@ function splitIncompleteUtf8Tail(buf: Buffer): [Buffer, Buffer] {
 		const lead = buf[buf.length - back];
 		if (lead === undefined) break;
 		if (lead >= 0xc0) {
-			const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc2 ? 2 : 0;
+			const expected =
+				lead >= 0xf0 && lead <= 0xf4
+					? 4
+					: lead >= 0xe0 && lead <= 0xef
+						? 3
+						: lead >= 0xc2 && lead <= 0xdf
+							? 2
+							: 0;
 			if (expected === 0) return [buf, Buffer.alloc(0)];
 			for (let j = buf.length - back + 1; j < buf.length; j++) {
 				const c = buf[j]!;

@@ -1,11 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -135,4 +137,51 @@ test("peer activity writer refuses a symlinked event file", () => {
 		() => new PeerActivityWriter(cwd, sessionId, "ChatGPT Peer", activityHome),
 	).toThrow("peer activity refuses symlink");
 	expect(readFileSync(victim, "utf8")).toBe("keep-me\n");
+});
+
+test("peer activity poller re-reads a UTF-8 character split at the read-window boundary", () => {
+	const cwd = tempRoot();
+	const activityHome = tempRoot();
+	const sessionId = "55555555-5555-4555-8555-555555555555";
+	const writer = new PeerActivityWriter(cwd, sessionId, "ChatGPT Peer", activityHome);
+	writer.sessionStart();
+	// Start the cursor at the current EOF (no replay), then append fresh bytes.
+	const old = new Date(Date.now() - 3_600_000);
+	utimesSync(writer.path, old, old);
+
+	const MAX = 256 * 1024;
+	const base = {
+		v: 1 as const,
+		sessionId,
+		pid: 1,
+		createdAt: Date.now(),
+		type: "tool_output" as const,
+		actor: "ChatGPT Peer",
+		callId: "c1",
+	};
+	const smallBytes = Buffer.from(`${JSON.stringify({ ...base, seq: 3, chunk: "ağb" })}\n`, "utf8");
+	const charPos = smallBytes.indexOf(Buffer.from("ğ", "utf8"));
+	// Pad with one complete valid line so the first read window (MAX bytes) ends on the lead byte of 'ğ'.
+	const padLine = (pad: string) => `${JSON.stringify({ ...base, seq: 2, chunk: pad })}\n`;
+	const emptyLen = Buffer.byteLength(padLine(""), "utf8");
+	const padLen = MAX - 1 - charPos - emptyLen;
+	const padBytes = Buffer.from(padLine("x".repeat(padLen)), "utf8");
+
+	const events: PeerActivityEvent[] = [];
+	const poller = createPeerActivityPoller({
+		cwd,
+		activityHome,
+		onEvent: (event) => events.push(event),
+		initialReplayMs: 0,
+	});
+	poller.pollNow(); // cursor at the pre-append EOF
+	appendFileSync(writer.path, Buffer.concat([padBytes, smallBytes.subarray(0, charPos + 1)]));
+	poller.pollNow(); // read window ends on the lead byte of 'ğ'
+	appendFileSync(writer.path, smallBytes.subarray(charPos + 1));
+	poller.pollNow();
+	poller.pollNow();
+
+	const chunks = events.filter((e) => e.type === "tool_output").map((e) => (e as { chunk: string }).chunk);
+	expect(chunks.some((c) => c.includes("\uFFFD"))).toBe(false);
+	expect(chunks).toContain("ağb");
 });
