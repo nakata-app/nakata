@@ -245,13 +245,28 @@ function writeJsonArray<T>(path: string, data: T[]): void {
   atomicWriteFile(path, JSON.stringify(data, null, 2) + "\n");
 }
 
-function appendMetaLog(path: string, value: unknown): void {
+function recentLogSlice<T>(existing: readonly T[], appended: readonly T[]): T[] {
+  if (appended.length >= PROPOSAL_LOG_WINDOW) {
+    return appended.slice(-PROPOSAL_LOG_WINDOW);
+  }
+  const keepExisting = PROPOSAL_LOG_WINDOW - appended.length;
+  return existing.length > keepExisting
+    ? [...existing.slice(-keepExisting), ...appended]
+    : [...existing, ...appended];
+}
+
+function appendMetaLogBatch(path: string, values: readonly unknown[]): void {
+  if (values.length === 0) return;
   assertNoSymlinkAncestors(path, META_LABEL);
   // Validate every existing JSONL line before replacing anything. The store
   // lock serializes writers; atomic rename prevents partial log truncation.
   const existing = readJsonLines<unknown>(path);
-  const recent = [...existing, value].slice(-PROPOSAL_LOG_WINDOW);
+  const recent = recentLogSlice(existing, values);
   atomicWriteFile(path, recent.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
+
+function appendMetaLog(path: string, value: unknown): void {
+  appendMetaLogBatch(path, [value]);
 }
 
 function withMetaLock<T>(home: string, callback: (paths: MetaPaths) => T): T {
@@ -551,6 +566,8 @@ export function generateProposals(
       .map((entry) => [improvementIdentity(entry), entry]));
     const newProposals: ImprovementProposal[] = [];
 
+    const pendingLogs: unknown[] = [];
+
     for (const pattern of patterns) {
       if (pattern.confidence < CONFIDENCE_THRESHOLD) continue;
 
@@ -576,7 +593,7 @@ export function generateProposals(
       existing.push(proposal);
       existingIdentities.add(identity);
       openByIdentity.set(identity, proposal);
-      appendMetaLog(paths.proposalLog, {
+      pendingLogs.push({
         at: proposal.createdAt,
         action: "create",
         proposalId: proposal.id,
@@ -586,6 +603,7 @@ export function generateProposals(
     }
 
     writeJsonArray(paths.proposals, existing);
+    appendMetaLogBatch(paths.proposalLog, pendingLogs);
     return newProposals;
   });
 }
@@ -746,27 +764,121 @@ export function validateProposal(
   });
 }
 
-/**
- * Accept a validated proposal into durable evidence. This does not mutate source/config.
- * Without Sleep held-out PromotionEvidence, proposals remain strictly "scoped" (Wake)
- * and never receive unverified "permanent" promotion.
- */
-export function acceptProposal(
-  proposalId: string,
-  home: string = runtimeHome(),
-  promotion?: PromotionEvidence,
-): boolean {
-  return withMetaLock(home, (paths) => {
-    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
-    const proposal = proposals.find((p) => p.id === proposalId);
+export interface MetaPromotionBatchContext {
+  readonly root: string;
+  readonly proposalsById: ReadonlyMap<string, ImprovementProposal>;
+  hasEvaluation(evaluationId: string): EvaluationLedgerEntry | undefined;
+  accept(proposalId: string, promotion?: PromotionEvidence): boolean;
+  reject(proposalId: string, reason: string): boolean;
+  flush(): void;
+}
+
+function createMetaBatchContext(paths: MetaPaths): MetaPromotionBatchContext {
+  const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
+  const proposalsById = new Map<string, ImprovementProposal>();
+  for (const proposal of proposals) {
+    if (!proposalsById.has(proposal.id)) {
+      proposalsById.set(proposal.id, proposal);
+    }
+  }
+
+  let hashToIds: Map<string, Set<string>> | null = null;
+  let applied: ImprovementProposal[] | null = null;
+  let appliedIndexById: Map<string, number> | null = null;
+  let hasDuplicateAppliedIds = false;
+  let ledger: EvaluationLedgerEntry[] | null = null;
+  let evalById: Map<string, EvaluationLedgerEntry> | null = null;
+
+  let proposalsDirty = false;
+  let appliedDirty = false;
+  let evalDirty = false;
+  const pendingLogs: unknown[] = [];
+
+  const ensureHashIndex = (): Map<string, Set<string>> => {
+    if (hashToIds) return hashToIds;
+    hashToIds = new Map();
+    for (const other of proposals) {
+      const hash = other.proposalHash ?? computeProposalHash(other);
+      let ids = hashToIds.get(hash);
+      if (!ids) {
+        ids = new Set();
+        hashToIds.set(hash, ids);
+      }
+      ids.add(other.id);
+    }
+    return hashToIds;
+  };
+
+  const ensureLedger = (): { ledger: EvaluationLedgerEntry[]; evalById: Map<string, EvaluationLedgerEntry> } => {
+    if (!ledger || !evalById) {
+      ledger = readJsonArray<EvaluationLedgerEntry>(paths.evaluations);
+      evalById = new Map();
+      for (const entry of ledger) {
+        if (!evalById.has(entry.evaluationId)) {
+          evalById.set(entry.evaluationId, entry);
+        }
+      }
+    }
+    return { ledger, evalById };
+  };
+
+  const ensureApplied = (): { applied: ImprovementProposal[]; appliedIndexById: Map<string, number> } => {
+    if (!applied || !appliedIndexById) {
+      applied = readJsonArray<ImprovementProposal>(paths.applied);
+      appliedIndexById = new Map();
+      for (let i = 0; i < applied.length; i++) {
+        const id = applied[i]!.id;
+        if (appliedIndexById.has(id)) {
+          hasDuplicateAppliedIds = true;
+        } else {
+          appliedIndexById.set(id, i);
+        }
+      }
+    }
+    return { applied, appliedIndexById };
+  };
+
+  const flush = (): void => {
+    let recentLog: unknown[] | null = null;
+    if (pendingLogs.length > 0) {
+      assertNoSymlinkAncestors(paths.proposalLog, META_LABEL);
+      const existingLog = readJsonLines<unknown>(paths.proposalLog);
+      recentLog = recentLogSlice(existingLog, pendingLogs);
+    }
+    if (proposalsDirty) {
+      writeJsonArray(paths.proposals, proposals);
+      proposalsDirty = false;
+    }
+    if (appliedDirty && applied) {
+      writeJsonArray(paths.applied, applied);
+      appliedDirty = false;
+    }
+    if (evalDirty && ledger) {
+      writeJsonArray(paths.evaluations, ledger);
+      evalDirty = false;
+    }
+    if (recentLog !== null) {
+      atomicWriteFile(paths.proposalLog, recentLog.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+      pendingLogs.length = 0;
+    }
+  };
+
+  const hasEvaluation = (evaluationId: string): EvaluationLedgerEntry | undefined => {
+    const trimmed = evaluationId.trim();
+    if (!trimmed) return undefined;
+    return ensureLedger().evalById.get(trimmed);
+  };
+
+  const accept = (proposalId: string, promotion?: PromotionEvidence): boolean => {
+    const proposal = proposalsById.get(proposalId);
     if (!proposal) return false;
     if (proposal.holdoutRejected || proposal.status === "rejected" || proposal.status === "expired") return false;
 
     if (promotion !== undefined) {
       const evalId = promotion.evaluationId?.trim() || undefined;
-      const ledger = readJsonArray<EvaluationLedgerEntry>(paths.evaluations);
+      const ledgerState = ensureLedger();
       if (evalId) {
-        const seen = ledger.find((entry) => entry.evaluationId === evalId);
+        const seen = ledgerState.evalById.get(evalId);
         if (seen) {
           return seen.proposalId === proposalId && seen.accepted && proposal.status === "accepted";
         }
@@ -777,9 +889,10 @@ export function acceptProposal(
       }
 
       const canonicalHash = proposal.proposalHash ?? computeProposalHash(proposal);
-      const matchesDifferentProposal = proposals.some(
-        (other) => other.id !== proposalId && (other.proposalHash ?? computeProposalHash(other)) === promotion.proposalHash,
-      );
+      const matchingIds = ensureHashIndex().get(promotion.proposalHash);
+      const matchesDifferentProposal = matchingIds
+        ? matchingIds.size > 1 || (matchingIds.size === 1 && !matchingIds.has(proposalId))
+        : false;
       if (matchesDifferentProposal && promotion.proposalHash !== canonicalHash) {
         return false;
       }
@@ -817,22 +930,39 @@ export function acceptProposal(
         0,
         Number.isFinite(resolvedPromotion.verificationTokens) ? resolvedPromotion.verificationTokens : 0,
       );
-      proposal.verificationTokens = (proposal.verificationTokens ?? 0) + tokenCost;
 
       if (decision === "reject") {
+        proposal.verificationTokens = (proposal.verificationTokens ?? 0) + tokenCost;
         proposal.status = "rejected";
         proposal.holdoutRejected = resolvedPromotion.heldOutDelta !== undefined;
         proposal.rejectionReason = "cls_rsi_regression";
         proposal.promotionDecision = "reject";
         delete proposal.promotionTier;
-        writeJsonArray(paths.proposals, proposals);
-        const applied = readJsonArray<ImprovementProposal>(paths.applied);
-        const remaining = applied.filter((entry) => entry.id !== proposal.id);
-        if (remaining.length !== applied.length) {
-          writeJsonArray(paths.applied, remaining);
+        proposalsDirty = true;
+
+        const appliedState = ensureApplied();
+        const appliedIdx = appliedState.appliedIndexById.get(proposal.id);
+        if (appliedIdx !== undefined) {
+          if (hasDuplicateAppliedIds) {
+            applied = appliedState.applied.filter((entry) => entry.id !== proposal.id);
+            appliedIndexById = new Map();
+            hasDuplicateAppliedIds = false;
+            for (let i = 0; i < applied.length; i++) {
+              const id = applied[i]!.id;
+              if (appliedIndexById.has(id)) hasDuplicateAppliedIds = true;
+              else appliedIndexById.set(id, i);
+            }
+          } else {
+            appliedState.applied.splice(appliedIdx, 1);
+            appliedState.appliedIndexById.delete(proposal.id);
+            for (let i = appliedIdx; i < appliedState.applied.length; i++) {
+              appliedState.appliedIndexById.set(appliedState.applied[i]!.id, i);
+            }
+          }
+          appliedDirty = true;
         }
         if (evalId) {
-          ledger.push({
+          const entry: EvaluationLedgerEntry = {
             evaluationId: evalId,
             proposalId: proposal.id,
             proposalHash: resolvedPromotion.proposalHash,
@@ -841,10 +971,12 @@ export function acceptProposal(
             accepted: false,
             verificationTokens: tokenCost,
             recordedAt: new Date().toISOString(),
-          });
-          writeJsonArray(paths.evaluations, ledger);
+          };
+          ledgerState.ledger.push(entry);
+          ledgerState.evalById.set(evalId, entry);
+          evalDirty = true;
         }
-        appendMetaLog(paths.proposalLog, {
+        pendingLogs.push({
           at: new Date().toISOString(),
           action: "reject",
           proposalId: proposal.id,
@@ -856,10 +988,11 @@ export function acceptProposal(
       }
 
       if (decision === "needs_data") {
+        proposal.verificationTokens = (proposal.verificationTokens ?? 0) + tokenCost;
         proposal.promotionDecision = "needs_data";
-        writeJsonArray(paths.proposals, proposals);
+        proposalsDirty = true;
         if (evalId) {
-          ledger.push({
+          const entry: EvaluationLedgerEntry = {
             evaluationId: evalId,
             proposalId: proposal.id,
             proposalHash: resolvedPromotion.proposalHash,
@@ -868,8 +1001,10 @@ export function acceptProposal(
             accepted: false,
             verificationTokens: tokenCost,
             recordedAt: new Date().toISOString(),
-          });
-          writeJsonArray(paths.evaluations, ledger);
+          };
+          ledgerState.ledger.push(entry);
+          ledgerState.evalById.set(evalId, entry);
+          evalDirty = true;
         }
         return false;
       }
@@ -882,6 +1017,7 @@ export function acceptProposal(
       const now = new Date().toISOString();
       const firstAccept = proposal.status !== "accepted";
       const prevTier = proposal.promotionTier;
+      proposal.verificationTokens = (proposal.verificationTokens ?? 0) + tokenCost;
       proposal.status = "accepted";
       proposal.appliedAt = proposal.appliedAt ?? now;
       proposal.promotionTier =
@@ -890,16 +1026,20 @@ export function acceptProposal(
       proposal.promotionEvidenceHash = resolvedPromotion.proposalHash;
       proposal.proposalHash = canonicalHash;
       proposal.baselineHash = resolvedPromotion.baselineHash;
-      writeJsonArray(paths.proposals, proposals);
+      proposalsDirty = true;
 
-      const applied = readJsonArray<ImprovementProposal>(paths.applied);
-      const idx = applied.findIndex((entry) => entry.id === proposal.id);
-      if (idx >= 0) applied[idx] = proposal;
-      else applied.push(proposal);
-      writeJsonArray(paths.applied, applied);
+      const appliedState = ensureApplied();
+      const idx = appliedState.appliedIndexById.get(proposal.id);
+      if (idx !== undefined) {
+        appliedState.applied[idx] = proposal;
+      } else {
+        appliedState.appliedIndexById.set(proposal.id, appliedState.applied.length);
+        appliedState.applied.push(proposal);
+      }
+      appliedDirty = true;
 
       if (evalId) {
-        ledger.push({
+        const entry: EvaluationLedgerEntry = {
           evaluationId: evalId,
           proposalId: proposal.id,
           proposalHash: resolvedPromotion.proposalHash,
@@ -908,12 +1048,14 @@ export function acceptProposal(
           accepted: true,
           verificationTokens: tokenCost,
           recordedAt: now,
-        });
-        writeJsonArray(paths.evaluations, ledger);
+        };
+        ledgerState.ledger.push(entry);
+        ledgerState.evalById.set(evalId, entry);
+        evalDirty = true;
       }
 
       if (firstAccept || (prevTier !== "permanent" && proposal.promotionTier === "permanent")) {
-        appendMetaLog(paths.proposalLog, {
+        pendingLogs.push({
           at: now,
           action: "accept",
           proposalId: proposal.id,
@@ -933,15 +1075,16 @@ export function acceptProposal(
     proposal.appliedAt = new Date().toISOString();
     proposal.promotionTier = proposal.promotionTier ?? "scoped";
     proposal.promotionDecision = proposal.promotionDecision ?? "scoped";
-    writeJsonArray(paths.proposals, proposals);
+    proposalsDirty = true;
 
-    const applied = readJsonArray<ImprovementProposal>(paths.applied);
-    if (!applied.some((entry) => entry.id === proposal.id)) {
-      applied.push(proposal);
-      writeJsonArray(paths.applied, applied);
+    const appliedState = ensureApplied();
+    if (!appliedState.appliedIndexById.has(proposal.id)) {
+      appliedState.appliedIndexById.set(proposal.id, appliedState.applied.length);
+      appliedState.applied.push(proposal);
+      appliedDirty = true;
     }
 
-    appendMetaLog(paths.proposalLog, {
+    pendingLogs.push({
       at: proposal.appliedAt,
       action: "accept",
       proposalId: proposal.id,
@@ -949,7 +1092,62 @@ export function acceptProposal(
       promotionTier: proposal.promotionTier,
     });
     return true;
+  };
+
+  const reject = (proposalId: string, reason: string): boolean => {
+    const proposal = proposalsById.get(proposalId);
+    if (!proposal) return false;
+    if (proposal.status === "rejected") return true;
+    if (proposal.status === "accepted" || proposal.status === "expired") return false;
+
+    proposal.status = "rejected";
+    proposalsDirty = true;
+    pendingLogs.push({
+      at: new Date().toISOString(),
+      action: "reject",
+      proposalId: proposal.id,
+      reason,
+    });
+    return true;
+  };
+
+  return {
+    root: paths.root,
+    proposalsById,
+    hasEvaluation,
+    accept,
+    reject,
+    flush,
+  };
+}
+
+/**
+ * Execute multiple proposal accept/reject decisions under a single store lock,
+ * coalescing reads and flushing modified JSON/JSONL files once at the end.
+ */
+export function withMetaPromotionBatch<T>(
+  home: string = runtimeHome(),
+  fn: (ctx: MetaPromotionBatchContext) => T,
+): T {
+  return withMetaLock(home, (paths) => {
+    const ctx = createMetaBatchContext(paths);
+    const result = fn(ctx);
+    ctx.flush();
+    return result;
   });
+}
+
+/**
+ * Accept a validated proposal into durable evidence. This does not mutate source/config.
+ * Without Sleep held-out PromotionEvidence, proposals remain strictly "scoped" (Wake)
+ * and never receive unverified "permanent" promotion.
+ */
+export function acceptProposal(
+  proposalId: string,
+  home: string = runtimeHome(),
+  promotion?: PromotionEvidence,
+): boolean {
+  return withMetaPromotionBatch(home, (ctx) => ctx.accept(proposalId, promotion));
 }
 
 /**
@@ -960,23 +1158,7 @@ export function rejectProposal(
   reason: string,
   home: string = runtimeHome(),
 ): boolean {
-  return withMetaLock(home, (paths) => {
-    const proposals = readJsonArray<ImprovementProposal>(paths.proposals);
-    const proposal = proposals.find((p) => p.id === proposalId);
-    if (!proposal) return false;
-    if (proposal.status === "rejected") return true;
-    if (proposal.status === "accepted" || proposal.status === "expired") return false;
-
-    proposal.status = "rejected";
-    writeJsonArray(paths.proposals, proposals);
-    appendMetaLog(paths.proposalLog, {
-      at: new Date().toISOString(),
-      action: "reject",
-      proposalId: proposal.id,
-      reason,
-    });
-    return true;
-  });
+  return withMetaPromotionBatch(home, (ctx) => ctx.reject(proposalId, reason));
 }
 
 /**
@@ -1013,9 +1195,10 @@ function reconcileProposals(
   paths: MetaPaths,
   proposals: ImprovementProposal[],
 ): number {
+  const pendingLogs: unknown[] = [];
   const expire = (proposal: ImprovementProposal, reason: string): void => {
     proposal.status = "expired";
-    appendMetaLog(paths.proposalLog, {
+    pendingLogs.push({
       at: new Date().toISOString(),
       action: "expire",
       proposalId: proposal.id,
@@ -1072,6 +1255,7 @@ function reconcileProposals(
   }
 
   if (expired > 0) writeJsonArray(paths.proposals, proposals);
+  appendMetaLogBatch(paths.proposalLog, pendingLogs);
 
   // `applied.json` is read for prompt injection; it must mirror the surviving
   // accepted set instead of keeping entries this pass just expired.
@@ -1111,6 +1295,7 @@ export function rejectProposalsOnHoldout(
     const filterIds = options?.proposalIds ? new Set(options.proposalIds) : null;
     const reason = options?.reason ?? "holdout_regression";
     const rejectedIds: string[] = [];
+    const pendingLogs: unknown[] = [];
     const now = new Date().toISOString();
     for (const proposal of proposals) {
       if (filterIds && !filterIds.has(proposal.id)) continue;
@@ -1122,7 +1307,7 @@ export function rejectProposalsOnHoldout(
       proposal.promotionDecision = "reject";
       delete proposal.promotionTier;
       rejectedIds.push(proposal.id);
-      appendMetaLog(paths.proposalLog, {
+      pendingLogs.push({
         at: now,
         action: "reject",
         proposalId: proposal.id,
@@ -1138,6 +1323,7 @@ export function rejectProposalsOnHoldout(
       if (kept.length !== applied.length) {
         writeJsonArray(paths.applied, kept);
       }
+      appendMetaLogBatch(paths.proposalLog, pendingLogs);
     }
     return rejectedIds;
   });

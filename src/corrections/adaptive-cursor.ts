@@ -1,18 +1,29 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
 import { assertPrivateMetadataPath } from "./private-metadata-path.ts";
 import { resolveNakataStateDir } from "../utils/nakata-state-dir.ts";
 
 export type AdaptiveCursorSource = "live_conversation" | "git_history" | "historical_session" | "imported_session";
 export interface AdaptiveCursorUpdate { source: AdaptiveCursorSource; identity: string; cursor: string }
+export interface AdaptiveCursorSnapshot {
+  cursor(source: AdaptiveCursorSource, identity: string): string | undefined;
+  processed(source: AdaptiveCursorSource, identity: string, expectedCursor: string): boolean;
+}
 interface CursorFile { version: 1; cursors: Record<string, string> }
 interface CursorLockOwner { pid: number; token: string }
+interface CursorStatStamp { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }
+interface CachedCursorFile { stamp: CursorStatStamp; cursors: Readonly<Record<string, string>> }
+interface CachedMergedCursors { activeStamp: CursorStatStamp; legacyStamp: CursorStatStamp; cursors: Readonly<Record<string, string>> }
 const CURSOR_LOCK_WAIT_MS = 2_000;
 const OWNERLESS_LOCK_STALE_MS = 30_000;
 const MAX_CURSOR_LOCK_OWNER_BYTES = 4 * 1024;
+const MAX_CURSOR_CACHE_ENTRIES = 64;
+const EMPTY_CURSORS: Readonly<Record<string, string>> = Object.freeze({});
+const CURSOR_FILE_CACHE = new Map<string, CachedCursorFile>();
+const MERGED_CURSOR_CACHE = new Map<string, CachedMergedCursors>();
 function path(home: string): string { return join(resolveNakataStateDir(home), "corrections", "adaptive-cursors.json"); }
 function key(source: AdaptiveCursorSource, identity: string): string { return `${source}:${createHash("sha256").update(identity).digest("hex")}`; }
 function empty(): CursorFile { return { version: 1, cursors: {} }; }
@@ -22,7 +33,39 @@ function validCursorFile(value: unknown): value is CursorFile {
   if (record.version !== 1 || !record.cursors || typeof record.cursors !== "object" || Array.isArray(record.cursors)) return false;
   return Object.values(record.cursors as Record<string, unknown>).every((cursor) => typeof cursor === "string");
 }
-function readAt(home: string): CursorFile | undefined {
+function sameCursorStatStamp(a: CursorStatStamp, b: CursorStatStamp): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+function statCursorTarget(target: string): { ok: true; stamp: CursorStatStamp | null } | { ok: false } {
+  let st: BigIntStats | undefined;
+  try {
+    st = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return { ok: true, stamp: null };
+    throw error;
+  }
+  if (!st) return { ok: true, stamp: null };
+  if (st.isSymbolicLink() || !st.isFile()) return { ok: false };
+  return { ok: true, stamp: { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs } };
+}
+function invalidateCursorCache(target: string): void {
+  const resolved = resolve(target);
+  CURSOR_FILE_CACHE.delete(resolved);
+  for (const mergedKey of MERGED_CURSOR_CACHE.keys()) {
+    if (mergedKey.startsWith(`${resolved}\0`) || mergedKey.endsWith(`\0${resolved}`)) {
+      MERGED_CURSOR_CACHE.delete(mergedKey);
+    }
+  }
+}
+function setBoundedCache<K, V>(cache: Map<K, V>, cacheKey: K, value: V): void {
+  if (cache.has(cacheKey)) cache.delete(cacheKey);
+  else if (cache.size >= MAX_CURSOR_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(cacheKey, value);
+}
+function readAtUncached(home: string): CursorFile | undefined {
   const target = path(home);
   assertPrivateMetadataPath(home, target);
   if (!existsSync(target)) return undefined;
@@ -33,18 +76,79 @@ function readAt(home: string): CursorFile | undefined {
     return empty();
   }
 }
-function load(home?: string): CursorFile {
-  if (home !== undefined) return readAt(home) ?? empty();
+function readAtCached(home: string): { target: string; stamp: CursorStatStamp | null; cursors: Readonly<Record<string, string>> | undefined } {
+  const target = path(home);
+  assertPrivateMetadataPath(home, target);
+  const resolved = resolve(target);
+  const beforeStat = statCursorTarget(resolved);
+  if (!beforeStat.ok) {
+    invalidateCursorCache(resolved);
+    const file = readAtUncached(home);
+    return { target: resolved, stamp: null, cursors: file?.cursors };
+  }
+  if (beforeStat.stamp === null) {
+    invalidateCursorCache(resolved);
+    return { target: resolved, stamp: null, cursors: undefined };
+  }
+  const cached = CURSOR_FILE_CACHE.get(resolved);
+  if (cached && sameCursorStatStamp(cached.stamp, beforeStat.stamp)) {
+    CURSOR_FILE_CACHE.delete(resolved);
+    CURSOR_FILE_CACHE.set(resolved, cached);
+    return { target: resolved, stamp: beforeStat.stamp, cursors: cached.cursors };
+  }
+  let parsedCursors: Record<string, string>;
+  try {
+    const value: unknown = JSON.parse(readFileSync(resolved, "utf8"));
+    parsedCursors = validCursorFile(value) ? value.cursors : {};
+  } catch {
+    parsedCursors = {};
+  }
+  const afterStat = statCursorTarget(resolved);
+  if (afterStat.ok && afterStat.stamp !== null && sameCursorStatStamp(beforeStat.stamp, afterStat.stamp)) {
+    setBoundedCache(CURSOR_FILE_CACHE, resolved, { stamp: afterStat.stamp, cursors: parsedCursors });
+  }
+  return { target: resolved, stamp: beforeStat.stamp, cursors: parsedCursors };
+}
+function loadReadOnlyCursors(home?: string): Readonly<Record<string, string>> {
+  if (home !== undefined) return readAtCached(home).cursors ?? EMPTY_CURSORS;
   const activeHome = runtimeHome();
-  const current = readAt(activeHome);
+  const current = readAtCached(activeHome);
+  const legacyHome = homedir();
+  if (activeHome === legacyHome) return current.cursors ?? EMPTY_CURSORS;
+  let legacy: ReturnType<typeof readAtCached> | undefined;
+  try {
+    legacy = readAtCached(legacyHome);
+  } catch {
+    // Legacy state is migration-only. A redirected legacy path must never poison
+    // an otherwise valid profile-local cursor namespace.
+    legacy = undefined;
+  }
+  if (!legacy?.cursors) return current.cursors ?? EMPTY_CURSORS;
+  if (!current.cursors) return legacy.cursors;
+  if (current.stamp !== null && legacy.stamp !== null) {
+    const mergedKey = `${current.target}\0${legacy.target}`;
+    const cached = MERGED_CURSOR_CACHE.get(mergedKey);
+    if (cached && sameCursorStatStamp(cached.activeStamp, current.stamp) && sameCursorStatStamp(cached.legacyStamp, legacy.stamp)) {
+      MERGED_CURSOR_CACHE.delete(mergedKey);
+      MERGED_CURSOR_CACHE.set(mergedKey, cached);
+      return cached.cursors;
+    }
+    const merged = { ...legacy.cursors, ...current.cursors };
+    setBoundedCache(MERGED_CURSOR_CACHE, mergedKey, { activeStamp: current.stamp, legacyStamp: legacy.stamp, cursors: merged });
+    return merged;
+  }
+  return { ...legacy.cursors, ...current.cursors };
+}
+function loadUncachedForWrite(home?: string): CursorFile {
+  if (home !== undefined) return readAtUncached(home) ?? empty();
+  const activeHome = runtimeHome();
+  const current = readAtUncached(activeHome);
   const legacyHome = homedir();
   if (activeHome === legacyHome) return current ?? empty();
   let legacy: CursorFile | undefined;
   try {
-    legacy = readAt(legacyHome);
+    legacy = readAtUncached(legacyHome);
   } catch {
-    // Legacy state is migration-only. A redirected legacy path must never poison
-    // an otherwise valid profile-local cursor namespace.
     legacy = undefined;
   }
   if (!legacy) return current ?? empty();
@@ -233,7 +337,24 @@ function writeCursorFile(target: string, dir: string, state: CursorFile): void {
   chmodSync(target, 0o600);
   fsyncDir(dir);
 }
-export function adaptiveCursor(source: AdaptiveCursorSource, identity: string, home?: string): string | undefined { return load(home).cursors[key(source, identity)]; }
+export function loadAdaptiveCursorSnapshot(home?: string): AdaptiveCursorSnapshot {
+  const cursors = loadReadOnlyCursors(home);
+  return {
+    cursor(source: AdaptiveCursorSource, identity: string): string | undefined {
+      const k = key(source, identity);
+      return Object.hasOwn(cursors, k) ? cursors[k] : undefined;
+    },
+    processed(source: AdaptiveCursorSource, identity: string, expectedCursor: string): boolean {
+      const k = key(source, identity);
+      return (Object.hasOwn(cursors, k) ? cursors[k] : undefined) === expectedCursor;
+    },
+  };
+}
+export function adaptiveCursor(source: AdaptiveCursorSource, identity: string, home?: string): string | undefined {
+  const cursors = loadReadOnlyCursors(home);
+  const k = key(source, identity);
+  return Object.hasOwn(cursors, k) ? cursors[k] : undefined;
+}
 export function adaptiveCursorProcessed(source: AdaptiveCursorSource, identity: string, cursor: string, home?: string): boolean { return adaptiveCursor(source, identity, home) === cursor; }
 
 /** Atomically apply one or more cursor checkpoints under a single read-modify-write lock. */
@@ -241,10 +362,15 @@ export function setAdaptiveCursors(updates: AdaptiveCursorUpdate[], home?: strin
   if (!updates.length) return;
   const { activeHome, target, dir } = prepareCursorTarget(home);
   withCursorLock(target, () => {
-    assertPrivateMetadataPath(activeHome, target);
-    const state = load(home);
-    for (const update of updates) state.cursors[key(update.source, update.identity)] = update.cursor;
-    writeCursorFile(target, dir, state);
+    invalidateCursorCache(target);
+    try {
+      assertPrivateMetadataPath(activeHome, target);
+      const state = loadUncachedForWrite(home);
+      for (const update of updates) state.cursors[key(update.source, update.identity)] = update.cursor;
+      writeCursorFile(target, dir, state);
+    } finally {
+      invalidateCursorCache(target);
+    }
   });
 }
 
@@ -267,12 +393,17 @@ export function compareAndSetAdaptiveCursor(
 ): boolean {
   const { activeHome, target, dir } = prepareCursorTarget(home);
   return withCursorLock(target, () => {
-    assertPrivateMetadataPath(activeHome, target);
-    const state = load(home);
-    const cursorKey = key(source, identity);
-    if (state.cursors[cursorKey] !== expected) return false;
-    state.cursors[cursorKey] = cursor;
-    writeCursorFile(target, dir, state);
-    return true;
+    invalidateCursorCache(target);
+    try {
+      assertPrivateMetadataPath(activeHome, target);
+      const state = loadUncachedForWrite(home);
+      const cursorKey = key(source, identity);
+      if (state.cursors[cursorKey] !== expected) return false;
+      state.cursors[cursorKey] = cursor;
+      writeCursorFile(target, dir, state);
+      return true;
+    } finally {
+      invalidateCursorCache(target);
+    }
   });
 }

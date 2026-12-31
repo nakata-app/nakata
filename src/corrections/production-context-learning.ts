@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import type { LLMProvider } from "../provider/provider.ts";
 import { smallFastModel } from "../provider/index.ts";
 import { listSessions, readSession } from "../session/store.ts";
-import { adaptiveCursor, compareAndSetAdaptiveCursor, setAdaptiveCursor } from "./adaptive-cursor.ts";
+import { adaptiveCursor, compareAndSetAdaptiveCursor, loadAdaptiveCursorSnapshot, setAdaptiveCursor, type AdaptiveCursorSnapshot } from "./adaptive-cursor.ts";
 import { adaptiveLearningEnabled } from "./adaptive-settings.ts";
 import { adaptiveModelFromProvider } from "./provider-adapter.ts";
 import { projectLearningCommitProcessed, type ProjectHistoryCommit } from "./project-learning.ts";
@@ -143,6 +143,7 @@ async function collectGitWindow(
   limit: number,
   cursorContext: ProjectHistoryCursorContext | undefined,
   remaining: () => number,
+  cursorSnapshot?: AdaptiveCursorSnapshot,
 ): Promise<GitWindowResult> {
   const commits: ProjectHistoryCommit[] = [];
   let examined = 0;
@@ -150,7 +151,7 @@ async function collectGitWindow(
     if (commits.length >= limit) break;
     if (remaining() <= 0 || cursorContext?.signal?.aborted) return { commits: [], examined, failed: true };
     examined += 1;
-    if (cursorContext && projectLearningCommitProcessed(cursorContext.projectId, entry.sha, cursorContext.home)) continue;
+    if (cursorContext && projectLearningCommitProcessed(cursorContext.projectId, entry.sha, cursorContext.home, cursorSnapshot)) continue;
 
     const names = await gitOutput(
       cwd,
@@ -177,8 +178,13 @@ async function collectGitWindow(
   return { commits, examined, failed: false };
 }
 
-function gitBacklogOffset(projectId: string, scanLimit: number, home?: string): number {
-  const raw = readDiscoveryCursor("git_history", `git-discovery:${projectId}`, home);
+function gitBacklogOffset(projectId: string, scanLimit: number, home?: string, cursorSnapshot?: AdaptiveCursorSnapshot): number {
+  let raw: string | undefined;
+  if (cursorSnapshot) {
+    raw = cursorSnapshot.cursor("git_history", `git-discovery:${projectId}`);
+  } else {
+    raw = readDiscoveryCursor("git_history", `git-discovery:${projectId}`, home);
+  }
   const parsed = raw === undefined ? NaN : Number.parseInt(raw, 10);
   return Number.isFinite(parsed) ? Math.max(scanLimit, parsed) : scanLimit;
 }
@@ -220,9 +226,12 @@ export async function collectProjectHistory(
   if (!log) return [];
 
   const recentEntries = parseGitLog(log);
+  const cursorSnapshot = cursorContext && recentEntries.length > 0
+    ? loadAdaptiveCursorSnapshot(cursorContext.home)
+    : undefined;
   const reserveBacklogSlot = Boolean(cursorContext && limit > 1 && recentEntries.length >= scanLimit);
   const recentLimit = reserveBacklogSlot ? limit - 1 : limit;
-  const recent = await collectGitWindow(cwd, recentEntries, recentLimit, cursorContext, remaining);
+  const recent = await collectGitWindow(cwd, recentEntries, recentLimit, cursorContext, remaining, cursorSnapshot);
   if (recent.failed || !cursorContext || recentEntries.length < scanLimit) return recent.commits;
   if (!reserveBacklogSlot && recent.commits.length >= limit) return recent.commits;
 
@@ -234,11 +243,12 @@ export async function collectProjectHistory(
       limit - base.length,
       cursorContext,
       remaining,
+      cursorSnapshot,
     );
     return refill.failed ? base : [...base, ...refill.commits];
   };
 
-  const backlogOffset = gitBacklogOffset(cursorContext.projectId, scanLimit, cursorContext.home);
+  const backlogOffset = gitBacklogOffset(cursorContext.projectId, scanLimit, cursorContext.home, cursorSnapshot);
   const backlogLog = await gitOutput(
     cwd,
     ["log", "--no-merges", `--skip=${backlogOffset}`, `-n${scanLimit}`, GIT_LOG_FORMAT],
@@ -252,7 +262,7 @@ export async function collectProjectHistory(
     return refillRecent(recent.commits);
   }
 
-  const backlog = await collectGitWindow(cwd, backlogEntries, limit - recent.commits.length, cursorContext, remaining);
+  const backlog = await collectGitWindow(cwd, backlogEntries, limit - recent.commits.length, cursorContext, remaining, cursorSnapshot);
   if (backlog.failed) return recent.commits;
   const reachedPageEnd = backlog.examined >= backlogEntries.length;
   const reachedHistoryEnd = backlogEntries.length < scanLimit && reachedPageEnd;
@@ -332,7 +342,14 @@ export function collectSessionLearningInputs(
     return result;
   }
 
-  const window = rotatingSessionWindow(entries, readDiscoveryCursor("historical_session", discoveryIdentity, home));
+  let discoveryCursor: string | undefined;
+  try {
+    const cursorSnapshot = loadAdaptiveCursorSnapshot(home);
+    discoveryCursor = cursorSnapshot.cursor("historical_session", discoveryIdentity);
+  } catch {
+    discoveryCursor = undefined;
+  }
+  const window = rotatingSessionWindow(entries, discoveryCursor);
   let lastScannedId: string | undefined;
   for (const entry of window) {
     if (signal?.aborted) break;
