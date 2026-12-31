@@ -1,5 +1,6 @@
 /** Offline lexical admission only; OS-level socket and DNS enforcement remain separate. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_TUNNEL, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface TunnelListenerPolicy {
 	allowPublicListenerBinds?: boolean;
@@ -105,11 +106,14 @@ function parseCommand(raw: string, policy: TunnelListenerPolicy, depth = 0): voi
 	end();
 }
 
-export function evaluateTunnelAndListenerSafety(call: TunnelListenerCall, policy: TunnelListenerPolicy = call): Verdict {
+export function evaluateTunnelAndListenerSafety(call: TunnelListenerCall, policy: TunnelListenerPolicy = call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.toLowerCase().split("__").at(-1) ?? "";
 	const isShell = shell.test(call.name);
 	const network = /(?:^|[_-])(?:tunnel|listener|listen|bind|proxy|forward|dns|icmp|dig|nslookup|host|ping|hping3|ngrok|cloudflared|tailscale|localtunnel|bore|chisel|frpc|pagekite|ssh|socat|uvicorn|gunicorn|flask|vite|next|nc|ncat|httpserver)(?:$|[_-])/i.test(name);
 	if (!isShell && !network && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not a tunnel or listener sink" };
+	if (!network && canSkipStandardCommandGuard(preScan, G_TUNNEL, 0)) {
+		return { verdict: "ALLOW", reason: "tunnel and listener operation admitted" };
+	}
 	try {
 		const parts = name.split(/[_-]/);
 		const namedDns = parts.find(v => dns.test(v)) ?? (/^dns/.test(name) ? "dig" : /^icmp/.test(name) ? "icmp" : undefined);

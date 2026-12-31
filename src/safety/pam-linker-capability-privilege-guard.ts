@@ -1,5 +1,6 @@
 /** Lexical pre-dispatch admission; not a shell interpreter or OS sandbox. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_PAM, K_ACTION, type SinkPreScan } from "./sink-prescan.ts";
 
 interface Call {
 	name: string;
@@ -104,7 +105,7 @@ function command(raw: string, call: Call, depth = 0): void {
 	}
 	end();
 }
-export function evaluatePamLinkerAndCapabilitySafety(call: Call): Verdict {
+export function evaluatePamLinkerAndCapabilitySafety(call: Call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = name.toLowerCase().match(/^(install_name_tool|pkexec|dscl|sysadminctl|ldconfig|patchelf|setcap|setfacl|chmod)(?:$|[_.-])/)?.[1];
 	const exec = execution.test(call.name) || !!named;
@@ -112,6 +113,7 @@ export function evaluatePamLinkerAndCapabilitySafety(call: Call): Verdict {
 	let mutating = mutation.test(call.name);
 	const allow = (): Verdict => ({ verdict: "ALLOW", reason: "authentication, linker and capability operation admitted" });
 	if (!mcp && !exec && !mutating) return allow();
+	if (!named && !mutating && canSkipStandardCommandGuard(preScan, G_PAM, K_ACTION)) return allow();
 	try {
 		let nodes = 0, chars = 0;
 		const active = new Set<object>();

@@ -1,5 +1,6 @@
 /** Deterministic pre-dispatch admission; never executes inspected commands. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_FIRMWARE, K_ACTION, K_PATH, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 interface Call {
 	name: string;
@@ -85,7 +86,7 @@ function command(raw: string, call: Call, depth = 0): void {
 	end();
 }
 
-export function evaluateFirmwareBootAndKeychainSafety(call: Call): Verdict {
+export function evaluateFirmwareBootAndKeychainSafety(call: Call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = namedTool.test(name) ? name : undefined;
 	const exec = execution.test(call.name) || !!named;
@@ -94,6 +95,7 @@ export function evaluateFirmwareBootAndKeychainSafety(call: Call): Verdict {
 	const allow = (): Verdict => ({ verdict: "ALLOW", reason: "firmware, boot and keychain operation admitted" });
 	const read = reading.test(call.name);
 	if (!mcp && !exec && !mutating && !read) return allow();
+	if (!named && !mutating && !read && canSkipStandardCommandGuard(preScan, G_FIRMWARE, K_PATH | K_URL | K_ACTION)) return allow();
 	try {
 		let nodes = 0, chars = 0;
 		const active = new Set<object>();

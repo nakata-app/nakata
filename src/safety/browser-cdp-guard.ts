@@ -1,4 +1,5 @@
 import { evaluateToolPathSafety, type TaintPolicy as PathPolicy } from "./path-egress-guard.ts";
+import { canSkipStandardCommandGuard, G_BROWSER, type SinkPreScan } from "./sink-prescan.ts";
 import { evaluateOutboundUrlSafety } from "./ssrf-guard.ts";
 
 export interface BrowserSafetyPolicy extends PathPolicy {
@@ -87,13 +88,14 @@ function inspect(args: unknown): Entry[] {
 }
 
 /** Bounded offline admission only; redirects, DNS and runtime JS enforcement belong to the browser transport. */
-export function evaluateBrowserAndCdpSafety(call: BrowserSafetyCall, policy: BrowserSafetyPolicy = call): BrowserSafetyVerdict {
+export function evaluateBrowserAndCdpSafety(call: BrowserSafetyCall, policy: BrowserSafetyPolicy = call, preScan?: SinkPreScan): BrowserSafetyVerdict {
 	const names = call.name.split("__");
 	const name = names.at(-1) ?? "";
 	const isShell = shell.test(name);
 	const isBrowser = browser.test(name) || (names.length > 1 && names.slice(0, -1).some(n => browserServer.test(n))) ||
 		/^(?:setInputFiles|browserUploadFile)$/i.test(name);
 	if (!isShell && !isBrowser) return allow();
+	if (!isBrowser && canSkipStandardCommandGuard(preScan, G_BROWSER, 0)) return allow();
 	let entries: Entry[];
 	try { entries = inspect(call.args); }
 	catch { return isBrowser ? block("uninspectable browser arguments") : allow(); }

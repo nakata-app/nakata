@@ -1,3 +1,5 @@
+import { canSkipStandardCommandGuard, G_INSTALL, K_ENV, type SinkPreScan } from "./sink-prescan.ts";
+
 /** Offline lexical pre-dispatch package admission. Never executes package tools. */
 export interface SupplyChainInstallPolicy {
 	allowedPackageRegistries?: readonly string[];
@@ -168,7 +170,7 @@ function evaluateText(text: string, policy: SupplyChainInstallPolicy, depth = 0)
 }
 
 /** The caller supplies host-owned policy only. No argument can override it. */
-export function evaluateSupplyChainInstallSafety(call: SupplyChainInstallCall, policy: SupplyChainInstallPolicy = call): Verdict {
+export function evaluateSupplyChainInstallSafety(call: SupplyChainInstallCall, policy: SupplyChainInstallPolicy = call, preScan?: SinkPreScan): Verdict {
 	const names = call.name.toLowerCase().split("__");
 	const name = names.at(-1) ?? "";
 	const mcp = names.length > 1;
@@ -179,6 +181,7 @@ export function evaluateSupplyChainInstallSafety(call: SupplyChainInstallCall, p
 		mcp ? names.slice(0, -1).find(v => managers.test(v)) ?? "" : "";
 	const packageTool = !!manager || /^(?:package_install|install_package|package_manager(?:_install|_exec)?|package_exec)$/i.test(name) || (mcp && names.slice(0, -1).some(v => /^(?:package|packages|package_manager)$/.test(v)) && /^(?:install|add|exec|run|sync)$/.test(name));
 	if (!shell && !write && !packageTool) return allow();
+	if (!write && !packageTool && canSkipStandardCommandGuard(preScan, G_INSTALL, K_ENV)) return allow();
 	let count = 0, size = 0;
 	const active = new Set<object>();
 	const entries: { key: string; value: string }[] = [];

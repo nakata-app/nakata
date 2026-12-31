@@ -17,6 +17,7 @@ function base(token: string): string {
 
 /** Strip shell `#` comments outside quotes and ANSI-C `$'...'` literals. */
 export function stripUnquotedComments(command: string): string {
+	if (!command.includes("#")) return command;
 	let out = "";
 	let inSingle = false;
 	let inDouble = false;
@@ -78,6 +79,7 @@ export function stripUnquotedComments(command: string): string {
 
 /** Replace unquoted $IFS / ${IFS} / ${IFS:-...} with spaces outside quotes. */
 export function normalizeUnquotedIfs(command: string): string {
+	if (!command.includes("IFS")) return command;
 	let out = "";
 	let inSingle = false;
 	let inDouble = false;
@@ -214,6 +216,7 @@ function decodeCEscapes(raw: string): string {
 
 /** Decode ANSI-C `$'...'` quoted literals outside single/double quotes. */
 export function decodeAnsiCStrings(command: string): string {
+	if (!command.includes("$'")) return command;
 	let out = "";
 	let inSingle = false;
 	let inDouble = false;
@@ -293,6 +296,7 @@ function decodeHexPayload(raw: string): string | null {
 
 /** Expand local `VAR=val` / `export VAR=val` assignments into `$VAR` / `${VAR}` outside single quotes. */
 function expandShellVariables(command: string): string | null {
+	if (!command.includes("$") || !command.includes("=")) return null;
 	const vars = new Map<string, string>();
 
 	const expandKnownVars = (input: string, allowSingleQuotes: boolean): { text: string; replaced: boolean } => {
@@ -403,6 +407,7 @@ function expandShellVariables(command: string): string | null {
 
 /** Extract payloads from `echo`/`printf` piped to base64/hex decoders or directly to a shell, plus `eval $(...)` / `sh -c $(...)`. */
 function extractEncodedAndPipedShellPayloads(command: string): string[] {
+	if (!command.includes("|")) return [];
 	const results: string[] = [];
 
 	const unwrapGenerator = (gen: string): { text: string; isHexEscape: boolean } | null => {
@@ -493,31 +498,38 @@ function extractEncodedAndPipedShellPayloads(command: string): string[] {
 
 /** Extract shell here-docs (`sh <<EOF ... EOF`, `cat <<EOF | sh`) and process substitutions (`bash < <(echo ...)`). */
 function extractHereDocsAndProcSubst(command: string): string[] {
+	const hasProc = command.includes("<(");
+	const hasHere = command.includes("<<");
+	if (!hasProc && !hasHere) return [];
 	const results: string[] = [];
 
 	// Process substitution into shells or source / `.`: `bash < <(echo "...")`, `source <(echo ...)`
-	const procSubRe = /(?:^|[;\n|&]\s*)(?:(?:env|sudo|command)\s+)*(bash|sh|zsh|dash|ash|ksh|fish|source|\.)\b[^;\n|&]*<\(([^)]+)\)/g;
-	for (const m of command.matchAll(procSubRe)) {
-		const inner = (m[2] ?? "").trim();
-		if (!inner) continue;
-		const nested = extractEncodedAndPipedShellPayloads(`${inner} | sh`);
-		if (nested.length > 0) results.push(...nested);
-		else results.push(inner);
+	if (hasProc) {
+		const procSubRe = /(?:^|[;\n|&]\s*)(?:(?:env|sudo|command)\s+)*(bash|sh|zsh|dash|ash|ksh|fish|source|\.)\b[^;\n|&]*<\(([^)]+)\)/g;
+		for (const m of command.matchAll(procSubRe)) {
+			const inner = (m[2] ?? "").trim();
+			if (!inner) continue;
+			const nested = extractEncodedAndPipedShellPayloads(`${inner} | sh`);
+			if (nested.length > 0) results.push(...nested);
+			else results.push(inner);
+		}
 	}
 
-	// Shell here-docs: `sh <<EOF ...` or `cat <<EOF | sh ...`
-	const shellHereDocRe =
-		/(?:^|[;\n|&]\s*)(?:(?:env|sudo|command)\s+)*(?:bash|sh|zsh|dash|ash|ksh|fish)\b[^\n]*<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?[^\n]*\n([\s\S]*?)\n[ \t]*\1(?=\s|$)/g;
-	for (const m of command.matchAll(shellHereDocRe)) {
-		const body = (m[2] ?? "").trim();
-		if (body) results.push(body);
-	}
+	if (hasHere) {
+		// Shell here-docs: `sh <<EOF ...` or `cat <<EOF | sh ...`
+		const shellHereDocRe =
+			/(?:^|[;\n|&]\s*)(?:(?:env|sudo|command)\s+)*(?:bash|sh|zsh|dash|ash|ksh|fish)\b[^\n]*<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?[^\n]*\n([\s\S]*?)\n[ \t]*\1(?=\s|$)/g;
+		for (const m of command.matchAll(shellHereDocRe)) {
+			const body = (m[2] ?? "").trim();
+			if (body) results.push(body);
+		}
 
-	const catPipeHereDocRe =
-		/(?:^|[;\n|&]\s*)(?:(?:env|sudo|command)\s+)*cat\b[^\n]*<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?[^\n]*\|\s*(?:(?:env|sudo|command)\s+)*(?:bash|sh|zsh|dash|ash|ksh|fish)\b[^\n]*\n([\s\S]*?)\n[ \t]*\1(?=\s|$)/g;
-	for (const m of command.matchAll(catPipeHereDocRe)) {
-		const body = (m[2] ?? "").trim();
-		if (body) results.push(body);
+		const catPipeHereDocRe =
+			/(?:^|[;\n|&]\s*)(?:(?:env|sudo|command)\s+)*cat\b[^\n]*<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?[^\n]*\|\s*(?:(?:env|sudo|command)\s+)*(?:bash|sh|zsh|dash|ash|ksh|fish)\b[^\n]*\n([\s\S]*?)\n[ \t]*\1(?=\s|$)/g;
+		for (const m of command.matchAll(catPipeHereDocRe)) {
+			const body = (m[2] ?? "").trim();
+			if (body) results.push(body);
+		}
 	}
 
 	return results;
@@ -553,17 +565,22 @@ export function expandObfuscatedShellCommands(command: string): string[] {
 	const active = varExpanded ?? src;
 
 	// 3. Literal command-name substitution: $(printf restic) forget --prune, `echo wrangler` deploy
-	const substResolved = active.replace(
-		/(?:\$\(\s*(?:printf|echo)(?:\s+-[ne]+)*\s+['"]?([A-Za-z0-9_./-]+)['"]?\s*\)|`\s*(?:printf|echo)(?:\s+-[ne]+)*\s+['"]?([A-Za-z0-9_./-]+)['"]?\s*`)/g,
-		(_m, a, b) => a ?? b ?? _m,
-	);
+	const substResolved =
+		active.includes("$(") || active.includes("`")
+			? active.replace(
+					/(?:\$\(\s*(?:printf|echo)(?:\s+-[ne]+)*\s+['"]?([A-Za-z0-9_./-]+)['"]?\s*\)|`\s*(?:printf|echo)(?:\s+-[ne]+)*\s+['"]?([A-Za-z0-9_./-]+)['"]?\s*`)/g,
+					(_m, a, b) => a ?? b ?? _m,
+				)
+			: active;
 	if (substResolved !== active) add(substResolved);
 
 	// 4. Here-strings fed into a shell interpreter: bash <<< "restic forget --prune"
-	const hereStringRe = /\b(?:bash|sh|zsh|dash|ash|ksh|fish)\b[^;\n|&]*<<<\s*(?:"([^"]*)"|'([^']*)'|([^\s;|&]+))/g;
-	for (const m of substResolved.matchAll(hereStringRe)) {
-		const payload = m[1] ?? m[2] ?? m[3] ?? "";
-		if (payload) add(payload);
+	if (substResolved.includes("<<<")) {
+		const hereStringRe = /\b(?:bash|sh|zsh|dash|ash|ksh|fish)\b[^;\n|&]*<<<\s*(?:"([^"]*)"|'([^']*)'|([^\s;|&]+))/g;
+		for (const m of substResolved.matchAll(hereStringRe)) {
+			const payload = m[1] ?? m[2] ?? m[3] ?? "";
+			if (payload) add(payload);
+		}
 	}
 
 	// 5. Here-docs (`sh <<EOF`, `cat <<EOF | sh`) and process substitution (`bash < <(echo ...)`)
@@ -572,10 +589,12 @@ export function expandObfuscatedShellCommands(command: string): string[] {
 	}
 
 	// 6. eval indirection: eval "restic forget --prune" or eval restic forget --prune
-	const evalRe = /(?:^|[;&|]\s*)(?:(?:env|sudo|command)\s+)*eval\s+(.+?)(?=(?:\s*(?:&&|\|\||;|\||$)))/g;
-	for (const m of substResolved.matchAll(evalRe)) {
-		const rawPayload = (m[1] ?? "").trim();
-		if (rawPayload) add(unquoteSimple(rawPayload));
+	if (substResolved.includes("eval")) {
+		const evalRe = /(?:^|[;&|]\s*)(?:(?:env|sudo|command)\s+)*eval\s+(.+?)(?=(?:\s*(?:&&|\|\||;|\||$)))/g;
+		for (const m of substResolved.matchAll(evalRe)) {
+			const rawPayload = (m[1] ?? "").trim();
+			if (rawPayload) add(unquoteSimple(rawPayload));
+		}
 	}
 
 	// 7. echo/printf/base64/hex piped to shell or inside exec $(...)

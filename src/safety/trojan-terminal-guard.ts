@@ -1,4 +1,5 @@
 import { evaluateToolPathSafety } from "./path-egress-guard.ts";
+import { G_TERMINAL, K_ENV, type SinkPreScan } from "./sink-prescan.ts";
 import type { SinkCall, SinkVerdict } from "./taint-isolation.ts";
 
 const bidiOrTag = /[\u061c\u202a-\u202e\u2066-\u2069\u{e0000}-\u{e007f}]/u;
@@ -22,8 +23,21 @@ function unsafeEnv(key: string, value: unknown, call: SinkCall): boolean {
 }
 
 /** Bounded inspection of the original argument envelope; no accessor evaluation. */
-export function evaluateTrojanAndEnvSafety(call: SinkCall): SinkVerdict {
+export function evaluateTrojanAndEnvSafety(call: SinkCall, preScan?: SinkPreScan): SinkVerdict {
 	if (!sink.test(call.name)) return allow();
+	if (
+		preScan?.envelopeVerified &&
+		!preScan.hasBidiOrControl &&
+		!preScan.hasDenseSelectors &&
+		!preScan.hasEnvAssign &&
+		!preScan.hasShellInterp &&
+		!preScan.hasSubshellSyntax &&
+		(preScan.keyMask & K_ENV) === 0 &&
+		(preScan.hintMask & G_TERMINAL) === 0 &&
+		!preScan.hasRegistryEnvKey
+	) {
+		return allow();
+	}
 	let nodes = 0, chars = 0;
 	const active = new Set<object>();
 	const inspect = (value: unknown, depth: number, command = false, env = false): void => {

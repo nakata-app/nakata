@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_LOG, K_ACTION, type SinkPreScan } from "./sink-prescan.ts";
 
 /** Offline lexical admission only; never executes or resolves host files. */
 export interface LogTamperDefenseEvasionCall {
@@ -90,11 +91,14 @@ function parse(raw: string, depth = 0): void {
 	}
 	end();
 }
-export function evaluateLogTamperAndDefenseEvasionSafety(call: LogTamperDefenseEvasionCall): Verdict {
+export function evaluateLogTamperAndDefenseEvasionSafety(call: LogTamperDefenseEvasionCall, preScan?: SinkPreScan): Verdict {
 	const name = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shell.test(name);
 	const isMutation = mutation.test(name);
 	if (!isShell && !isMutation && !hard.test(name) && !/^mcp__/i.test(call.name)) return { verdict: "ALLOW", reason: "not a log tamper sink" };
+	if (!isMutation && !hard.test(name) && canSkipStandardCommandGuard(preScan, G_LOG, K_ACTION)) {
+		return { verdict: "ALLOW", reason: "log and defense operation admitted" };
+	}
 	try {
 		if (hard.test(name)) deny("defense impairment operation");
 		const active = new Set<object>();

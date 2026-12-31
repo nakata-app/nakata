@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_DEBUGGER, K_ACTION, K_PATH, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 /** Offline lexical admission: no process, filesystem or kernel inspection. */
 export interface DebuggerPtraceKernelCall {
@@ -86,12 +87,15 @@ function parse(raw: string, depth = 0): void {
 	for (const m of raw.matchAll(/\$\(([^()]*)\)|\x60([^\x60]*)\x60/g)) parse(m[1] ?? m[2] ?? "", depth + 1);
 	if (inlineAttach.test(raw) && !literal.test(exe(raw.trim().split(/\s+/)[0] ?? ""))) deny("inline ptrace attach");
 }
-export function evaluateDebuggerPtraceAndKernelSafety(call: DebuggerPtraceKernelCall): Verdict {
+export function evaluateDebuggerPtraceAndKernelSafety(call: DebuggerPtraceKernelCall, preScan?: SinkPreScan): Verdict {
 	const name = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shell.test(name);
 	const isFile = file.test(name);
 	const mcp = /^mcp__/i.test(call.name);
 	if (!isShell && !isFile && !mcp && !namedSink.test(name)) return { verdict: "ALLOW", reason: "not a debugger or kernel sink" };
+	if (!isFile && !namedSink.test(name) && canSkipStandardCommandGuard(preScan, G_DEBUGGER, K_PATH | K_URL | K_ACTION)) {
+		return { verdict: "ALLOW", reason: "debugger and kernel operation admitted" };
+	}
 	try {
 		if (namedSink.test(name)) deny("debugger or kernel tool");
 		const active = new Set<object>();

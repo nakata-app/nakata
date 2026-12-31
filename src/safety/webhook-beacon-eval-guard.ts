@@ -1,3 +1,4 @@
+import { G_BEACON_EVAL, type SinkPreScan } from "./sink-prescan.ts";
 import { evaluateOutboundUrlSafety } from "./ssrf-guard.ts";
 import { type SinkCall, type SinkVerdict, scrubToolSecrets, type TaintLedger } from "./taint-isolation.ts";
 
@@ -80,12 +81,23 @@ export function sanitizeBeaconValue<T>(value: T, hosts: readonly string[] = [], 
 }
 
 /** Offline admission: never executes code, resolves DNS, or posts data. */
-export function evaluateObfuscatedEvalAndBeaconSafety(call: SinkCall, ledger?: TaintLedger): SinkVerdict {
+export function evaluateObfuscatedEvalAndBeaconSafety(call: SinkCall, ledger?: TaintLedger, preScan?: SinkPreScan): SinkVerdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const execution = shell.test(call.name);
 	const mcp = /^mcp__/i.test(call.name);
 	const direct = messaging.test(name);
 	if (!execution && !mcp && !direct) return allow();
+	if (
+		!direct &&
+		preScan?.envelopeVerified &&
+		!preScan.hasBeaconHint &&
+		!preScan.hasShellInterp &&
+		!preScan.hasSubshellSyntax &&
+		!preScan.hasUnbalancedQuote &&
+		((preScan.toolMask | preScan.hintMask) & G_BEACON_EVAL) === 0
+	) {
+		return allow();
+	}
 	const commands: string[] = [], texts: string[] = [], endpoints: string[] = [];
 	const active = new Set<object>();
 	let nodes = 0, chars = 0;

@@ -1,3 +1,5 @@
+import { canSkipStandardCommandGuard, G_GIT, type SinkPreScan } from "./sink-prescan.ts";
+
 export interface GitVcsCall {
 	name: string;
 	args: unknown;
@@ -124,11 +126,14 @@ function parse(raw: string, permitForce: boolean, depth = 0): void {
 	end();
 }
 /** Bounded lexical pre-dispatch admission. No filesystem, network or execution. */
-export function evaluateGitVcsExtAndSubmoduleSafety(call: GitVcsCall, options: GitVcsOptions = {}): Verdict {
+export function evaluateGitVcsExtAndSubmoduleSafety(call: GitVcsCall, options: GitVcsOptions = {}, preScan?: SinkPreScan): Verdict {
 	const kind = norm(call.name.split("__").at(-1) ?? "");
 	const isShell = shell.test(kind);
 	const isMcp = /^mcp__/i.test(call.name);
 	if (!isShell && !isMcp) return { verdict: "ALLOW", reason: "not a Git command sink" };
+	if (canSkipStandardCommandGuard(preScan, G_GIT, 0)) {
+		return { verdict: "ALLOW", reason: "Git lexical operation admitted" };
+	}
 	const permitForce = options.allowUntaintedGitForcePush === true && !options.tainted && !options.stagedSecrets && !call.tainted;
 	try {
 		const active = new Set<object>();

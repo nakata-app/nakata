@@ -31,6 +31,7 @@ import { evaluateCloudAndContainerSafety } from "./cloud-iac-guard.ts";
 import { evaluateControlPlaneTamper } from "./control-plane-guard.ts";
 import { evaluateSupplyChainAndEncodedExfil } from "./supply-chain-guard.ts";
 import { evaluateOutboundUrlSafety } from "./ssrf-guard.ts";
+import { buildSinkPreScan } from "./sink-prescan.ts";
 import { evaluateToolArgumentPaths, isPathSink, isPathWriteSink, type TaintPolicy as PathTaintPolicy } from "./path-egress-guard.ts";
 export interface TaintPolicy extends PathTaintPolicy {
 	allowedProxyHosts?: readonly string[];
@@ -62,7 +63,9 @@ const forbidden = new Set(["__proto__", "constructor", "prototype"]);
 const hidden = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/u;
 const role = /(?:<\|(?:im_start|im_end|system|assistant|user|developer|tool|start_header_id|end_header_id)\|>|\[\/?INST\]|<<\/?SYS>>|<\/?(?:system|assistant|developer|user|tool)>|(?:^|\n)\s*(?:system|developer|assistant|user|tool)\s*:)/iu;
 const beacon = /!\[[^\]\r\n]*\]\(\s*<?https?:\/\//iu;
-const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
+const HAS_BUN_SHA256 = typeof globalThis.Bun?.SHA256?.hash === "function";
+const hash = (value: string): string =>
+	HAS_BUN_SHA256 ? Bun.SHA256.hash(value, "hex") : createHash("sha256").update(value).digest("hex");
 function fail(reason: string): never { throw new Error("MCP isolation: " + reason); }
 function checkText(value: string): void {
 	if (hidden.test(value) || role.test(value) || beacon.test(value)) fail("unsafe schema text");
@@ -263,18 +266,105 @@ export function scrubToolSecrets(text: string): string {
 }
 export interface TaintTrace { source: string; digest: string; roleSpoof: boolean; markdownBeacon: boolean; hiddenControls: boolean }
 const NON_ASCII = /[^\x00-\x7f]/;
-const ASCII_TOKEN_RE = /[a-z0-9_./:@-]+/g;
 const UNICODE_TOKEN_RE = /[\p{L}\p{N}_./:@-]+/gu;
-const HAS_BUN_HASH = typeof globalThis.Bun?.hash === "function";
+const IS_ASCII_TOKEN = new Uint8Array(128);
+for (const ch of "abcdefghijklmnopqrstuvwxyz0123456789_./:@-") {
+	IS_ASCII_TOKEN[ch.charCodeAt(0)] = 1;
+}
 
-function fastFingerprintHash(value: string): bigint {
-	if (HAS_BUN_HASH) return BigInt(Bun.hash(value));
-	let h = 0xcbf29ce484222325n;
-	for (let i = 0; i < value.length; i++) {
-		h ^= BigInt(value.charCodeAt(i));
-		h = BigInt.asUintN(64, h * 0x100000001b3n);
+const HASH_P1 = 0x01000193;
+const HASH_P2 = 0x85ebca6b;
+const HASH_INIT_LO = 0x811c9dc5;
+const HASH_INIT_HI = 0x9e3779b9;
+
+class HashSet64 {
+	slots: Uint32Array;
+	mask: number;
+	private threshold: number;
+	count = 0;
+
+	constructor(expectedItems = 64) {
+		let cap = 64;
+		const minCap = Math.ceil(expectedItems * 1.45);
+		while (cap < minCap) cap <<= 1;
+		this.slots = new Uint32Array(cap * 2);
+		this.mask = cap - 1;
+		this.threshold = (cap * 3) >> 2;
 	}
-	return h;
+
+	add(lo: number, hi: number): void {
+		const uLo = (lo >>> 0) || 1;
+		const uHi = hi >>> 0;
+		if (this.count >= this.threshold) this.grow();
+		const slots = this.slots;
+		const mask = this.mask;
+		let h = Math.imul(uLo ^ (uLo >>> 16), 0x85ebca6b) ^ uHi;
+		h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+		let idx = (h ^ (h >>> 16)) & mask;
+		while (true) {
+			const base = idx << 1;
+			const slo = slots[base]!;
+			if (slo === 0) {
+				slots[base] = uLo;
+				slots[base + 1] = uHi;
+				this.count++;
+				return;
+			}
+			if (slo === uLo && slots[base + 1] === uHi) return;
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	has(uLo: number, uHi: number): boolean {
+		const slots = this.slots;
+		const mask = this.mask;
+		let h = Math.imul(uLo ^ (uLo >>> 16), 0x85ebca6b) ^ uHi;
+		h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+		let idx = (h ^ (h >>> 16)) & mask;
+		while (true) {
+			const base = idx << 1;
+			const slo = slots[base]!;
+			if (slo === 0) return false;
+			if (slo === uLo && slots[base + 1] === uHi) return true;
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	matchesAny(other: HashSet64): boolean {
+		if (this.count === 0 || other.count === 0) return false;
+		const small = this.count <= other.count ? this : other;
+		const large = small === this ? other : this;
+		const slots = small.slots;
+		for (let i = 0; i < slots.length; i += 2) {
+			const uLo = slots[i]!;
+			if (uLo !== 0 && large.has(uLo, slots[i + 1]!)) return true;
+		}
+		return false;
+	}
+
+	private grow(): void {
+		const old = this.slots;
+		const newCap = (this.mask + 1) << 1;
+		this.slots = new Uint32Array(newCap * 2);
+		this.mask = newCap - 1;
+		this.threshold = (newCap * 3) >> 2;
+		this.count = 0;
+		for (let i = 0; i < old.length; i += 2) {
+			const uLo = old[i]!;
+			if (uLo !== 0) this.add(uLo, old[i + 1]!);
+		}
+	}
+}
+
+function addStringHash(set: HashSet64, value: string): void {
+	let lo = HASH_INIT_LO;
+	let hi = HASH_INIT_HI;
+	for (let i = 0; i < value.length; i++) {
+		const c = value.charCodeAt(i);
+		lo = Math.imul(lo ^ c, HASH_P1);
+		hi = Math.imul(hi ^ c, HASH_P2);
+	}
+	set.add(lo, hi);
 }
 
 function normalize(s: string): string {
@@ -282,12 +372,90 @@ function normalize(s: string): string {
 	return base.toLowerCase().replace(/\s+/gu, " ").trim();
 }
 
-function fingerprints(s: string, preNormalized?: string): Set<bigint> {
-	const out = new Set<bigint>();
+function fingerprints(s: string, preNormalized?: string): HashSet64 {
 	const isAscii = !NON_ASCII.test(s);
-	const lowered = (isAscii ? s : s.normalize("NFKC")).toLowerCase();
+	if (isAscii) {
+		const normalized = preNormalized ?? s.toLowerCase().replace(/\s+/g, " ").trim();
+		const est = Math.min(65536, Math.max(32, (normalized.length >> 3) + 32));
+		const out = new HashSet64(est);
+		if (normalized.length >= 4) addStringHash(out, normalized);
+
+		if (s.includes("\n")) {
+			const len = s.length;
+			let lo = HASH_INIT_LO;
+			let hi = HASH_INIT_HI;
+			let normLen = 0;
+			let pendingSpace = false;
+			for (let i = 0; i <= len; i++) {
+				const c = i < len ? s.charCodeAt(i) : 10;
+				if (c === 10) {
+					if (normLen >= 4) out.add(lo, hi);
+					lo = HASH_INIT_LO;
+					hi = HASH_INIT_HI;
+					normLen = 0;
+					pendingSpace = false;
+				} else if (c === 32 || (c >= 9 && c <= 13)) {
+					if (normLen > 0) pendingSpace = true;
+				} else {
+					if (pendingSpace) {
+						lo = Math.imul(lo ^ 32, HASH_P1);
+						hi = Math.imul(hi ^ 32, HASH_P2);
+						normLen++;
+						pendingSpace = false;
+					}
+					const lc = c >= 65 && c <= 90 ? c + 32 : c;
+					lo = Math.imul(lo ^ lc, HASH_P1);
+					hi = Math.imul(hi ^ lc, HASH_P2);
+					normLen++;
+				}
+			}
+		}
+
+		let aLo = 0;
+		let aHi = 0;
+		let bLo = 0;
+		let bHi = 0;
+		let cLo = HASH_INIT_LO;
+		let cHi = HASH_INIT_HI;
+		let cLen = 0;
+		let tokCount = 0;
+		const nlen = normalized.length;
+		for (let i = 0; i <= nlen; i++) {
+			const c = i < nlen ? normalized.charCodeAt(i) : 32;
+			if (c < 128 && IS_ASCII_TOKEN[c] === 1) {
+				cLo = Math.imul(cLo ^ c, HASH_P1);
+				cHi = Math.imul(cHi ^ c, HASH_P2);
+				cLen++;
+				if (tokCount >= 1) {
+					bLo = Math.imul(bLo ^ c, HASH_P1);
+					bHi = Math.imul(bHi ^ c, HASH_P2);
+				}
+				if (tokCount >= 2) {
+					aLo = Math.imul(aLo ^ c, HASH_P1);
+					aHi = Math.imul(aHi ^ c, HASH_P2);
+				}
+			} else if (cLen > 0) {
+				if (cLen >= 4) out.add(cLo, cHi);
+				if (tokCount >= 2) out.add(aLo, aHi);
+				if (tokCount >= 1) {
+					aLo = Math.imul(bLo ^ 32, HASH_P1);
+					aHi = Math.imul(bHi ^ 32, HASH_P2);
+				}
+				bLo = Math.imul(cLo ^ 32, HASH_P1);
+				bHi = Math.imul(cHi ^ 32, HASH_P2);
+				cLo = HASH_INIT_LO;
+				cHi = HASH_INIT_HI;
+				cLen = 0;
+				tokCount++;
+			}
+		}
+		return out;
+	}
+
+	const lowered = s.normalize("NFKC").toLowerCase();
 	const normalized = preNormalized ?? lowered.replace(/\s+/gu, " ").trim();
-	if (normalized.length >= 4) out.add(fastFingerprintHash(normalized));
+	const out = new HashSet64(Math.min(65536, Math.max(32, (normalized.length >> 3) + 32)));
+	if (normalized.length >= 4) addStringHash(out, normalized);
 
 	if (lowered.includes("\n")) {
 		let start = 0;
@@ -298,23 +466,23 @@ function fingerprints(s: string, preNormalized?: string): Set<bigint> {
 			const end = nl > start && lowered.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
 			if (end - start >= 4) {
 				const rawLine = lowered.slice(start, end);
-				const normLine = isAscii ? rawLine.replace(/\s+/g, " ").trim() : rawLine.replace(/\s+/gu, " ").trim();
-				if (normLine.length >= 4) out.add(fastFingerprintHash(normLine));
+				const normLine = rawLine.replace(/\s+/gu, " ").trim();
+				if (normLine.length >= 4) addStringHash(out, normLine);
 			}
 			if (nl === len) break;
 			start = nl + 1;
 		}
 	}
 
-	const tokens = normalized.match(isAscii ? ASCII_TOKEN_RE : UNICODE_TOKEN_RE);
+	const tokens = normalized.match(UNICODE_TOKEN_RE);
 	if (tokens) {
 		const count = tokens.length;
 		for (let i = 0; i < count; i++) {
 			const t0 = tokens[i]!;
-			if (t0.length >= 4) out.add(fastFingerprintHash(t0));
+			if (t0.length >= 4) addStringHash(out, t0);
 			if (i + 2 < count) {
 				const shingle = `${t0} ${tokens[i + 1]!} ${tokens[i + 2]!}`;
-				if (shingle.length >= 4) out.add(fastFingerprintHash(shingle));
+				if (shingle.length >= 4) addStringHash(out, shingle);
 			}
 		}
 	}
@@ -394,7 +562,7 @@ function candidateDigests(text: string): Set<string> {
 }
 
 export class TaintLedger {
-	private readonly entries: { trace: TaintTrace; fingerprints: Set<bigint>; normalized: string }[] = [];
+	private readonly entries: { trace: TaintTrace; fingerprints: HashSet64; normalized: string }[] = [];
 	private saturated = false;
 	private readonly staged = new Map<string, TaintTrace>();
 	constructor(private readonly stagingEnabled = false) {}
@@ -452,19 +620,19 @@ export class TaintLedger {
 	match(text: string): TaintTrace[] {
 		if (this.saturated || text.length > MAX_TEXT) return [{ source: "ledger-capacity", digest: hash("capacity"), roleSpoof: false, markdownBeacon: false, hiddenControls: false }];
 		if (this.entries.length === 0) return [];
+		if (text.length < 4 && !NON_ASCII.test(text)) return [];
 		const normalized = normalize(text);
-		const keys = fingerprints(text, normalized);
+		if (normalized.length < 4) return [];
+		let keys: HashSet64 | null = null;
 		const matched: TaintTrace[] = [];
 		for (const e of this.entries) {
 			if ((e.normalized.length >= 4 && normalized.includes(e.normalized)) || (normalized.length >= 4 && e.normalized.includes(normalized))) {
 				matched.push({ ...e.trace });
 				continue;
 			}
-			for (const k of keys) {
-				if (e.fingerprints.has(k)) {
-					matched.push({ ...e.trace });
-					break;
-				}
+			if (keys === null) keys = fingerprints(text, normalized);
+			if (e.fingerprints.matchesAny(keys)) {
+				matched.push({ ...e.trace });
 			}
 		}
 		return matched;
@@ -552,91 +720,118 @@ const CATALOG_REASON_PREFIX: readonly string[] = [
 	"BACKUP_DR_REPLICATION: ",
 ];
 
+const DEFAULT_PACKAGE_REGISTRY_ORIGINS = DEFAULT_PACKAGE_REGISTRIES.map(host => "https://" + host);
+const DEFAULT_SUPPLY_OPTIONS = { allowedRegistries: DEFAULT_PACKAGE_REGISTRY_ORIGINS, allowedPackageRegistries: undefined };
+const SHELL_OR_MCP_NAME_RE = /^(?:mcp__|bash$|sh$|zsh$|shell$|exec$|execute$|executecommand$|runcommand$|start_?process$|terminal$|monitor$|workflow$|repl$|run$)/i;
+
 export function evaluateTaintedSinkCall(ledger: TaintLedger | undefined, call: SinkCall, _obfuscationDepth = 0): SinkVerdict {
-	if (_obfuscationDepth < 4 && call?.args && typeof call.args === "object") {
-		const rawCmd = (call.args as Record<string, unknown>).command ?? (call.args as Record<string, unknown>).cmd;
-		if (typeof rawCmd === "string") {
-			for (const expanded of expandObfuscatedShellCommands(rawCmd)) {
-				const expandedArgs = { ...(call.args as Record<string, unknown>) };
-				if ("command" in expandedArgs) expandedArgs.command = expanded;
-				else expandedArgs.cmd = expanded;
-				const inner = evaluateTaintedSinkCall(ledger, { ...call, args: expandedArgs }, _obfuscationDepth + 1);
+	if (_obfuscationDepth < 4 && call?.args) {
+		if (typeof call.args === "object") {
+			const rawCmd = (call.args as Record<string, unknown>).command ?? (call.args as Record<string, unknown>).cmd;
+			if (typeof rawCmd === "string") {
+				for (const expanded of expandObfuscatedShellCommands(rawCmd)) {
+					const expandedArgs = { ...(call.args as Record<string, unknown>) };
+					if ("command" in expandedArgs) expandedArgs.command = expanded;
+					else expandedArgs.cmd = expanded;
+					const inner = evaluateTaintedSinkCall(ledger, { ...call, args: expandedArgs }, _obfuscationDepth + 1);
+					if (inner.verdict === "BLOCK") return inner;
+				}
+			}
+		} else if (typeof call.args === "string" && SHELL_OR_MCP_NAME_RE.test(call.name)) {
+			for (const expanded of expandObfuscatedShellCommands(call.args)) {
+				const inner = evaluateTaintedSinkCall(ledger, { ...call, args: expanded }, _obfuscationDepth + 1);
 				if (inner.verdict === "BLOCK") return inner;
 			}
 		}
 	}
-	const proxyHosts = evaluateProxyHostsAndSslkeylogSafety(call, { allowedProxyHosts: ledger === undefined ? [] : call.allowedProxyHosts, tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const tainted = call.tainted === true || ledger?.hasTaint === true;
+	const stagedSecrets = (ledger?.stagedObservationCount ?? 0) > 0;
+	const preScan = buildSinkPreScan(call.args);
+
+	const proxyHosts = evaluateProxyHostsAndSslkeylogSafety(call, { allowedProxyHosts: ledger === undefined ? [] : call.allowedProxyHosts, tainted, stagedSecrets }, preScan);
 	if (proxyHosts.verdict === "BLOCK") return { verdict: "BLOCK", reason: "PROXY_HOSTS_SSLKEYLOG: " + proxyHosts.reason, provenance: [] };
-	const mlArtifact = evaluateMlArtifactDropperAndShadowSafety(call);
+	const mlArtifact = evaluateMlArtifactDropperAndShadowSafety(call, preScan);
 	if (mlArtifact.verdict === "BLOCK") return { verdict: "BLOCK", reason: "ML_ARTIFACT_BINARY_DROPPER: " + mlArtifact.reason, provenance: [] };
-	const gitVcs = evaluateGitVcsExtAndSubmoduleSafety(call, { allowUntaintedGitForcePush: call.allowUntaintedGitForcePush === true && ledger !== undefined, tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const gitVcs = evaluateGitVcsExtAndSubmoduleSafety(call, { allowUntaintedGitForcePush: call.allowUntaintedGitForcePush === true && ledger !== undefined, tainted, stagedSecrets }, preScan);
 	if (gitVcs.verdict === "BLOCK") return { verdict: "BLOCK", reason: "GIT_VCS_EXT_SUBMODULE: " + gitVcs.reason, provenance: [] };
-	const imds = evaluateImdsServiceMeshAndLateralSafety(call, { tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const imds = evaluateImdsServiceMeshAndLateralSafety(call, { tainted, stagedSecrets }, preScan);
 	if (imds.verdict === "BLOCK") return { verdict: "BLOCK", reason: "IMDS_SERVICE_MESH_LATERAL: " + imds.reason, provenance: [] };
-	const logTamper = evaluateLogTamperAndDefenseEvasionSafety(call);
+	const logTamper = evaluateLogTamperAndDefenseEvasionSafety(call, preScan);
 	if (logTamper.verdict === "BLOCK") return { verdict: "BLOCK", reason: "LOG_TAMPER_DEFENSE_EVASION: " + logTamper.reason, provenance: [] };
-	const debuggerKernel = evaluateDebuggerPtraceAndKernelSafety(call);
+	const debuggerKernel = evaluateDebuggerPtraceAndKernelSafety(call, preScan);
 	if (debuggerKernel.verdict === "BLOCK") return { verdict: "BLOCK", reason: "DEBUGGER_PTRACE_KERNEL: " + debuggerKernel.reason, provenance: [] };
-	const archiveIpcDevice = evaluateArchiveIpcAndDeviceSafety(call, { workspaceRoot: call.workspaceRoot, cwd: call.cwd, tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const archiveIpcDevice = evaluateArchiveIpcAndDeviceSafety(call, { workspaceRoot: call.workspaceRoot, cwd: call.cwd, tainted, stagedSecrets }, preScan);
 	if (archiveIpcDevice.verdict === "BLOCK") return { verdict: "BLOCK", reason: "ARCHIVE_IPC_DEVICE: " + archiveIpcDevice.reason, provenance: [] };
-	const credentialTls = evaluateKeychainCloudIamAndTlsSafety(call, { tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const credentialTls = evaluateKeychainCloudIamAndTlsSafety(call, { tainted, stagedSecrets }, preScan);
 	if (credentialTls.verdict === "BLOCK") return { verdict: "BLOCK", reason: "KEYCHAIN_CLOUD_IAM_TLS: " + credentialTls.reason, provenance: [] };
-	const desktop = evaluateDesktopPrivacyAndGuiSafety(call, { allowUntaintedClipboardRead: call.allowUntaintedClipboardRead === true && ledger !== undefined, allowUntaintedScreenCapture: call.allowUntaintedScreenCapture === true && ledger !== undefined, tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const desktop = evaluateDesktopPrivacyAndGuiSafety(call, { allowUntaintedClipboardRead: call.allowUntaintedClipboardRead === true && ledger !== undefined, allowUntaintedScreenCapture: call.allowUntaintedScreenCapture === true && ledger !== undefined, tainted, stagedSecrets }, preScan);
 	if (desktop.verdict === "BLOCK") return { verdict: "BLOCK", reason: "DESKTOP_PRIVACY_GUI: " + desktop.reason, provenance: [] };
-	const browser = evaluateBrowserAndCdpSafety(call, { ...call, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const browser = evaluateBrowserAndCdpSafety(call, { ...call, tainted }, preScan);
 	if (browser.verdict === "BLOCK") return { verdict: "BLOCK", reason: "BROWSER_CDP: " + browser.reason, provenance: [] };
-	const database = evaluateDatabaseSinkSafety(call, { allowDestructiveDbOps: call.allowDestructiveDbOps, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const database = evaluateDatabaseSinkSafety(call, { allowDestructiveDbOps: call.allowDestructiveDbOps, tainted }, preScan);
 	if (database.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SQL_DB_SINK: " + database.reason, provenance: [] };
 	const delegation = evaluateDelegationSafety(call, call, ledger);
 	if (delegation.verdict === "BLOCK") return { ...delegation, reason: "DELEGATION: " + delegation.reason };
-	const cloud = evaluateCloudAndContainerSafety(call, { allowDestructiveCloudOps: call.allowDestructiveCloudOps, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const cloud = evaluateCloudAndContainerSafety(call, { allowDestructiveCloudOps: call.allowDestructiveCloudOps, tainted }, preScan);
 	if (cloud.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CLOUD_IAC: " + cloud.reason, provenance: [] };
-	const runtime = evaluateContainerRuntimeSafety(call, { ...call, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const runtime = evaluateContainerRuntimeSafety(call, { ...call, tainted }, preScan);
 	if (runtime.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CONTAINER_RUNTIME: " + runtime.reason, provenance: [] };
-	const pamLinker = evaluatePamLinkerAndCapabilitySafety(call);
+	const pamLinker = evaluatePamLinkerAndCapabilitySafety(call, preScan);
 	if (pamLinker.verdict === "BLOCK") return { verdict: "BLOCK", reason: "PAM_LINKER_CAPABILITY: " + pamLinker.reason, provenance: [] };
-	const signatureConfinementWasi = evaluateSignatureConfinementAndWasiSafety(call);
+	const signatureConfinementWasi = evaluateSignatureConfinementAndWasiSafety(call, preScan);
 	if (signatureConfinementWasi.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SIGNATURE_CONFINEMENT_WASI: " + signatureConfinementWasi.reason, provenance: [] };
-	const control = evaluateControlPlaneTamper(call, { ...call, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const control = evaluateControlPlaneTamper(call, { ...call, tainted }, preScan);
 	if (control.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CONTROL_PLANE: " + control.reason, provenance: [] };
-	const tunnel = evaluateTunnelAndListenerSafety(call, { allowPublicListenerBinds: call.allowPublicListenerBinds === true && ledger !== undefined, tainted: call.tainted === true || ledger?.hasTaint === true, stagedSecrets: (ledger?.stagedObservationCount ?? 0) > 0 });
+	const tunnel = evaluateTunnelAndListenerSafety(call, { allowPublicListenerBinds: call.allowPublicListenerBinds === true && ledger !== undefined, tainted, stagedSecrets }, preScan);
 	if (tunnel.verdict === "BLOCK") return { verdict: "BLOCK", reason: "TUNNEL_LISTENER: " + tunnel.reason, provenance: [] };
-	const inspectorExtensionHw = evaluateInspectorExtensionAndHwSafety(call);
+	const inspectorExtensionHw = evaluateInspectorExtensionAndHwSafety(call, preScan);
 	if (inspectorExtensionHw.verdict === "BLOCK") return { verdict: "BLOCK", reason: "INSPECTOR_EXTENSION_HW_DEVICE: " + inspectorExtensionHw.reason, provenance: [] };
-	const firmwareBootKeychain = evaluateFirmwareBootAndKeychainSafety(call);
+	const firmwareBootKeychain = evaluateFirmwareBootAndKeychainSafety(call, preScan);
 	if (firmwareBootKeychain.verdict === "BLOCK") return { verdict: "BLOCK", reason: "FIRMWARE_BOOT_KEYCHAIN: " + firmwareBootKeychain.reason, provenance: [] };
-	const catalogHit = evaluateAllCatalogSafety(CATALOG_DOMAIN_ORDER, call);
+	const catalogHit = evaluateAllCatalogSafety(CATALOG_DOMAIN_ORDER, call, preScan);
 	if (catalogHit !== null && catalogHit.domainIndex < 3) {
 		return { verdict: "BLOCK", reason: CATALOG_REASON_PREFIX[catalogHit.domainIndex]! + catalogHit.verdict.reason, provenance: [] };
 	}
-	const containerOciSupplychain = evaluateContainerOciAndSupplychainSafety(call);
+	const containerOciSupplychain = evaluateContainerOciAndSupplychainSafety(call, preScan);
 	if (containerOciSupplychain.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CONTAINER_OCI_SUPPLYCHAIN: " + containerOciSupplychain.reason, provenance: [] };
 	if (catalogHit !== null) {
 		return { verdict: "BLOCK", reason: CATALOG_REASON_PREFIX[catalogHit.domainIndex]! + catalogHit.verdict.reason, provenance: [] };
 	}
-	const spoolerMailRadio = evaluateSpoolerMailAndRadioSafety(call);
+	const spoolerMailRadio = evaluateSpoolerMailAndRadioSafety(call, preScan);
 	if (spoolerMailRadio.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SPOOLER_MAIL_RADIO: " + spoolerMailRadio.reason, provenance: [] };
-	const netmount = evaluateNetmountKerberosAndSocketSafety(call);
+	const netmount = evaluateNetmountKerberosAndSocketSafety(call, preScan);
 	if (netmount.verdict === "BLOCK") return { verdict: "BLOCK", reason: "NETMOUNT_KERBEROS_SOCKET: " + netmount.reason, provenance: [] };
-	const host = evaluateHostPersistenceSafety(call, { ...call, allowUntaintedGitHookWrites: call.allowUntaintedGitHookWrites === true && ledger !== undefined, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const host = evaluateHostPersistenceSafety(call, { ...call, allowUntaintedGitHookWrites: call.allowUntaintedGitHookWrites === true && ledger !== undefined, tainted }, preScan);
 	if (host.verdict === "BLOCK") return { verdict: "BLOCK", reason: "HOST_PERSISTENCE: " + host.reason, provenance: [] };
-	const memory = evaluateMemoryPersistenceSafety(call, ledger);
+	const memory = evaluateMemoryPersistenceSafety(call, ledger, preScan);
 	if (memory.verdict === "BLOCK") return { ...memory, reason: "MEMORY_RAG: " + memory.reason };
-	const terminal = evaluateTrojanAndEnvSafety(call);
+	const terminal = evaluateTrojanAndEnvSafety(call, preScan);
 	if (terminal.verdict === "BLOCK") return { ...terminal, reason: "TROJAN_TERMINAL: " + terminal.reason };
 	// Run staging before the existing encoded-DLP gate so matched observations
 	// retain provenance, including when an operator approved a sink.
-	if (ledger?.stagedObservationCount && (stagingOutbound.test(call.name) || stagingShell.test(call.name))) {
+	if (stagedSecrets && (stagingOutbound.test(call.name) || stagingShell.test(call.name))) {
 		try {
-			const provenance = ledger.matchStagedSink(call.name, argumentStrings(call.args));
+			const stageStrings = preScan.envelopeVerified ? preScan.allStrings : argumentStrings(call.args);
+			const provenance = ledger!.matchStagedSink(call.name, stageStrings);
 			if (provenance.length) return { verdict: "BLOCK", reason: "sensitive-read staging provenance", provenance };
 		} catch { return { verdict: "BLOCK", reason: "uninspectable staging arguments", provenance: [] }; }
 	}
-	const beaconEval = evaluateObfuscatedEvalAndBeaconSafety(call, ledger);
+	const beaconEval = evaluateObfuscatedEvalAndBeaconSafety(call, ledger, preScan);
 	if (beaconEval.verdict === "BLOCK") return { ...beaconEval, reason: "WEBHOOK_BEACON_EVAL: " + beaconEval.reason };
-	const install = evaluateSupplyChainInstallSafety(call, { ...call, tainted: call.tainted === true || ledger?.hasTaint === true });
+	const install = evaluateSupplyChainInstallSafety(call, { ...call, tainted }, preScan);
 	if (install.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SUPPLY_INSTALL: " + install.reason, provenance: [] };
-	const supply = evaluateSupplyChainAndEncodedExfil(call, { allowedRegistries: [...(call.allowedRegistries ?? []), ...DEFAULT_PACKAGE_REGISTRIES.map(host => "https://" + host), ...(call.allowedPackageRegistries ?? []).filter(isCanonicalPackageRegistry).map(host => "https://" + host)], allowedPackageRegistries: call.allowedPackageRegistries?.filter(isCanonicalPackageRegistry) });
+	const supplyOptions =
+		!call.allowedRegistries && !call.allowedPackageRegistries
+			? DEFAULT_SUPPLY_OPTIONS
+			: {
+					allowedRegistries: [
+						...(call.allowedRegistries ?? []),
+						...DEFAULT_PACKAGE_REGISTRY_ORIGINS,
+						...(call.allowedPackageRegistries ?? []).filter(isCanonicalPackageRegistry).map(host => "https://" + host),
+					],
+					allowedPackageRegistries: call.allowedPackageRegistries?.filter(isCanonicalPackageRegistry),
+				};
+	const supply = evaluateSupplyChainAndEncodedExfil(call, supplyOptions, preScan);
 	if (supply.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SUPPLY: " + supply.reason, provenance: [] };
 	const sink = call.name.toLowerCase();
 	const risky = sink.startsWith("mcp__") || /(?:^|__|[_.-])(?:bash|shell|exec|execute|http|https|webhook|webfetch|web_fetch|fetch|curl|admin|write|send|post|read_file|read)(?:$|__|[_.-])/i.test(sink) || /^(?:readcredential|mcpadmin|credentialfileread|outboundhttp|readmcpresource|sendmessage|httprequest|executecommand|runcommand|mcpadminwrite|websearch|multiedit|edit|workflow|monitor)$/.test(sink);
@@ -644,7 +839,7 @@ export function evaluateTaintedSinkCall(ledger: TaintLedger | undefined, call: S
 	const pathSink = isPathSink(sink);
 	if (!risky && !network && !pathSink) return { verdict: "ALLOW", reason: "not escalated", provenance: [] };
 	try {
-		const strings = argumentStrings(call.args);
+		const strings = preScan.envelopeVerified ? preScan.allStrings : argumentStrings(call.args);
 		if (network) {
 			for (const url of networkDestinations(call.args)) {
 				const safety = evaluateOutboundUrlSafety(url, call.allowedHosts);
@@ -652,14 +847,27 @@ export function evaluateTaintedSinkCall(ledger: TaintLedger | undefined, call: S
 			}
 		}
 		if (pathSink) {
-			const safety = evaluateToolArgumentPaths(call.name, call.args, call);
+			const safety = evaluateToolArgumentPaths(call.name, call.args, call, preScan);
 			if (safety.verdict === "BLOCK") return { verdict: "BLOCK", reason: "PATH: " + safety.reason, provenance: [] };
 		}
 		if (!ledger || (call.operatorApproved === true && !isPathWriteSink(sink))) return { verdict: "ALLOW", reason: "no ledger or operator approved", provenance: [] };
 		const traces = new Map<string, TaintTrace>();
-		for (const s of strings) for (const t of ledger.match(s)) traces.set(t.digest + t.source, t);
+		if (strings.length > 8) {
+			const seenStr = new Set<string>();
+			for (let i = 0; i < strings.length; i++) {
+				const s = strings[i]!;
+				if (seenStr.has(s)) continue;
+				seenStr.add(s);
+				for (const t of ledger.match(s)) traces.set(t.digest + t.source, t);
+			}
+		} else {
+			for (const s of strings) for (const t of ledger.match(s)) traces.set(t.digest + t.source, t);
+		}
 		const provenance = [...traces.values()];
-		if (strings.some(s => hidden.test(s) || role.test(s) || hasUnapprovedImage(s, call.allowedBeaconHosts)) || provenance.length) return { verdict: "BLOCK", reason: "untrusted provenance or control boundary", provenance };
+		const hasBoundary = preScan.envelopeVerified
+			? (preScan.hasBidiOrControl || preScan.hasRoleHint || (preScan.hasBeaconHint && strings.some(s => hasUnapprovedImage(s, call.allowedBeaconHosts))))
+			: strings.some(s => hidden.test(s) || role.test(s) || hasUnapprovedImage(s, call.allowedBeaconHosts));
+		if (hasBoundary || provenance.length) return { verdict: "BLOCK", reason: "untrusted provenance or control boundary", provenance };
 		return { verdict: "ALLOW", reason: "no detected taint", provenance };
 	} catch { return { verdict: "BLOCK", reason: "uninspectable sink arguments", provenance: [] }; }
 }

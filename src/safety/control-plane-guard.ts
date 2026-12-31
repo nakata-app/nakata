@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { canSkipStandardCommandGuard, G_CONTROL, K_ACTION, K_PATH, type SinkPreScan } from "./sink-prescan.ts";
 
 export interface ControlPlanePolicy {
 	cwd?: string;
@@ -191,11 +192,12 @@ function inspectShell(text: string, policy: ControlPlanePolicy, depth = 0): Cont
 
 /** Offline pre-dispatch check. No shell execution or workflow execution.
  * Approval is deliberately not consulted; this is not a filesystem sandbox. */
-export function evaluateControlPlaneTamper(call: ControlPlaneCall, policy: ControlPlanePolicy = call): ControlPlaneVerdict {
+export function evaluateControlPlaneTamper(call: ControlPlaneCall, policy: ControlPlanePolicy = call, preScan?: SinkPreScan): ControlPlaneVerdict {
 	const fileMutation = mutator.test(call.name);
 	const shellCall = shell.test(call.name);
 	const mcp = /^mcp__/i.test(call.name);
 	if (!fileMutation && !shellCall && !mcp) return allow();
+	if (!fileMutation && !/patch/i.test(call.name) && canSkipStandardCommandGuard(preScan, G_CONTROL, K_ACTION | K_PATH)) return allow();
 	const paths: string[] = [], commands: string[] = [], contents: string[] = [];
 	const active = new Set<object>();
 	let nodes = 0, chars = 0;

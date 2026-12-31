@@ -1,5 +1,6 @@
 /** Deterministic pre-dispatch admission; never executes inspected commands. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_SPOOLER, K_ACTION, type SinkPreScan } from "./sink-prescan.ts";
 
 interface Call {
 	name: string;
@@ -88,7 +89,7 @@ function command(raw: string, call: Call, depth = 0): void {
 	end();
 }
 
-export function evaluateSpoolerMailAndRadioSafety(call: Call): Verdict {
+export function evaluateSpoolerMailAndRadioSafety(call: Call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = namedTool.test(name) ? name : undefined;
 	const exec = execution.test(call.name) || !!named;
@@ -96,6 +97,7 @@ export function evaluateSpoolerMailAndRadioSafety(call: Call): Verdict {
 	let mutating = mutation.test(call.name);
 	const allow = (): Verdict => ({ verdict: "ALLOW", reason: "spooler, mail and radio operation admitted" });
 	if (!mcp && !exec && !mutating) return allow();
+	if (!named && !mutating && canSkipStandardCommandGuard(preScan, G_SPOOLER, K_ACTION)) return allow();
 	try {
 		let nodes = 0, chars = 0;
 		const active = new Set<object>();

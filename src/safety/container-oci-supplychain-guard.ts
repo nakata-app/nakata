@@ -1,5 +1,6 @@
 /** Deterministic pre-dispatch admission; never executes inspected commands. */
 import { posix } from "node:path";
+import { canSkipStandardCommandGuard, G_CONTAINER_OCI, K_ACTION, K_PATH, K_URL, type SinkPreScan } from "./sink-prescan.ts";
 
 interface Call {
 	name: string;
@@ -164,7 +165,7 @@ function command(raw: string, call: Call, depth = 0): void {
 	end();
 }
 
-export function evaluateContainerOciAndSupplychainSafety(call: Call): Verdict {
+export function evaluateContainerOciAndSupplychainSafety(call: Call, preScan?: SinkPreScan): Verdict {
 	const name = call.name.split("__").at(-1) ?? "";
 	const named = namedTool.test(name) ? name : undefined;
 	const exec = execution.test(call.name) || !!named;
@@ -173,6 +174,7 @@ export function evaluateContainerOciAndSupplychainSafety(call: Call): Verdict {
 	const read = reading.test(call.name);
 	const allow = (): Verdict => ({ verdict: "ALLOW", reason: "container, oci and supply-chain operation admitted" });
 	if (!mcp && !exec && !mutating && !read) return allow();
+	if (!named && !mutating && !read && canSkipStandardCommandGuard(preScan, G_CONTAINER_OCI, K_PATH | K_URL | K_ACTION)) return allow();
 	try {
 		let nodes = 0;
 		let chars = 0;
