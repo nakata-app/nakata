@@ -221,7 +221,7 @@ const WIRE_FOOTER_PILL_RE =
 const WIRE_PRESENCE_BADGE_RE =
 	/[●◈]\s+peers\s+·\s+\d+\s+online(?:\s+[▾▴])?(?:\s+Alt\+P(?:\s+(?:open|widen))?(?:\s+·\s+\/wire\s+peers)?)?/;
 const SCHEDULE_STRIP_RE = /^\s*▎?\s*[⏱·]\s+(?:cron|sched|loop|wakeup|once|task)\s+·\s+/;
-const SCHEDULE_FOOTER_BADGE_RE = /[⏱]\s+(?:\d+\s+scheds?\b|every\s+\d+|in\s+\d+[smhd]|cron\b|loop\b|wakeup\b|once\b|task\b)/;
+const SCHEDULE_FOOTER_BADGE_RE = /[⏱]\s+(?:\d+\s+(?:scheds?|crons?|tasks?|once)\b|every\s+\d+|in\s+\d+[smhd]|cron\b|loop\b|wakeup\b|once\b|task\b)/;
 
 /** True when a click lands on the live schedule/cron strip or footer schedule badge. */
 export function isScheduleTriggerClick(line: string, col: number): boolean {

@@ -72,6 +72,7 @@ import {
 import {
 	invalidateScheduleSummaryCache,
 	listAllScheduledItems,
+	listForegroundScheduledItems,
 } from "../tasks/schedule-summary.ts";
 import {
 	clearAllSchedules,
@@ -844,7 +845,7 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 			hoveredSessionTabId,
 			bgShells,
 			activeScheduleBadge: buildScheduleBadge(),
-			activeSchedules: listAllScheduledItems(),
+			activeSchedules: listForegroundScheduledItems(),
 			scheduleGlyphBlink: hasLiveSchedule() && scheduleGlyphBlinkPhase() === 1,
 			customStatus: customStatusText,
 			wireStatus: (() => {

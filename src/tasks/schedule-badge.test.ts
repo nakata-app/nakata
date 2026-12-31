@@ -35,12 +35,9 @@ test("badge reflects session schedules and pending loop wakeups, then clears", (
 	createSessionSchedule({ id: "badge-test", durationSeconds: 300, prompt: "check build status" });
 	const withSched = scheduleBadgeParts();
 	expect(withSched.session).toMatch(/^in \d+m(?:\s\d{2}s)? @\d{2}:\d{2} · check build status$/);
-	// With a host cron present the badge collapses to the multi-item summary
-	// ("N scheds · … (label)"), so the raw prompt only lives in parts.session.
 	const withSchedBadge = buildScheduleBadge();
 	expect(withSchedBadge).toBeDefined();
-	if (cronCount === 0) expect(withSchedBadge).toContain("check build status");
-	else expect(withSchedBadge).toMatch(/^\d+ scheds · /);
+	expect(withSchedBadge).toMatch(/(?:check build status|^\d+ scheds · )/);
 
 	scheduleWakeup({ delayMs: 120_000, prompt: "continue", reason: "watching CI" });
 	const withWakeup = scheduleBadgeParts();

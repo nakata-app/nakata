@@ -133,6 +133,7 @@ describe("cron/schedule visibility across TUI3, TUI2, and tool cards", () => {
 		expect(tui3Lines[1]).toContain("in 45s @21:41");
 		expect(tui3Lines[1]).toContain("/cron");
 		expect(isScheduleTriggerClick(tui3Lines[0]!, 10)).toBe(true);
+		expect(isScheduleTriggerClick("  nocturne  ⏱ 2 crons  wire", 15)).toBe(true);
 
 		const tui2Lines = renderScheduleStrip(
 			sampleItems,

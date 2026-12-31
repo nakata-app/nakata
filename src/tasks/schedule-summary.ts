@@ -33,6 +33,7 @@ export const CRON_PREFIX = "com.nakata.cron.";
 export const LEGACY_CRON_PREFIX = "com.svelka.cron.";
 const TASK_PREFIX = "task-";
 const OS_SCAN_TTL_MS = 5_000;
+export const IMMINENT_OS_SCHEDULE_MS = 3_600_000;
 
 export type ScheduleSourceKind =
 	| "session"
@@ -756,6 +757,22 @@ export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItem
 	});
 
 	return out;
+}
+
+/**
+ * True when an item belongs in the active composer strip / urgent foreground UI:
+ *   - always true for session-scoped Schedule timers/crons, /loop, and ScheduleWakeup
+ *   - true for external/OS jobs (CronCreate, /schedule, ScheduleTask) only when imminent (<= 1h)
+ * Distant OS crons (hours or days out) stay accessible via /cron and the compact footer count.
+ */
+export function isForegroundSchedule(item: ScheduledItemSnapshot): boolean {
+	if (item.liveInSession) return true;
+	return item.remainingMs !== null && item.remainingMs <= IMMINENT_OS_SCHEDULE_MS;
+}
+
+/** Return only active in-session schedules/loops and imminent (< 1h) OS schedules. */
+export function listForegroundScheduledItems(nowMs: number = Date.now()): ScheduledItemSnapshot[] {
+	return listAllScheduledItems(nowMs).filter(isForegroundSchedule);
 }
 
 /** Remove a persistent CronCreate job directly by short or prefixed label. */

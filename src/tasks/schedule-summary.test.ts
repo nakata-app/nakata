@@ -6,13 +6,20 @@ import {
 	extractPlistPrompt,
 	formatCountdown,
 	formatScheduleCadence,
+	IMMINENT_OS_SCHEDULE_MS,
+	isForegroundSchedule,
 	listAllScheduledItems,
 	nextPlistRunDate,
 	plistEnvString,
 	renderUnifiedScheduleList,
+	type ScheduledItemSnapshot,
 	setActiveLoopSnapshot,
 } from "./schedule-summary.ts";
-import { scheduleRefreshIntervalMs } from "./schedule-badge.ts";
+import {
+	computeScheduleRefreshIntervalMs,
+	formatScheduleBadge,
+	scheduleRefreshIntervalMs,
+} from "./schedule-badge.ts";
 import {
 	clearAllSchedules,
 	createSessionSchedule,
@@ -132,5 +139,70 @@ describe("schedule-summary timing and plist inspection", () => {
 		expect(loopStopped).toBe(true);
 		expect(cancelScheduledItem("session:api-watch").ok).toBe(true);
 		expect(listAllScheduledItems(now).filter((i) => i.liveInSession)).toHaveLength(0);
+	});
+
+	test("isForegroundSchedule keeps session jobs and imminent (<1h) OS jobs while deferring hours-away OS crons", () => {
+		const sessionDistant: ScheduledItemSnapshot = {
+			uid: "session:long-watch",
+			id: "long-watch",
+			source: "session",
+			title: "long-watch",
+			cadence: "4h timer",
+			nextFireAt: Date.now() + 4 * 3_600_000,
+			remainingMs: 4 * 3_600_000,
+			remainingText: "4h",
+			urgent: false,
+			prompt: "Wait for nightly eval",
+			status: "in-session timer",
+			liveInSession: true,
+		};
+		const imminentOsCron: ScheduledItemSnapshot = {
+			uid: "cron:health",
+			id: "health",
+			source: "cron",
+			title: "health",
+			cadence: "every 15 min",
+			nextFireAt: Date.now() + 900_000,
+			remainingMs: 900_000,
+			remainingText: "15m",
+			urgent: false,
+			prompt: "Check API health",
+			status: "loaded",
+			liveInSession: false,
+		};
+		const distantOsCron: ScheduledItemSnapshot = {
+			uid: "cron:daily-morning",
+			id: "daily-morning",
+			source: "cron",
+			title: "daily-morning",
+			cadence: "daily 08:00",
+			nextFireAt: Date.now() + IMMINENT_OS_SCHEDULE_MS + 10_800_000,
+			remainingMs: IMMINENT_OS_SCHEDULE_MS + 10_800_000,
+			remainingText: "4h",
+			urgent: false,
+			prompt: "Morning summary",
+			status: "loaded",
+			liveInSession: false,
+		};
+
+		expect(isForegroundSchedule(sessionDistant)).toBe(true);
+		expect(isForegroundSchedule(imminentOsCron)).toBe(true);
+		expect(isForegroundSchedule(distantOsCron)).toBe(false);
+
+		// Distant OS cron alone: quiet "1 cron" badge and NO background render timer.
+		expect(formatScheduleBadge([distantOsCron])).toBe("1 cron");
+		expect(computeScheduleRefreshIntervalMs([distantOsCron], false)).toBeNull();
+
+		// Imminent OS cron (< 1h): full countdown+prompt in badge and 1s ticker.
+		expect(formatScheduleBadge([imminentOsCron])).toBe("every 15 min · in 15m · health: Check API health");
+		expect(computeScheduleRefreshIntervalMs([imminentOsCron], false)).toBe(1_000);
+
+		// Session schedule + distant OS cron: session stays foreground, distant stays quiet suffix.
+		expect(formatScheduleBadge([sessionDistant, distantOsCron])).toBe(
+			"in 4h · long-watch: Wait for nightly… · 1 cron",
+		);
+		expect(computeScheduleRefreshIntervalMs([sessionDistant, distantOsCron], true)).toBe(300);
+		expect(formatScheduleBadge([])).toBeUndefined();
+		expect(computeScheduleRefreshIntervalMs([], false)).toBeNull();
 	});
 });

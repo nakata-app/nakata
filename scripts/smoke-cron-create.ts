@@ -3,11 +3,34 @@
 // Smoke test: CronCreate tool, validation, cron expression checks, plist/crontab
 // generation. Hermetic except for filesystem writes to a temp dir.
 
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { cronCreateTool } from "../src/tools/cron-create.ts";
 import type { ToolContext } from "../src/tools/types.ts";
+
+const SMOKE_LABELS = ["nakata-smoke-cc-t", "nakata-smoke-cc-complex", "nakata-smoke-cc-bin"] as const;
+
+function cleanupDarwinSmokePlists(): void {
+	if (process.platform !== "darwin") return;
+	for (const label of SMOKE_LABELS) {
+		const agentLabel = `com.nakata.cron.${label}`;
+		const plistPath = join(homedir(), "Library", "LaunchAgents", `${agentLabel}.plist`);
+		spawnSync("launchctl", ["unload", plistPath], { encoding: "utf8" });
+		for (const p of [
+			plistPath,
+			join(homedir(), ".nakata", `cron-${agentLabel}.log`),
+			join(homedir(), ".nakata", `cron-${agentLabel}.err`),
+		]) {
+			try {
+				if (existsSync(p)) unlinkSync(p);
+			} catch {
+				// ignore cleanup errors in tests
+			}
+		}
+	}
+}
 
 // On Linux CronCreate appends a REAL user crontab line via `crontab -`. A smoke
 // run would leave those entries on the host — the CI runner accumulated four
@@ -62,6 +85,7 @@ async function call(
 }
 
 async function main(): Promise<void> {
+	cleanupDarwinSmokePlists();
 	// ── validation errors ──────────────────────────────────────────────────────
 
 	check("missing label errors", (await call({ cron_expr: "0 8 * * *", prompt: "p" })).err);
@@ -83,7 +107,7 @@ async function main(): Promise<void> {
 		["0 8 *", false],          // too few fields
 	];
 	for (const [expr, valid] of validCronCases) {
-		const r = await call({ label: "t", cron_expr: expr, prompt: "p" });
+		const r = await call({ label: SMOKE_LABELS[0], cron_expr: expr, prompt: "p" });
 		if (valid) {
 			// Valid cron should not produce a "cron_expr" error (may produce other
 			// platform errors like launchd complex-expression error, that's fine)
@@ -99,7 +123,7 @@ async function main(): Promise<void> {
 	// "*/1 0-11 1-15 * *" expands to >120 calendar slots; launchd path rejects it
 	// gracefully without writing a plist. Stepped "*/15 * * * *" is now supported.
 	if (process.platform === "darwin") {
-		const r = await call({ label: "complex", cron_expr: "*/1 0-11 1-15 * *", prompt: "p" });
+		const r = await call({ label: SMOKE_LABELS[1], cron_expr: "*/1 0-11 1-15 * *", prompt: "p" });
 		check(
 			"oversized complex cron on macOS rejected with launchd explanation",
 			r.err && r.c.includes("launchd"),
@@ -114,7 +138,7 @@ async function main(): Promise<void> {
 	// validation error.
 	if (process.platform === "darwin") {
 		const r = await call(
-			{ label: "bin-test", cron_expr: "0 8 * * *", prompt: "run tests" },
+			{ label: SMOKE_LABELS[2], cron_expr: "0 8 * * *", prompt: "run tests" },
 			{ NAKATA_BIN: "/usr/local/bin/nakata-custom", SVELKA_BIN: "/usr/local/bin/legacy-svelka" },
 		);
 		// Should not produce a validation error; may produce launchctl load issue
@@ -127,14 +151,21 @@ async function main(): Promise<void> {
 	}
 
 	console.error(`\nsmoke-cron-create: ${pass} passed, ${fail} failed`);
-	process.exit(fail === 0 ? 0 : 1);
+	return fail === 0 ? 0 : 1;
 }
 
-main().finally(() => {
+void (async () => {
+	let code = 1;
 	try {
-		rmSync(tmpDir, { recursive: true, force: true });
-		rmSync(CRONTAB_SHIM_DIR, { recursive: true, force: true });
-	} catch {
-		// ignore cleanup errors in tests
+		code = await main();
+	} finally {
+		cleanupDarwinSmokePlists();
+		try {
+			rmSync(tmpDir, { recursive: true, force: true });
+			rmSync(CRONTAB_SHIM_DIR, { recursive: true, force: true });
+		} catch {
+			// ignore cleanup errors in tests
+		}
 	}
-});
+	process.exit(code);
+})();

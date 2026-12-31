@@ -14,6 +14,7 @@ import {
 	formatCountdown,
 	formatInCountdown,
 	invalidateScheduleSummaryCache,
+	isForegroundSchedule,
 	listAllScheduledItems,
 	peekActiveLoop,
 	type ScheduledItemSnapshot,
@@ -116,20 +117,48 @@ export function scheduleBadgeParts(now: number = Date.now()): ScheduleBadgeParts
 	return parts;
 }
 
+function formatDistantCount(items: readonly ScheduledItemSnapshot[]): string {
+	const crons = items.filter((i) => i.source === "cron").length;
+	const oneshots = items.filter((i) => i.source === "oneshot").length;
+	const tasks = items.filter((i) => i.source === "task").length;
+	const parts: string[] = [];
+	if (crons > 0) parts.push(crons === 1 ? "1 cron" : `${crons} crons`);
+	if (oneshots > 0) parts.push(`${oneshots} once`);
+	if (tasks > 0) parts.push(tasks === 1 ? "1 task" : `${tasks} tasks`);
+	return parts.join(" · ");
+}
+
+/** Pure formatter for the footer schedule badge from an already-collected item list. */
+export function formatScheduleBadge(items: readonly ScheduledItemSnapshot[]): string | undefined {
+	if (items.length === 0) return undefined;
+
+	const foreground = items.filter(isForegroundSchedule);
+	const distant = items.filter((item) => !isForegroundSchedule(item));
+	const distantBadge = formatDistantCount(distant);
+
+	if (foreground.length === 0) {
+		return distantBadge || undefined;
+	}
+
+	const primary =
+		foreground.length === 1
+			? formatSingleItemBadge(foreground[0]!)
+			: (() => {
+					const next = foreground[0]!;
+					const rem = formatInCountdown(next.remainingMs, next.remainingText);
+					const label = compactPromptText(
+						/^(?:sched-\d+|loop|wakeup|once-\d+)$/.test(next.title) ? next.prompt : next.title,
+						18,
+					);
+					return `${foreground.length} scheds · ${rem} (${label})`;
+				})();
+
+	return distantBadge ? `${primary} · ${distantBadge}` : primary;
+}
+
 /** One compact footer badge string, or undefined when nothing is scheduled. */
 export function buildScheduleBadge(now: number = Date.now()): string | undefined {
-	const items = listAllScheduledItems(now);
-	if (items.length === 0) return undefined;
-	if (items.length === 1) {
-		return formatSingleItemBadge(items[0]!);
-	}
-	const next = items[0]!;
-	const rem = formatInCountdown(next.remainingMs, next.remainingText);
-	const label = compactPromptText(
-		/^(?:sched-\d+|loop|wakeup|once-\d+)$/.test(next.title) ? next.prompt : next.title,
-		18,
-	);
-	return `${items.length} scheds · ${rem} (${label})`;
+	return formatScheduleBadge(listAllScheduledItems(now));
 }
 
 /**
@@ -147,23 +176,25 @@ export function hasLiveSchedule(): boolean {
 	);
 }
 
+/** Pure refresh-interval selector for schedule countdown rendering. */
+export function computeScheduleRefreshIntervalMs(
+	items: readonly ScheduledItemSnapshot[],
+	live: boolean,
+): number | null {
+	if (live) return 300;
+	if (items.some(isForegroundSchedule)) return 1_000;
+	return null;
+}
+
 /**
  * Recommended refresh interval (ms) to keep countdown timers live in the TUI
- * without burning CPU when only distant persistent crons exist.
+ * without burning CPU when only distant persistent crons exist:
  *   - 300ms when an in-session schedule/loop/wakeup is active (glyph blink + 1s countdown)
- *   - 1000ms when any persistent cron/one-shot/task fires within 60 minutes
- *   - 30000ms when only longer-horizon persistent crons exist (>60m away)
- *   - null when nothing is scheduled
+ *   - 1000ms when an imminent persistent cron/one-shot/task fires within 60 minutes
+ *   - null when nothing is scheduled or only distant (>60m) persistent crons exist
  */
 export function scheduleRefreshIntervalMs(now: number = Date.now()): number | null {
-	if (hasLiveSchedule()) return 300;
-	const items = listAllScheduledItems(now);
-	if (items.length === 0) return null;
-	const soonest = items[0]?.remainingMs;
-	if (soonest !== null && soonest !== undefined && soonest <= 3_600_000) {
-		return 1_000;
-	}
-	return 30_000;
+	return computeScheduleRefreshIntervalMs(listAllScheduledItems(now), hasLiveSchedule());
 }
 
 /** Re-export countdown helper for callers formatting live timers. */
