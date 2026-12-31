@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cancelInspectableSession, listInspectableSessions, sessionDetail } from "../director/session-list.ts";
@@ -198,6 +198,90 @@ describe("Swarm read-only summary path, aggregates parity, and cache coherence",
 			const cancelRes = await cancelInspectableSession("swarm", id, cwd, sessionId);
 			expect(cancelRes.cancelled).toBe(true);
 			expect(listInspectableSessions(cwd, sessionId).find((s) => s.id === id)?.status).toBe("cancelled");
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("0-byte and truncated .db files fail closed without mutating disk on read path", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-ro-zero-"));
+		const sessionId = "owner-zero";
+		try {
+			const dir = swarmDir(cwd, sessionId);
+			const zeroId = randomUUID();
+			const zeroPath = join(dir, `${zeroId}.db`);
+			writeFileSync(zeroPath, "");
+
+			const truncId = randomUUID();
+			const truncPath = join(dir, `${truncId}.db`);
+			writeFileSync(truncPath, "SQLite format 3\0partial");
+
+			const allModes = [
+				listSwarmRuns(cwd, sessionId),
+				listSwarmRuns(cwd, sessionId, { summaryOnly: true }),
+				listSwarmRuns(cwd, sessionId, { full: true }),
+				listSwarmRuns(cwd, sessionId, { runId: zeroId }),
+				listSwarmRuns(cwd, sessionId, { runId: truncId }),
+			];
+			for (const runs of allModes) {
+				expect(runs).toEqual([]);
+			}
+
+			// Zero disk mutation: sizes unchanged and no -wal/-shm sidecars created
+			expect(statSync(zeroPath).size).toBe(0);
+			expect(statSync(truncPath).size).toBe("SQLite format 3\0partial".length);
+			expect(existsSync(`${zeroPath}-wal`)).toBe(false);
+			expect(existsSync(`${zeroPath}-shm`)).toBe(false);
+			expect(existsSync(`${truncPath}-wal`)).toBe(false);
+			expect(existsSync(`${truncPath}-shm`)).toBe(false);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("mutating returned run.tasks[i] or aggregates does not poison swarmSummaryCache", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-ro-clone-"));
+		const sessionId = "owner-clone";
+		try {
+			const dir = swarmDir(cwd, sessionId);
+			const id = randomUUID();
+			const dbPath = join(dir, `${id}.db`);
+			const q = new SwarmQueue(dbPath);
+			q.setMeta("created-at", String(Date.now() - 5_000));
+			q.setMeta("completed-at", String(Date.now() - 1_000));
+			const tid = q.add("Task A", JSON.stringify({ title: "Task A", prompt: "p", success: "s", readOnly: true }));
+			const claimed = q.claim("w1");
+			if (claimed) q.complete("w1", tid, "clean output");
+			q.close();
+
+			// First read populates cache; second read hits cache
+			const first = listSwarmRuns(cwd, sessionId, { runId: id })[0];
+			expect(first).toBeDefined();
+			expect(first!.tasks).toHaveLength(1);
+			expect(first!.tasks[0]!.status).toBe("done");
+			expect(first!.tasks[0]!.result).toBe("clean output");
+
+			// Mutate returned task object, tasks array, and aggregates
+			first!.tasks[0]!.status = "failed";
+			first!.tasks[0]!.result = "tampered";
+			first!.tasks[0]!.error = "injected";
+			first!.tasks.push({ id: 999, title: "Ghost", status: "failed", result: null, error: "ghost" });
+			first!.aggregates.verification.passed = 999;
+			first!.aggregates.risk.highRisk.push("Injected");
+
+			// Subsequent cached read must remain pristine
+			const second = listSwarmRuns(cwd, sessionId, { runId: id })[0];
+			expect(second).toBeDefined();
+			expect(second!.tasks).toHaveLength(1);
+			expect(second!.tasks[0]).toMatchObject({
+				id: tid,
+				title: "Task A",
+				status: "done",
+				result: "clean output",
+				error: null,
+			});
+			expect(second!.aggregates.verification.passed).toBe(0);
+			expect(second!.aggregates.risk.highRisk).toEqual([]);
 		} finally {
 			rmSync(cwd, { recursive: true, force: true });
 		}

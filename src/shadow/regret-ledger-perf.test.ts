@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
 	appendFileSync,
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
 	renameSync,
 	rmSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -204,6 +206,72 @@ describe("Regret ledger metadata scan, early-stop domain query, and stat-validat
 			expect(out.history).toContain("s_alpha  2 finding(s)");
 			expect(out.history).toContain("s_beta  1 finding(s)");
 			expect(out.report).toContain("3 simulations inspected");
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	test("unreadable or deleted files during queryRegretsByDomain/listRegretSessions do not poison sessionCountCache", () => {
+		const home = mkdtempSync(join(tmpdir(), "regret-race-"));
+		try {
+			const sid = "sess_unreadable";
+			appendRegret(makeEntry(sid, "sh_1", "config", "2026-06-01T00:00:00.000Z"), home);
+			appendRegret(makeEntry(sid, "sh_2", "config", "2026-06-01T00:01:00.000Z"), home);
+			const filePath = resolveLedgerPath(sid, home);
+
+			// 1. Make file unreadable (statSync succeeds, openSync fails with EACCES)
+			chmodSync(filePath, 0o000);
+			const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+			if (!isRoot) {
+				expect(queryRegretsByDomain("config", 10, home)).toEqual([]);
+				expect(listRegretSessions(home)).toEqual([
+					expect.objectContaining({ sessionId: sid, count: 0 }),
+				]);
+			}
+			// Restore readability — cache must not retain poisoned 0 count
+			chmodSync(filePath, 0o644);
+			expect(listRegretSessions(home)).toEqual([
+				expect.objectContaining({ sessionId: sid, count: 2 }),
+			]);
+			expect(totalRegrets(home)).toBe(2);
+			expect(queryRegretsByDomain("config", 10, home)).toHaveLength(2);
+
+			// 2. Concurrent unlink + recreate with identical mtime/size must reflect recreated contents, never stale 0
+			unlinkSync(filePath);
+			expect(queryRegretsByDomain("config", 10, home)).toEqual([]);
+			expect(listRegretSessions(home)).toEqual([]);
+			expect(totalRegrets(home)).toBe(0);
+
+			appendRegret(makeEntry(sid, "sh_3", "config", "2026-06-01T00:02:00.000Z"), home);
+			expect(listRegretSessions(home)).toEqual([
+				expect.objectContaining({ sessionId: sid, count: 1 }),
+			]);
+			expect(totalRegrets(home)).toBe(1);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	test("queryRegretsByDomain binds cached count to the fd's exact fstat even under concurrent append", () => {
+		const home = mkdtempSync(join(tmpdir(), "regret-concurrent-"));
+		try {
+			const sid = "sess_concurrent";
+			appendRegret(makeEntry(sid, "sh_1", "config", "2026-06-02T00:00:00.000Z"), home);
+			const filePath = resolveLedgerPath(sid, home);
+			const line2 = `${JSON.stringify(makeEntry(sid, "sh_2", "config", "2026-06-02T00:01:00.000Z"))}\n`;
+
+			// Prime cache via queryRegretsByDomain
+			expect(queryRegretsByDomain("config", 10, home)).toHaveLength(1);
+			expect(totalRegrets(home)).toBe(1);
+
+			// Append out-of-band (bypassing appendRegret cache delete), then query again
+			appendFileSync(filePath, line2, "utf8");
+			expect(queryRegretsByDomain("config", 10, home)).toHaveLength(2);
+			// listRegretSessions must see updated fd count (2), not stale count (1)
+			expect(listRegretSessions(home)).toEqual([
+				expect.objectContaining({ sessionId: sid, count: 2 }),
+			]);
+			expect(totalRegrets(home)).toBe(2);
 		} finally {
 			rmSync(home, { recursive: true, force: true });
 		}

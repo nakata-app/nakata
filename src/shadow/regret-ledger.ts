@@ -5,7 +5,16 @@
 // Append-only JSONL, one RegretEntry per line. Crash-safe: written with O_APPEND,
 // corrupt lines are silently skipped. Mirror of src/session/store.ts patterns.
 
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { RegretEntry, ShadowDomain } from "./types.ts";
@@ -36,18 +45,33 @@ interface InternalRegretSessionMeta extends RegretSessionMeta, StatSignature {
 
 const sessionCountCache = new Map<string, SessionCountCacheEntry>();
 
+function toStatSignature(stat: {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+}): StatSignature {
+  return {
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    ino: stat.ino,
+  };
+}
+
+function sameStatSignature(a: StatSignature, b: StatSignature): boolean {
+  return (
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.size === b.size &&
+    a.ino === b.ino
+  );
+}
+
 function getCachedSessionCount(path: string, sig: StatSignature): number | undefined {
   const cached = sessionCountCache.get(path);
   if (!cached) return undefined;
-  if (
-    cached.mtimeMs === sig.mtimeMs &&
-    cached.ctimeMs === sig.ctimeMs &&
-    cached.size === sig.size &&
-    cached.ino === sig.ino
-  ) {
-    return cached.count;
-  }
-  return undefined;
+  return sameStatSignature(cached, sig) ? cached.count : undefined;
 }
 
 function setCachedSessionCount(path: string, sig: StatSignature, count: number): void {
@@ -115,18 +139,12 @@ export function appendRegret(entry: RegretEntry, home: string = homedir()): void
   }
 }
 
-/**
- * Read all regret entries from a session's ledger file.
- * Skips corrupt/partial lines silently. Returns empty array if file doesn't exist.
- */
-export function readRegrets(sessionId: string, home: string = homedir()): RegretEntry[] {
-  const path = resolveLedgerPath(sessionId, home);
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return [];
-  }
+type ReadRegretsResult =
+  | { status: "ok"; entries: RegretEntry[]; sig: StatSignature | null }
+  | { status: "missing" }
+  | { status: "error" };
+
+function parseRegretLines(raw: string): RegretEntry[] {
   const entries: RegretEntry[] = [];
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
@@ -138,6 +156,52 @@ export function readRegrets(sessionId: string, home: string = homedir()): Regret
     }
   }
   return entries;
+}
+
+function isMissingFsError(error: unknown): boolean {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function readRegretsIfPresent(path: string): ReadRegretsResult {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (error) {
+    return isMissingFsError(error) ? { status: "missing" } : { status: "error" };
+  }
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile()) return { status: "missing" };
+    const raw = readFileSync(fd, "utf8");
+    const after = fstatSync(fd);
+    const beforeSig = toStatSignature(before);
+    const afterSig = toStatSignature(after);
+    return {
+      status: "ok",
+      entries: parseRegretLines(raw),
+      // Only cache when the file did not change mid-read.
+      sig: sameStatSignature(beforeSig, afterSig) ? afterSig : null,
+    };
+  } catch (error) {
+    return isMissingFsError(error) ? { status: "missing" } : { status: "error" };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+/**
+ * Read all regret entries from a session's ledger file.
+ * Skips corrupt/partial lines silently. Returns empty array if file doesn't exist.
+ */
+export function readRegrets(sessionId: string, home: string = homedir()): RegretEntry[] {
+  const path = resolveLedgerPath(sessionId, home);
+  const res = readRegretsIfPresent(path);
+  return res.status === "ok" ? res.entries : [];
 }
 
 function listRegretSessionMetaInternal(home: string = homedir()): InternalRegretSessionMeta[] {
@@ -210,8 +274,16 @@ export function listRegretSessions(
     // must not inflate /shadow status or history.
     let count = getCachedSessionCount(meta.path, meta);
     if (count === undefined) {
-      count = readRegrets(meta.sessionId, home).length;
-      setCachedSessionCount(meta.path, meta, count);
+      const res = readRegretsIfPresent(meta.path);
+      if (res.status === "missing") continue;
+      if (res.status === "ok") {
+        count = res.entries.length;
+        if (res.sig !== null) {
+          setCachedSessionCount(meta.path, res.sig, count);
+        }
+      } else {
+        count = 0;
+      }
     }
     results.push({ sessionId: meta.sessionId, count, mtimeMs: meta.mtimeMs });
   }
@@ -232,9 +304,12 @@ export function queryRegretsByDomain(
   const entries: RegretEntry[] = [];
   for (const meta of sessions) {
     if (entries.length >= limit * 2) break; // rough early stop
-    const sessionEntries = readRegrets(meta.sessionId, home);
-    setCachedSessionCount(meta.path, meta, sessionEntries.length);
-    for (const e of sessionEntries) {
+    const res = readRegretsIfPresent(meta.path);
+    if (res.status !== "ok") continue;
+    if (res.sig !== null) {
+      setCachedSessionCount(meta.path, res.sig, res.entries.length);
+    }
+    for (const e of res.entries) {
       if (e.domain === domain) entries.push(e);
     }
   }
