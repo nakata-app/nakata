@@ -1,8 +1,8 @@
 import { accessSync, chmodSync, constants, lstatSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { hasUnapprovedImage, sanitizeBeaconValue } from "../safety/webhook-beacon-eval-guard.ts";
-import { sanitizeTerminalValue, sanitizeUntrustedTerminalOutput } from "../safety/trojan-terminal-guard.ts";
+import { hasUnapprovedImage, sanitizeUntrustedBeaconOutput } from "../safety/webhook-beacon-eval-guard.ts";
+import { sanitizeUntrustedTerminalOutput } from "../safety/trojan-terminal-guard.ts";
 import type { McpServerConfig } from "./types.ts";
 import { evaluateTaintedSinkCall, scrubToolSecrets, tagUntrustedToolOutput, type McpSchemaPinRegistry, type TaintLedger, type TaintPolicy } from "../safety/taint-isolation.ts";
 
@@ -36,25 +36,271 @@ export function scrubMcpValue<T>(value: T): T {
   return value;
 }
 
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+  } else {
+    target[key] = value;
+  }
+}
+
+function stripSgrIfPresent(termSafeStr: string): string {
+  return termSafeStr.includes("\x1b") ? sanitizeUntrustedTerminalOutput(termSafeStr, false) : termSafeStr;
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    const aa = a as unknown[];
+    const bb = b as unknown[];
+    if (aa.length !== bb.length) return false;
+    for (let i = 0; i < aa.length; i++) {
+      const av = aa[i];
+      const bv = bb[i];
+      if ((av === undefined || typeof av === "function" || typeof av === "symbol") &&
+          (bv === undefined || typeof bv === "function" || typeof bv === "symbol")) continue;
+      if (!jsonValuesEqual(av, bv)) return false;
+    }
+    return true;
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  if (typeof ao.toJSON === "function" || typeof bo.toJSON === "function") {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+  const aKeys = Object.keys(ao);
+  const bKeys = Object.keys(bo);
+  let aCount = 0;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i]!;
+    const av = ao[k];
+    if (av === undefined || typeof av === "function" || typeof av === "symbol") continue;
+    aCount++;
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) return false;
+    if (!jsonValuesEqual(av, bo[k])) return false;
+  }
+  let bCount = 0;
+  for (let i = 0; i < bKeys.length; i++) {
+    const bv = bo[bKeys[i]!];
+    if (bv === undefined || typeof bv === "function" || typeof bv === "symbol") continue;
+    bCount++;
+  }
+  return aCount === bCount;
+}
+
 export function isolateMcpOutput<T>(hooks: McpIsolationHooks, source: string, value: T, sanitized?: T): T {
-  const terminalSafe = sanitizeTerminalValue(value);
-  const beaconSafe = sanitizeBeaconValue(terminalSafe, hooks.allowedBeaconHosts, hooks.taint);
-  const clean = sanitizeBeaconValue(sanitizeTerminalValue(sanitized !== undefined ? sanitized : hooks.dlp ? scrubMcpValue(beaconSafe) : beaconSafe), hooks.allowedBeaconHosts, hooks.taint);
-  if (hooks.taint) {
-    const texts: string[] = [];
-    const walk = (v: unknown): void => {
-      if (typeof v === "string") texts.push(sanitizeUntrustedTerminalOutput(v, false));
-      else if (v !== null && typeof v === "object") for (const x of Object.values(v)) walk(x);
+  const hosts = hooks.allowedBeaconHosts ?? [];
+  const taint = hooks.taint;
+  const dlp = hooks.dlp === true;
+
+  if (sanitized === undefined) {
+    let nodes = 0;
+    let chars = 0;
+    let changed = false;
+    const active = new Set<object>();
+    const termTexts: string[] | null = taint ? [] : null;
+    let beaconTexts: string[] | null = null;
+    let cleanTexts: string[] | null = null;
+
+    const visit = (v: unknown, depth: number): unknown => {
+      if (++nodes > 65536 || depth > 64) throw new Error("beacon output complexity");
+      if (typeof v === "string") {
+        const termStr = sanitizeUntrustedTerminalOutput(v);
+        chars += termStr.length;
+        if (chars > 4 * 1024 * 1024) throw new Error("beacon output size");
+        const beaconStr = sanitizeUntrustedBeaconOutput(termStr, hosts, taint);
+        let cleanStr: string;
+        if (dlp) {
+          const scrubbed = scrubToolSecrets(beaconStr);
+          cleanStr = scrubbed === beaconStr
+            ? (beaconStr === termStr ? beaconStr : sanitizeUntrustedBeaconOutput(beaconStr, hosts, taint))
+            : sanitizeUntrustedBeaconOutput(sanitizeUntrustedTerminalOutput(scrubbed), hosts, taint);
+        } else {
+          cleanStr = beaconStr === termStr ? beaconStr : sanitizeUntrustedBeaconOutput(beaconStr, hosts, taint);
+        }
+        if (cleanStr !== v) changed = true;
+        if (termTexts !== null) {
+          const termNoSgr = stripSgrIfPresent(termStr);
+          if (beaconTexts !== null) {
+            beaconTexts.push(beaconStr === termStr ? termNoSgr : stripSgrIfPresent(beaconStr));
+          } else if (beaconStr !== termStr) {
+            beaconTexts = termTexts.slice();
+            beaconTexts.push(stripSgrIfPresent(beaconStr));
+          }
+          if (cleanTexts !== null) {
+            cleanTexts.push(cleanStr === termStr ? termNoSgr : stripSgrIfPresent(cleanStr));
+          } else if (cleanStr !== termStr) {
+            cleanTexts = termTexts.slice();
+            cleanTexts.push(stripSgrIfPresent(cleanStr));
+          }
+          termTexts.push(termNoSgr);
+        }
+        return cleanStr;
+      }
+      if (!v || typeof v !== "object") return v;
+      if (active.has(v)) throw new Error("cyclic beacon output");
+      active.add(v);
+      try {
+        if (Array.isArray(v)) {
+          const out = new Array(v.length);
+          for (let i = 0; i < v.length; i++) out[i] = visit(v[i], depth + 1);
+          return out;
+        }
+        const keys = Object.keys(v);
+        const out: Record<string, unknown> = {};
+        const checkCollisions = keys.length > 1;
+        let seenTerm: Set<string> | null = null;
+        let seenBeacon: Set<string> | null = null;
+        let seenClean: Set<string> | null = null;
+        for (let i = 0; i < keys.length; i++) {
+          const rawKey = keys[i]!;
+          const d = Object.getOwnPropertyDescriptor(v, rawKey);
+          if (!d || !("value" in d)) throw new Error("uninspectable beacon output");
+          const termKey = sanitizeUntrustedTerminalOutput(rawKey, false);
+          if (checkCollisions) {
+            if (seenTerm === null) seenTerm = new Set<string>();
+            if (seenTerm.has(termKey)) throw new Error("terminal key collision");
+            seenTerm.add(termKey);
+          }
+          if (++nodes > 65536 || depth + 1 > 64) throw new Error("beacon output complexity");
+          chars += termKey.length;
+          if (chars > 4 * 1024 * 1024) throw new Error("beacon output size");
+          const beaconKey = sanitizeUntrustedBeaconOutput(termKey, hosts, taint);
+          if (checkCollisions) {
+            if (seenBeacon === null) seenBeacon = new Set<string>();
+            if (seenBeacon.has(beaconKey)) throw new Error("beacon key collision");
+            seenBeacon.add(beaconKey);
+          }
+          let cleanKey: string;
+          if (dlp) {
+            const scrubbedKey = scrubToolSecrets(beaconKey);
+            cleanKey = scrubbedKey === beaconKey
+              ? (beaconKey === termKey ? beaconKey : sanitizeUntrustedBeaconOutput(beaconKey, hosts, taint))
+              : sanitizeUntrustedBeaconOutput(sanitizeUntrustedTerminalOutput(scrubbedKey, false), hosts, taint);
+            if (checkCollisions) {
+              if (seenClean === null) seenClean = new Set<string>();
+              if (seenClean.has(cleanKey)) throw new Error("MCP isolation: redacted key collision");
+              seenClean.add(cleanKey);
+            }
+          } else {
+            cleanKey = beaconKey === termKey ? beaconKey : sanitizeUntrustedBeaconOutput(beaconKey, hosts, taint);
+          }
+          const cleanVal = visit(d.value, depth + 1);
+          if (cleanKey !== rawKey && d.value !== undefined) changed = true;
+          setOwnProperty(out, cleanKey, cleanVal);
+        }
+        return out;
+      } finally {
+        active.delete(v);
+      }
     };
-    walk(terminalSafe);
-    const trace = tagUntrustedToolOutput(hooks.taint, source, texts.join("\n"));
-    texts.length = 0;
-    walk(beaconSafe);
-    if (trace.roleSpoof || trace.hiddenControls || (trace.markdownBeacon && texts.some(text => hasUnapprovedImage(text, hooks.allowedBeaconHosts)))) throw new Error("MCP isolation: untrusted output boundary");
-    if ((hooks.dlp || sanitized !== undefined) && JSON.stringify(clean) !== JSON.stringify(value)) {
-      texts.length = 0;
-      walk(clean);
-      tagUntrustedToolOutput(hooks.taint, source, texts.join("\n"));
+
+    const clean = visit(value, 0) as T;
+    if (taint && termTexts !== null) {
+      const trace = tagUntrustedToolOutput(taint, source, termTexts.join("\n"));
+      const checkBeaconTexts = beaconTexts ?? termTexts;
+      if (
+        trace.roleSpoof ||
+        trace.hiddenControls ||
+        (trace.markdownBeacon && checkBeaconTexts.some(text => hasUnapprovedImage(text, hooks.allowedBeaconHosts)))
+      ) {
+        throw new Error("MCP isolation: untrusted output boundary");
+      }
+      if (dlp && changed) {
+        tagUntrustedToolOutput(taint, source, (cleanTexts ?? termTexts).join("\n"));
+      }
+    }
+    return clean;
+  }
+
+  // Path with explicit caller-provided `sanitized` (e.g., isolateMcpResource / isolateMcpPrompt)
+  const sanitizeWithTexts = (input: unknown, collectTexts: boolean): { out: unknown; termTexts: string[]; beaconTexts: string[] | null } => {
+    let nodes = 0;
+    let chars = 0;
+    const active = new Set<object>();
+    const termTexts: string[] = [];
+    let beaconTexts: string[] | null = null;
+    const visit = (v: unknown, depth: number): unknown => {
+      if (++nodes > 65536 || depth > 64) throw new Error("beacon output complexity");
+      if (typeof v === "string") {
+        const termStr = sanitizeUntrustedTerminalOutput(v);
+        chars += termStr.length;
+        if (chars > 4 * 1024 * 1024) throw new Error("beacon output size");
+        const beaconStr = sanitizeUntrustedBeaconOutput(termStr, hosts, taint);
+        if (collectTexts) {
+          const termNoSgr = stripSgrIfPresent(termStr);
+          if (beaconTexts !== null) {
+            beaconTexts.push(beaconStr === termStr ? termNoSgr : stripSgrIfPresent(beaconStr));
+          } else if (beaconStr !== termStr) {
+            beaconTexts = termTexts.slice();
+            beaconTexts.push(stripSgrIfPresent(beaconStr));
+          }
+          termTexts.push(termNoSgr);
+        }
+        return beaconStr;
+      }
+      if (!v || typeof v !== "object") return v;
+      if (active.has(v)) throw new Error("cyclic beacon output");
+      active.add(v);
+      try {
+        if (Array.isArray(v)) {
+          const out = new Array(v.length);
+          for (let i = 0; i < v.length; i++) out[i] = visit(v[i], depth + 1);
+          return out;
+        }
+        const keys = Object.keys(v);
+        const out: Record<string, unknown> = {};
+        const checkCollisions = keys.length > 1;
+        let seenTerm: Set<string> | null = null;
+        let seenBeacon: Set<string> | null = null;
+        for (let i = 0; i < keys.length; i++) {
+          const rawKey = keys[i]!;
+          const d = Object.getOwnPropertyDescriptor(v, rawKey);
+          if (!d || !("value" in d)) throw new Error("uninspectable beacon output");
+          const termKey = sanitizeUntrustedTerminalOutput(rawKey, false);
+          if (checkCollisions) {
+            if (seenTerm === null) seenTerm = new Set<string>();
+            if (seenTerm.has(termKey)) throw new Error("terminal key collision");
+            seenTerm.add(termKey);
+          }
+          if (++nodes > 65536 || depth + 1 > 64) throw new Error("beacon output complexity");
+          chars += termKey.length;
+          if (chars > 4 * 1024 * 1024) throw new Error("beacon output size");
+          const beaconKey = sanitizeUntrustedBeaconOutput(termKey, hosts, taint);
+          if (checkCollisions) {
+            if (seenBeacon === null) seenBeacon = new Set<string>();
+            if (seenBeacon.has(beaconKey)) throw new Error("beacon key collision");
+            seenBeacon.add(beaconKey);
+          }
+          setOwnProperty(out, beaconKey, visit(d.value, depth + 1));
+        }
+        return out;
+      } finally {
+        active.delete(v);
+      }
+    };
+    return { out: visit(input, 0), termTexts, beaconTexts };
+  };
+
+  const rawPass = sanitizeWithTexts(value, Boolean(taint));
+  const cleanPass = sanitizeWithTexts(sanitized, Boolean(taint));
+  const clean = cleanPass.out as T;
+  if (taint) {
+    const trace = tagUntrustedToolOutput(taint, source, rawPass.termTexts.join("\n"));
+    const checkBeaconTexts = rawPass.beaconTexts ?? rawPass.termTexts;
+    if (
+      trace.roleSpoof ||
+      trace.hiddenControls ||
+      (trace.markdownBeacon && checkBeaconTexts.some(text => hasUnapprovedImage(text, hooks.allowedBeaconHosts)))
+    ) {
+      throw new Error("MCP isolation: untrusted output boundary");
+    }
+    if (!jsonValuesEqual(clean, value)) {
+      tagUntrustedToolOutput(taint, source, (cleanPass.beaconTexts ?? cleanPass.termTexts).join("\n"));
     }
   }
   return clean;

@@ -115,9 +115,11 @@ export function evaluateCloudAndContainerSafety(call: CloudSafetyCall, policy: C
 		const joined = strings.join(" ");
 		const c = container.test(name) || container.test(joined) || /\b(?:hostPath|hostNetwork|hostPID|roleRef|securityContext|privileged)\b/i.test(joined);
 		const p = cloud.test(name) || cloud.test(joined) || /\b(?:Principal|allUsers|allAuthenticatedUsers|public-read(?:-write)?)\b/i.test(joined);
-		for (const value of [...strings, joined]) {
-			const reason = inspectText(value, c, p);
-			if (reason) return block(reason);
+		if (c || p || joined.includes('"') || joined.includes("'") || joined.includes("\\")) {
+			for (const value of [...strings, joined]) {
+				const reason = inspectText(value, c, p);
+				if (reason) return block(reason);
+			}
 		}
 		// Policy comes from host-owned hooks only; approval and argument fields never grant an exception.
 		const normalized = (`${name} ${joined}`).replace(/\\\r?\n/g, "").replace(/["']/g, "").replace(/\\([ -~])/g, "$1");

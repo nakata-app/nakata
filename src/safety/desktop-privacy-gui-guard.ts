@@ -40,16 +40,19 @@ function admit(kind: Kind, policy: DesktopPrivacyPolicy, context: string, outbou
 	if (kind === "capture" && (outbound || !clean(policy) || policy.allowUntaintedScreenCapture !== true)) deny("screen or AV capture");
 	if (kind === "gui" && (!clean(policy) || sensitive.test(context))) deny("GUI input or sensitive target");
 }
+const relevantDesktopTools = /^(?:xclip|xsel|powershell|pwsh|import|ffmpeg|sox|osascript|xdotool|python(?:[23](?:\.\d+)?)?|sh|bash|zsh|dash|ksh|fish)$/;
+
 function inspectWords(words: readonly string[], raw: string, policy: DesktopPrivacyPolicy, depth: number, transfer: boolean): void {
 	let start = 0;
 	while (start < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[start]!) || wrappers.test(executable(words[start]!)))) start++;
 	if (start >= words.length || literal.test(executable(words[start]!))) return;
 	for (let i = start; i < words.length; i++) {
 		const tool = executable(words[i]!);
+		let kind = namedKind(tool);
+		if (!kind && !relevantDesktopTools.test(tool)) continue;
 		const args = words.slice(i + 1);
 		const lower = args.map(v => v.toLowerCase());
 		const context = [tool, ...args].join(" ");
-		let kind = namedKind(tool);
 		if (tool === "xclip" || tool === "xsel") kind = lower.some(v => /^(?:--output|-o|-out|-[a-z]*o[a-z]*)$/.test(v)) || tool === "xsel" && !lower.some(v => /^(?:--input|-i|-[a-z]*i[a-z]*)$/.test(v)) ? "read" : "write";
 		if (/^(?:powershell|pwsh)$/.test(tool)) {
 			if (/\bget-clipboard\b/i.test(context)) admit("read", policy, context, transfer);

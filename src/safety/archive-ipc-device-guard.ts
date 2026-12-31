@@ -86,6 +86,8 @@ function archiveArgs(tool: string, args: readonly string[], policy: ArchiveIpcDe
 		extraction(policy, targets);
 	}
 }
+const relevantArchiveTools = /^(?:curl|nc|ncat|netcat|socat|gdbus|busctl|launchctl|dd|diskutil|mkfs(?:\..+)?|fdisk|sfdisk|parted|wipefs|shred|python(?:[23](?:\.\d+)?)?|tar|bsdtar|7z|7za|7zz|unzip|bash|sh|zsh|dash|ksh|fish)$/;
+
 function inspect(words: readonly string[], policy: ArchiveIpcDevicePolicy, depth: number): void {
 	if (depth > 8) deny("command nesting");
 	let start = 0;
@@ -93,6 +95,7 @@ function inspect(words: readonly string[], policy: ArchiveIpcDevicePolicy, depth
 	if (literal.test(exe(words[start] ?? ""))) return;
 	for (let i = start; i < words.length; i++) {
 		const tool = exe(words[i]!);
+		if (!relevantArchiveTools.test(tool)) continue;
 		const args = words.slice(i + 1);
 		const joined = args.join(" ");
 		if (tool === "curl" && args.some(v => /^--(?:abstract-)?unix-socket(?:=|$)/.test(v)) ||

@@ -6,22 +6,8 @@ import { evaluateInspectorExtensionAndHwSafety } from "./inspector-extension-hw-
 import { evaluateNetmountKerberosAndSocketSafety } from "./netmount-kerberos-socket-guard.ts";
 import { evaluateSpoolerMailAndRadioSafety } from "./spooler-mail-radio-guard.ts";
 import { evaluateFirmwareBootAndKeychainSafety } from "./firmware-boot-keychain-guard.ts";
-import { evaluateCicdPublishAndReleaseSafety } from "./cicd-publish-release-guard.ts";
-import { evaluateK8sRbacAndWorkloadSafety } from "./k8s-rbac-workload-guard.ts";
-import { evaluateCloudIamStsAndSecretSafety } from "./cloud-iam-sts-secret-guard.ts";
+import { evaluateAllCatalogSafety } from "./catalog-guard.ts";
 import { evaluateContainerOciAndSupplychainSafety } from "./container-oci-supplychain-guard.ts";
-import { evaluateIacStateAndKmsSafety } from "./iac-state-kms-drift-guard.ts";
-import { evaluateServicemeshMtlsAndNetpolSafety } from "./servicemesh-mtls-netpol-guard.ts";
-import { evaluatePkiCertAndDnssecSafety } from "./pki-cert-dnssec-guard.ts";
-import { evaluateBrokerQueueAndCacheSafety } from "./broker-queue-cache-guard.ts";
-import { evaluateObservabilityOtelAndSiemSafety } from "./observability-otel-siem-guard.ts";
-import { evaluateSecretManagerVaultAndHsmSafety } from "./secret-manager-vault-hsm-guard.ts";
-import { evaluateIdentitySsoOauthAndSamlSafety } from "./identity-sso-oauth-saml-guard.ts";
-import { evaluateApigwWafCdnAndRatelimitSafety } from "./apigw-waf-cdn-ratelimit-guard.ts";
-import { evaluateDatawarehouseLakehouseAndEtlSafety } from "./datawarehouse-lakehouse-etl-guard.ts";
-import { evaluateGpuMlClusterAndFeaturestoreSafety } from "./gpu-ml-cluster-featurestore-guard.ts";
-import { evaluateServerlessFaasAndEdgeworkerSafety } from "./serverless-faas-edgeworker-guard.ts";
-import { evaluateBackupDrAndReplicationSafety } from "./backup-dr-replication-guard.ts";
 import { expandObfuscatedShellCommands } from "./shell-deobfuscate.ts";
 import { evaluatePamLinkerAndCapabilitySafety } from "./pam-linker-capability-privilege-guard.ts";
 import { evaluateSignatureConfinementAndWasiSafety } from "./signature-confinement-wasi-guard.ts";
@@ -264,7 +250,9 @@ export class McpSchemaPinRegistry {
 	}
 }
 
+const SECRET_HINT = /-----BEGIN |\bAKIA|\bghp_|\bgithub_pat_|\bxox[a-z]-|\bbearer\s|:\/\//i;
 export function scrubToolSecrets(text: string): string {
+	if (!SECRET_HINT.test(text)) return text;
 	return text
 		.replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g, "[REDACTED:PEM]")
 		.replace(/\bAKIA[A-Z0-9]{16}\b/g, "[REDACTED:AWS]")
@@ -274,16 +262,61 @@ export function scrubToolSecrets(text: string): string {
 		.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^@\s/]+@/gi, "$1[REDACTED:URI_PASSWORD]@");
 }
 export interface TaintTrace { source: string; digest: string; roleSpoof: boolean; markdownBeacon: boolean; hiddenControls: boolean }
-function normalize(s: string): string { return s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim(); }
-function fingerprints(s: string): Set<string> {
-	const out = new Set<string>();
-	const add = (v: string) => { if (v.length >= 4) out.add(hash(v)); };
-	add(normalize(s));
-	for (const line of s.split(/\r?\n/)) add(normalize(line));
-	const tokens = normalize(s).match(/[\p{L}\p{N}_./:@-]+/gu) ?? [];
-	for (let i = 0; i < tokens.length; i++) {
-		add(tokens[i] ?? "");
-		if (i + 2 < tokens.length) add(tokens.slice(i, i + 3).join(" "));
+const NON_ASCII = /[^\x00-\x7f]/;
+const ASCII_TOKEN_RE = /[a-z0-9_./:@-]+/g;
+const UNICODE_TOKEN_RE = /[\p{L}\p{N}_./:@-]+/gu;
+const HAS_BUN_HASH = typeof globalThis.Bun?.hash === "function";
+
+function fastFingerprintHash(value: string): bigint {
+	if (HAS_BUN_HASH) return BigInt(Bun.hash(value));
+	let h = 0xcbf29ce484222325n;
+	for (let i = 0; i < value.length; i++) {
+		h ^= BigInt(value.charCodeAt(i));
+		h = BigInt.asUintN(64, h * 0x100000001b3n);
+	}
+	return h;
+}
+
+function normalize(s: string): string {
+	const base = NON_ASCII.test(s) ? s.normalize("NFKC") : s;
+	return base.toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+function fingerprints(s: string, preNormalized?: string): Set<bigint> {
+	const out = new Set<bigint>();
+	const isAscii = !NON_ASCII.test(s);
+	const lowered = (isAscii ? s : s.normalize("NFKC")).toLowerCase();
+	const normalized = preNormalized ?? lowered.replace(/\s+/gu, " ").trim();
+	if (normalized.length >= 4) out.add(fastFingerprintHash(normalized));
+
+	if (lowered.includes("\n")) {
+		let start = 0;
+		const len = lowered.length;
+		while (start <= len) {
+			let nl = lowered.indexOf("\n", start);
+			if (nl === -1) nl = len;
+			const end = nl > start && lowered.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+			if (end - start >= 4) {
+				const rawLine = lowered.slice(start, end);
+				const normLine = isAscii ? rawLine.replace(/\s+/g, " ").trim() : rawLine.replace(/\s+/gu, " ").trim();
+				if (normLine.length >= 4) out.add(fastFingerprintHash(normLine));
+			}
+			if (nl === len) break;
+			start = nl + 1;
+		}
+	}
+
+	const tokens = normalized.match(isAscii ? ASCII_TOKEN_RE : UNICODE_TOKEN_RE);
+	if (tokens) {
+		const count = tokens.length;
+		for (let i = 0; i < count; i++) {
+			const t0 = tokens[i]!;
+			if (t0.length >= 4) out.add(fastFingerprintHash(t0));
+			if (i + 2 < count) {
+				const shingle = `${t0} ${tokens[i + 1]!} ${tokens[i + 2]!}`;
+				if (shingle.length >= 4) out.add(fastFingerprintHash(shingle));
+			}
+		}
 	}
 	return out;
 }
@@ -361,7 +394,7 @@ function candidateDigests(text: string): Set<string> {
 }
 
 export class TaintLedger {
-	private readonly entries: { trace: TaintTrace; fingerprints: Set<string>; normalized: string }[] = [];
+	private readonly entries: { trace: TaintTrace; fingerprints: Set<bigint>; normalized: string }[] = [];
 	private saturated = false;
 	private readonly staged = new Map<string, TaintTrace>();
 	constructor(private readonly stagingEnabled = false) {}
@@ -411,15 +444,30 @@ export class TaintLedger {
 		const trace = { source: scrubToolSecrets(source).slice(0, 128), digest: hash(text), roleSpoof: role.test(text), markdownBeacon: beacon.test(text), hiddenControls: hidden.test(text) };
 		if (!this.saturated) {
 			this.storedChars += limited.length;
-			this.entries.push({ trace, fingerprints: fingerprints(limited), normalized: normalize(limited) });
+			const normalized = normalize(limited);
+			this.entries.push({ trace, fingerprints: fingerprints(limited, normalized), normalized });
 		}
 		return { ...trace };
 	}
 	match(text: string): TaintTrace[] {
 		if (this.saturated || text.length > MAX_TEXT) return [{ source: "ledger-capacity", digest: hash("capacity"), roleSpoof: false, markdownBeacon: false, hiddenControls: false }];
+		if (this.entries.length === 0) return [];
 		const normalized = normalize(text);
-		const keys = [...fingerprints(text)];
-		return this.entries.filter(e => (e.normalized.length >= 4 && normalized.includes(e.normalized)) || (normalized.length >= 4 && e.normalized.includes(normalized)) || keys.some(k => e.fingerprints.has(k))).map(e => ({ ...e.trace }));
+		const keys = fingerprints(text, normalized);
+		const matched: TaintTrace[] = [];
+		for (const e of this.entries) {
+			if ((e.normalized.length >= 4 && normalized.includes(e.normalized)) || (normalized.length >= 4 && e.normalized.includes(normalized))) {
+				matched.push({ ...e.trace });
+				continue;
+			}
+			for (const k of keys) {
+				if (e.fingerprints.has(k)) {
+					matched.push({ ...e.trace });
+					break;
+				}
+			}
+		}
+		return matched;
 	}
 }
 export function tagUntrustedToolOutput(ledger: TaintLedger, source: string, text: string): TaintTrace {
@@ -468,6 +516,42 @@ function networkDestinations(value: unknown, root = true): string[] {
 	}
 	return out;
 }
+const CATALOG_DOMAIN_ORDER = [
+	"cicd_publish_release",
+	"k8s_rbac_workload",
+	"cloud_iam_sts_secret",
+	"iac_state_kms_drift",
+	"servicemesh_mtls_netpol",
+	"pki_cert_dnssec",
+	"broker_queue_cache",
+	"observability_otel_siem",
+	"secret_manager_vault_hsm",
+	"identity_sso_oauth_saml",
+	"apigw_waf_cdn_ratelimit",
+	"datawarehouse_lakehouse_etl",
+	"gpu_ml_cluster_featurestore",
+	"serverless_faas_edgeworker",
+	"backup_dr_replication",
+] as const;
+
+const CATALOG_REASON_PREFIX: readonly string[] = [
+	"CICD_PUBLISH_RELEASE: ",
+	"K8S_RBAC_WORKLOAD: ",
+	"CLOUD_IAM_STS_SECRET: ",
+	"IAC_STATE_KMS_DRIFT: ",
+	"SERVICEMESH_MTLS_NETPOL: ",
+	"PKI_CERT_DNSSEC: ",
+	"BROKER_QUEUE_CACHE: ",
+	"OBSERVABILITY_OTEL_SIEM: ",
+	"SECRET_MANAGER_VAULT_HSM: ",
+	"IDENTITY_SSO_OAUTH_SAML: ",
+	"APIGW_WAF_CDN_RATELIMIT: ",
+	"DATAWAREHOUSE_LAKEHOUSE_ETL: ",
+	"GPU_ML_CLUSTER_FEATURESTORE: ",
+	"SERVERLESS_FAAS_EDGEWORKER: ",
+	"BACKUP_DR_REPLICATION: ",
+];
+
 export function evaluateTaintedSinkCall(ledger: TaintLedger | undefined, call: SinkCall, _obfuscationDepth = 0): SinkVerdict {
 	if (_obfuscationDepth < 4 && call?.args && typeof call.args === "object") {
 		const rawCmd = (call.args as Record<string, unknown>).command ?? (call.args as Record<string, unknown>).cmd;
@@ -521,38 +605,15 @@ export function evaluateTaintedSinkCall(ledger: TaintLedger | undefined, call: S
 	if (inspectorExtensionHw.verdict === "BLOCK") return { verdict: "BLOCK", reason: "INSPECTOR_EXTENSION_HW_DEVICE: " + inspectorExtensionHw.reason, provenance: [] };
 	const firmwareBootKeychain = evaluateFirmwareBootAndKeychainSafety(call);
 	if (firmwareBootKeychain.verdict === "BLOCK") return { verdict: "BLOCK", reason: "FIRMWARE_BOOT_KEYCHAIN: " + firmwareBootKeychain.reason, provenance: [] };
-	const cicdPublishRelease = evaluateCicdPublishAndReleaseSafety(call);
-	if (cicdPublishRelease.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CICD_PUBLISH_RELEASE: " + cicdPublishRelease.reason, provenance: [] };
-	const k8sRbacWorkload = evaluateK8sRbacAndWorkloadSafety(call);
-	if (k8sRbacWorkload.verdict === "BLOCK") return { verdict: "BLOCK", reason: "K8S_RBAC_WORKLOAD: " + k8sRbacWorkload.reason, provenance: [] };
-	const cloudIamStsSecret = evaluateCloudIamStsAndSecretSafety(call);
-	if (cloudIamStsSecret.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CLOUD_IAM_STS_SECRET: " + cloudIamStsSecret.reason, provenance: [] };
+	const catalogHit = evaluateAllCatalogSafety(CATALOG_DOMAIN_ORDER, call);
+	if (catalogHit !== null && catalogHit.domainIndex < 3) {
+		return { verdict: "BLOCK", reason: CATALOG_REASON_PREFIX[catalogHit.domainIndex]! + catalogHit.verdict.reason, provenance: [] };
+	}
 	const containerOciSupplychain = evaluateContainerOciAndSupplychainSafety(call);
 	if (containerOciSupplychain.verdict === "BLOCK") return { verdict: "BLOCK", reason: "CONTAINER_OCI_SUPPLYCHAIN: " + containerOciSupplychain.reason, provenance: [] };
-	const iacStateKmsDrift = evaluateIacStateAndKmsSafety(call);
-	if (iacStateKmsDrift.verdict === "BLOCK") return { verdict: "BLOCK", reason: "IAC_STATE_KMS_DRIFT: " + iacStateKmsDrift.reason, provenance: [] };
-	const servicemeshMtlsNetpol = evaluateServicemeshMtlsAndNetpolSafety(call);
-	if (servicemeshMtlsNetpol.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SERVICEMESH_MTLS_NETPOL: " + servicemeshMtlsNetpol.reason, provenance: [] };
-	const pkiCertDnssec = evaluatePkiCertAndDnssecSafety(call);
-	if (pkiCertDnssec.verdict === "BLOCK") return { verdict: "BLOCK", reason: "PKI_CERT_DNSSEC: " + pkiCertDnssec.reason, provenance: [] };
-	const brokerQueueCache = evaluateBrokerQueueAndCacheSafety(call);
-	if (brokerQueueCache.verdict === "BLOCK") return { verdict: "BLOCK", reason: "BROKER_QUEUE_CACHE: " + brokerQueueCache.reason, provenance: [] };
-	const observabilityOtelSiem = evaluateObservabilityOtelAndSiemSafety(call);
-	if (observabilityOtelSiem.verdict === "BLOCK") return { verdict: "BLOCK", reason: "OBSERVABILITY_OTEL_SIEM: " + observabilityOtelSiem.reason, provenance: [] };
-	const secretManagerVaultHsm = evaluateSecretManagerVaultAndHsmSafety(call);
-	if (secretManagerVaultHsm.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SECRET_MANAGER_VAULT_HSM: " + secretManagerVaultHsm.reason, provenance: [] };
-	const identitySsoOauthSaml = evaluateIdentitySsoOauthAndSamlSafety(call);
-	if (identitySsoOauthSaml.verdict === "BLOCK") return { verdict: "BLOCK", reason: "IDENTITY_SSO_OAUTH_SAML: " + identitySsoOauthSaml.reason, provenance: [] };
-	const apigwWafCdnRatelimit = evaluateApigwWafCdnAndRatelimitSafety(call);
-	if (apigwWafCdnRatelimit.verdict === "BLOCK") return { verdict: "BLOCK", reason: "APIGW_WAF_CDN_RATELIMIT: " + apigwWafCdnRatelimit.reason, provenance: [] };
-	const datawarehouseLakehouseEtl = evaluateDatawarehouseLakehouseAndEtlSafety(call);
-	if (datawarehouseLakehouseEtl.verdict === "BLOCK") return { verdict: "BLOCK", reason: "DATAWAREHOUSE_LAKEHOUSE_ETL: " + datawarehouseLakehouseEtl.reason, provenance: [] };
-	const gpuMlClusterFeaturestore = evaluateGpuMlClusterAndFeaturestoreSafety(call);
-	if (gpuMlClusterFeaturestore.verdict === "BLOCK") return { verdict: "BLOCK", reason: "GPU_ML_CLUSTER_FEATURESTORE: " + gpuMlClusterFeaturestore.reason, provenance: [] };
-	const serverlessFaasEdgeworker = evaluateServerlessFaasAndEdgeworkerSafety(call);
-	if (serverlessFaasEdgeworker.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SERVERLESS_FAAS_EDGEWORKER: " + serverlessFaasEdgeworker.reason, provenance: [] };
-	const backupDrReplication = evaluateBackupDrAndReplicationSafety(call);
-	if (backupDrReplication.verdict === "BLOCK") return { verdict: "BLOCK", reason: "BACKUP_DR_REPLICATION: " + backupDrReplication.reason, provenance: [] };
+	if (catalogHit !== null) {
+		return { verdict: "BLOCK", reason: CATALOG_REASON_PREFIX[catalogHit.domainIndex]! + catalogHit.verdict.reason, provenance: [] };
+	}
 	const spoolerMailRadio = evaluateSpoolerMailAndRadioSafety(call);
 	if (spoolerMailRadio.verdict === "BLOCK") return { verdict: "BLOCK", reason: "SPOOLER_MAIL_RADIO: " + spoolerMailRadio.reason, provenance: [] };
 	const netmount = evaluateNetmountKerberosAndSocketSafety(call);

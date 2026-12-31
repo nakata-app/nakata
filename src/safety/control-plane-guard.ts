@@ -225,8 +225,9 @@ export function evaluateControlPlaneTamper(call: ControlPlaneCall, policy: Contr
 	};
 	try {
 		walk(call.args, 0, typeof call.args === "string" ? shellCall ? "command" : /patch/i.test(call.name) ? "content" : fileMutation ? "path" : "auto" : Array.isArray(call.args) && shellCall ? "command" : "auto");
-		if (shellCall || mcp) {
-			for (const command of [...commands, commands.join(" ")]) {
+		if ((shellCall || mcp) && commands.length > 0) {
+			const toCheck = commands.length === 1 ? commands : [...commands, commands.join(" ")];
+			for (const command of toCheck) {
 				const result = inspectShell(command, policy);
 				if (result.verdict === "BLOCK") return result;
 			}

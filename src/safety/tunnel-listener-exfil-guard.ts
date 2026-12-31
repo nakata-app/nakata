@@ -49,6 +49,8 @@ function inspectDns(tool: string, args: readonly string[], raw: string, policy: 
 	if (policy.stagedSecrets === true) deny("DNS/ICMP with staged secret observations");
 	if (policy.tainted === true && args.some(v => resolver.test(v)) && args.some(v => /^(?:TXT|NULL)$/i.test(v))) deny("tainted custom DNS resolver");
 }
+const relevantTunnelTools = /^(?:ngrok|localtunnel|lt|chisel|frpc|pagekite|bore|cloudflared|tailscale|ssh|socat|dig|nslookup|host|ping6?|hping3|dnslookup|dnsquery|icmp|icmp_ping|sh|bash|zsh|dash|ksh|fish|python(?:[23](?:\.\d+)?)?|uvicorn|gunicorn|flask|vite|next|http-server|httpserver|serve|nc|ncat|netcat)$/;
+
 function inspect(words: readonly string[], raw: string, policy: TunnelListenerPolicy, depth: number): void {
 	if (depth > 8) deny("command nesting");
 	let start = 0;
@@ -58,6 +60,7 @@ function inspect(words: readonly string[], raw: string, policy: TunnelListenerPo
 	// Wrappers can carry flags; inspect the remaining executable candidates.
 	for (let i = start; i < words.length; i++) {
 		const tool = executable(words[i]!);
+		if (!relevantTunnelTools.test(tool)) continue;
 		const args = words.slice(i + 1);
 		const lower = args.map(v => v.toLowerCase());
 		if (tunnel.test(tool) || tool === "bore" && lower.includes("local") ||

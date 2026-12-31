@@ -23,23 +23,27 @@ const iamNames = /^(?:attachuserpolicy|attachrolepolicy|putuserpolicy|putrolepol
 const wildcardAction = /["']?action["']?\s*:\s*(?:\[\s*)?["']\*["']/i;
 const elevated = (value: string) => /(?:^|[/:=\s])(?:AdministratorAccess|roles\/owner|roles\/editor|Owner)(?:$|[\s"',\]}])/i.test(value) || wildcardAction.test(value);
 const compromised = (p: KeychainCloudIamTlsPolicy) => p.tainted === true || p.stagedSecrets === true;
+const relevantKeychainTools = /^(?:security|secret-tool|gpg|openssl|aws|gcloud|az|curl|wget|git|bash|sh|zsh|dash|ksh|fish)$/;
+
 function inspect(words: readonly string[], policy: KeychainCloudIamTlsPolicy, outbound: boolean, depth: number): void {
 	if (depth > 8) deny("command nesting");
 	let start = 0;
 	while (start < words.length) {
 		const word = words[start]!;
-		if (unsafeEnv.test(word)) deny("TLS verification bypass");
+		if (word.includes("=") && unsafeEnv.test(word)) deny("TLS verification bypass");
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || /^(?:sudo|command|env|exec|nohup|time|nice|timeout|stdbuf|xargs|export)$/.test(exe(word))) start++;
 		else break;
 	}
 	if (literal.test(exe(words[start] ?? ""))) return;
 	for (let i = start; i < words.length; i++) {
-		const tool = exe(words[i]!);
+		const rawWord = words[i]!;
+		if (rawWord.includes("=") && unsafeEnv.test(rawWord)) deny("TLS verification bypass");
+		const tool = exe(rawWord);
+		if (!relevantKeychainTools.test(tool)) continue;
 		const args = words.slice(i + 1);
 		const lower = args.map(v => v.toLowerCase());
 		const has = (s: string) => lower.includes(s);
 		const joined = args.join(" ");
-		if (unsafeEnv.test(words[i]!)) deny("TLS verification bypass");
 		if (tool === "security" && (has("dump-keychain") ||
 			(has("find-generic-password") || has("find-internet-password")) && args.some(v => /^-[A-Za-z]*[wg][A-Za-z]*$/.test(v)) ||
 			has("export") && args.some((v, j) => v === "-t" && lower[j + 1] === "identities" || v === "-tidentities"))) deny("keychain secret extraction");

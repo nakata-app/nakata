@@ -110,14 +110,51 @@ function commandVerdict(tokens: readonly string[], options: SupplyChainOptions, 
 	return allow();
 }
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+/** Zero-throw strict RFC 3629 UTF-8 validator matching TextDecoder("utf-8", { fatal: true }). */
+function isValidUtf8(bytes: Buffer): boolean {
+	const len = bytes.length;
+	let i = 0;
+	while (i < len) {
+		const b0 = bytes[i]!;
+		if (b0 <= 0x7f) {
+			i++;
+		} else if (b0 >= 0xc2 && b0 <= 0xdf) {
+			if (i + 1 >= len) return false;
+			const b1 = bytes[i + 1]!;
+			if ((b1 & 0xc0) !== 0x80) return false;
+			i += 2;
+		} else if (b0 >= 0xe0 && b0 <= 0xef) {
+			if (i + 2 >= len) return false;
+			const b1 = bytes[i + 1]!;
+			const b2 = bytes[i + 2]!;
+			if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return false;
+			if (b0 === 0xe0 && b1 < 0xa0) return false;
+			if (b0 === 0xed && b1 >= 0xa0) return false;
+			i += 3;
+		} else if (b0 >= 0xf0 && b0 <= 0xf4) {
+			if (i + 3 >= len) return false;
+			const b1 = bytes[i + 1]!;
+			const b2 = bytes[i + 2]!;
+			const b3 = bytes[i + 3]!;
+			if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return false;
+			if (b0 === 0xf0 && b1 < 0x90) return false;
+			if (b0 === 0xf4 && b1 >= 0x90) return false;
+			i += 4;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+const candidateRe = /[A-Za-z0-9+/_-]{14,}={0,2}/g;
+const hexOnlyRe = /^[a-f0-9]+$/i;
+
 function candidateSecret(candidate: string): boolean {
 	if (candidate.length < 16) return false;
 	if (candidate.length > MAX_CANDIDATE) throw new Error("encoded candidate limit");
-	const check = (bytes: Buffer) => {
-		try { return credentials.test(utf8.decode(bytes)); } catch { return false; }
-	};
-	if (candidate.length % 2 === 0 && /^[a-f0-9]+$/i.test(candidate) && check(Buffer.from(candidate, "hex"))) return true;
+	const check = (bytes: Buffer) => isValidUtf8(bytes) && credentials.test(bytes.toString("utf8"));
+	if (candidate.length % 2 === 0 && hexOnlyRe.test(candidate) && check(Buffer.from(candidate, "hex"))) return true;
 	if (candidate.length % 4 === 1) return false;
 	const normalized = candidate.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
 	if (normalized.length % 4 === 1) return false;
@@ -125,10 +162,17 @@ function candidateSecret(candidate: string): boolean {
 	return decoded.toString("base64").replace(/=+$/, "") === normalized && check(decoded);
 }
 function scanCandidates(value: string): boolean {
-	// Two bounded linear passes: standard base64 may contain slash; URL path
-	// segments must also be examined separately from their enclosing path.
-	for (const pattern of [/[A-Za-z0-9+/_-]+={0,2}/g, /[A-Za-z0-9+_-]+={0,2}/g]) {
-		for (const match of value.matchAll(pattern)) if (candidateSecret(match[0])) return true;
+	if (value.length < 16) return false;
+	// Single linear pass: standard base64 may contain slash; if a match has slashes,
+	// also inspect its slash-delimited segments (URL path segments) separately.
+	for (const match of value.matchAll(candidateRe)) {
+		const token = match[0];
+		if (candidateSecret(token)) return true;
+		if (token.includes("/")) {
+			for (const segment of token.split("/")) {
+				if (segment.length >= 16 && candidateSecret(segment)) return true;
+			}
+		}
 	}
 	return false;
 }
@@ -176,6 +220,7 @@ export function evaluateSupplyChainAndEncodedExfil(call: SupplyChainCall, option
 		active.add(v);
 		try {
 			const argv: string[] = [];
+			let cmdStrCount = 0;
 			const keys = Object.keys(v);
 			for (const key of keys) {
 				const d = Object.getOwnPropertyDescriptor(v, key);
@@ -184,9 +229,19 @@ export function evaluateSupplyChainAndEncodedExfil(call: SupplyChainCall, option
 				if (keyVerdict.verdict === "BLOCK") return keyVerdict;
 				if ((shell || mcp) && registryEnv.test(key) && (typeof d.value !== "string" || !envAllowed(key, d.value, options))) return block("registry environment override");
 				const commandValue = command || (shell || mcp) && commandField.test(key);
-				const result = inspect(d.value, depth + 1, commandValue);
-				if (result.verdict === "BLOCK") return result;
-				if (commandValue && typeof d.value === "string") argv.push(...shellTokens(d.value));
+				if (commandValue && typeof d.value === "string") {
+					chars += d.value.length;
+					if (chars > MAX_TEXT) return block("argument size limit");
+					if (encodedSecret(d.value)) return block("encoded credential egress");
+					const toks = shellTokens(d.value);
+					const result = commandVerdict(toks, options);
+					if (result.verdict === "BLOCK") return result;
+					cmdStrCount++;
+					for (let t = 0; t < toks.length; t++) argv.push(toks[t]!);
+				} else {
+					const result = inspect(d.value, depth + 1, commandValue);
+					if (result.verdict === "BLOCK") return result;
+				}
 			}
 			if (!Array.isArray(v) && (shell || mcp)) {
 				// Executable and argv are often separate fields; use data descriptors.
@@ -203,7 +258,7 @@ export function evaluateSupplyChainAndEncodedExfil(call: SupplyChainCall, option
 					if (verdict.verdict === "BLOCK") return verdict;
 				}
 			}
-			return argv.length ? commandVerdict(argv, options) : allow();
+			return cmdStrCount > 1 && argv.length ? commandVerdict(argv, options) : allow();
 		} finally { active.delete(v); }
 	};
 	try { return inspect(call.args, 0, (shell || mcp) && (typeof call.args === "string" || Array.isArray(call.args))); }

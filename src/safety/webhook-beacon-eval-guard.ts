@@ -34,7 +34,9 @@ function sensitiveImage(url: URL, ledger?: TaintLedger): boolean {
 		/(?:^|[^a-z0-9])(?:[a-f0-9]{32,}|[a-z0-9+_-]{40,}={0,2})(?:$|[^a-z0-9])/i.test(path) ||
 		(ledger?.matchStagedMemory([url.href, full, path]).length ?? 0) > 0;
 }
+const IMAGE_HINT = /!\[|<img/i;
 function transformImages(text: string, hosts: readonly string[], ledger: TaintLedger | undefined, all: boolean): string {
+	if (!IMAGE_HINT.test(text)) return text;
 	return text.replace(images, (whole: string, md?: string, double?: string, single?: string, bare?: string) => {
 		const raw = md ?? double ?? single ?? bare ?? "";
 		try {
