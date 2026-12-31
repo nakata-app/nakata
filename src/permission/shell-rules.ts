@@ -6,12 +6,45 @@ import { homedir } from "node:os";
 import { posix } from "node:path";
 import { toSlash, isAbsSlash } from "./auto-mode.ts";
 
+// ── Bounded caches ────────────────────────────────────────────────────────────
+
+const MAX_CACHE_ENTRIES = 2048;
+const MAX_GRABBY_CACHE_ENTRIES = 16;
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, max = MAX_CACHE_ENTRIES): void {
+	if (cache.size >= max) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	cache.set(key, value);
+}
+
 // ── Rule types ───────────────────────────────────────────────────────────────
 
 export type ShellRuleKind =
 	| { type: "exact"; command: string }
 	| { type: "prefix"; prefix: string }
 	| { type: "wildcard"; pattern: string };
+
+type CompiledShellRule =
+	| { type: "exact"; command: string }
+	| { type: "prefix"; prefix: string; prefixSpace: string; xargsPrefix: string; xargsPrefixSpace: string }
+	| CompiledWildcard;
+
+interface CompiledWildcard {
+	type: "wildcard";
+	pattern: string;
+	fragments: readonly string[];
+	prefix: string;
+	literal: string;
+	stars: number;
+	trailingSpaceNoLiteral: boolean;
+}
+
+interface CompiledRuleEntry {
+	kind: ShellRuleKind;
+	compiled: CompiledShellRule;
+}
 
 // ── Command splitting ─────────────────────────────────────────────────────────
 
@@ -42,9 +75,12 @@ interface SubstitutionFrame {
 	resumeQuote: Quote;
 }
 
+const EMPTY_SPANS = new Map<number, EmbeddedSpan>();
+
 /** Quote-preserving offsets for outer substitutions. Each nested body is scanned
  * later within the extraction budget. A stack keeps balancing iterative. */
 function substitutionSpans(command: string): Map<number, EmbeddedSpan> {
+	if (!command.includes("(") && !command.includes("`")) return EMPTY_SPANS;
 	const spans = new Map<number, EmbeddedSpan>();
 	const stack: SubstitutionFrame[] = [];
 	let quote: Quote;
@@ -123,7 +159,7 @@ interface ShellSplit {
 	hasPipeOrBackground: boolean;
 }
 
-function splitShell(command: string, spans = substitutionSpans(command)): ShellSplit {
+function splitShell(command: string, spans?: Map<number, EmbeddedSpan>): ShellSplit {
 	const parts: string[] = [];
 	let hasSeparator = false;
 	let hasPipeOrBackground = false;
@@ -131,47 +167,53 @@ function splitShell(command: string, spans = substitutionSpans(command)): ShellS
 		const part = command.trim();
 		return { parts: part ? [part] : [], hasSeparator, hasPipeOrBackground };
 	}
+	const resolvedSpans = spans ?? substitutionSpans(command);
 
-	let current = "";
+	const chunks: string[] = [];
+	let chunkStart = 0;
 	let quote: Quote;
 	let wordStart = true;
 	let i = 0;
-	const flush = () => {
-		const part = current.trim();
+	const flush = (at: number) => {
+		let part: string;
+		if (chunks.length === 0) {
+			part = command.slice(chunkStart, at).trim();
+		} else {
+			if (at > chunkStart) chunks.push(command.slice(chunkStart, at));
+			part = chunks.join("").trim();
+			chunks.length = 0;
+		}
 		if (part) parts.push(part);
-		current = "";
 	};
 
 	while (i < command.length) {
 		const char = command[i]!;
 		const next = command[i + 1];
-		const span = spans.get(i);
+		const span = resolvedSpans.get(i);
 		if (span) {
-			current += command.slice(i, span.end);
 			wordStart = false;
 			i = span.end;
 			continue;
 		}
 		if (char === "\\" && quote !== "'" && next !== undefined) {
 			if (!quote && next === "\n") {
+				if (i > chunkStart) chunks.push(command.slice(chunkStart, i));
+				chunkStart = i + 2;
 				i += 2;
 				continue;
 			}
-			current += char + next;
 			i += 2;
 			wordStart = false;
 			continue;
 		}
 		if (!quote && char === "$" && next === "'") {
 			quote = "ansi";
-			current += "$'";
 			i += 2;
 			wordStart = false;
 			continue;
 		}
 		if (quote || char === "'" || char === '"') {
 			quote = nextQuote(quote, char);
-			current += char;
 			i++;
 			wordStart = false;
 			continue;
@@ -180,11 +222,13 @@ function splitShell(command: string, spans = substitutionSpans(command)): ShellS
 		const fd = wordStart && (char === "1" || char === "2") && next === ">";
 		const both = char === "&" && next === ">";
 		if (char === ">" || fd || both) {
+			if (i > chunkStart) chunks.push(command.slice(chunkStart, i));
 			let target = i + (fd || both ? 2 : 1);
 			const modifier = command[target];
 			if (modifier === ">" || (!both && (modifier === "&" || modifier === "|"))) target++;
 			while (isHorizontalSpace(command[target])) target++;
-			i = shellWordEnd(command, target, spans, true);
+			i = shellWordEnd(command, target, resolvedSpans, true);
+			chunkStart = i;
 			wordStart = true;
 			continue;
 		}
@@ -193,17 +237,17 @@ function splitShell(command: string, spans = substitutionSpans(command)): ShellS
 			const and = char === "&" && next === "&";
 			hasSeparator = true;
 			hasPipeOrBackground ||= char === "|" || (char === "&" && !and);
-			flush();
+			flush(i);
 			i += and || (char === "|" && next === "|") ? 2 : 1;
+			chunkStart = i;
 			wordStart = true;
 			continue;
 		}
 
-		current += char;
 		wordStart = isHorizontalSpace(char);
 		i++;
 	}
-	flush();
+	flush(command.length);
 	return { parts, hasSeparator, hasPipeOrBackground };
 }
 
@@ -261,6 +305,7 @@ const SAFE_WRAPPER_PATTERNS = [
 ] as const;
 
 function stripCommentLines(command: string): string {
+	if (!command.includes("\n") && !command.includes("\r")) return command;
 	const lines = command.split(/(\r\n|\r|\n)/);
 	const kept: string[] = [];
 	let ending = "";
@@ -335,64 +380,15 @@ export function stripAllLeadingEnvVars(command: string): string {
 
 const MAX_WRAPPER_CANDIDATES = 64;
 
-function matchesGrabbyVariants(command: string, matches: (candidate: string) => boolean): boolean {
-	const candidates = new Set([command]);
-	for (const candidate of candidates) {
-		if (matches(candidate)) return true;
-		const basename = basenameLeadingCommand(candidate);
-		if (basename !== candidate && matches(basename)) return true;
-		candidates.add(stripAllLeadingEnvVars(candidate));
-		candidates.add(stripSafeWrappers(candidate));
-		// The rule must hold conservatively if normalization exhausts its budget.
-		if (candidates.size > MAX_WRAPPER_CANDIDATES) return true;
-	}
-	return false;
-}
-
 // ── Rule parsing ──────────────────────────────────────────────────────────────
 
-/** "npm:*" → prefix "npm"; "git *" → wildcard; otherwise exact. */
-export function parseShellRule(content: string): ShellRuleKind {
-	const prefixMatch = content.match(/^(.+):\*$/);
-	if (prefixMatch?.[1]) return { type: "prefix", prefix: prefixMatch[1] };
-	if (hasWildcards(content)) return { type: "wildcard", pattern: content };
-	return { type: "exact", command: content };
-}
+const shellRuleCache = new Map<string, CompiledRuleEntry>();
+const wildcardPatternCache = new Map<string, CompiledWildcard>();
 
-/**
- * Whether a pattern has unescaped wildcards (excluding legacy :* prefix form).
- */
-export function hasWildcards(pattern: string): boolean {
-	if (pattern.endsWith(":*")) return false;
-	for (let i = 0; i < pattern.length; i++) {
-		if (pattern[i] === "*") {
-			let bs = 0;
-			let j = i - 1;
-			while (j >= 0 && pattern[j] === "\\") { bs++; j--; }
-			if (bs % 2 === 0) return true;
-		}
-	}
-	return false;
-}
+function compileWildcardPattern(pattern: string): CompiledWildcard {
+	const cached = wildcardPatternCache.get(pattern);
+	if (cached) return cached;
 
-/** Find a literal fragment using KMP, consuming command text only once. */
-function findFragment(fragment: string, command: string, start: number, end: number): number {
-	const failure = new Uint32Array(fragment.length);
-	for (let i = 1, matched = 0; i < fragment.length; i++) {
-		while (matched > 0 && fragment[i] !== fragment[matched]) matched = failure[matched - 1]!;
-		if (fragment[i] === fragment[matched]) matched++;
-		failure[i] = matched;
-	}
-	for (let i = start, matched = 0; i < end; i++) {
-		while (matched > 0 && command[i] !== fragment[matched]) matched = failure[matched - 1]!;
-		if (command[i] === fragment[matched]) matched++;
-		if (matched === fragment.length) return i + 1;
-	}
-	return -1;
-}
-
-/** Match literal fragments separated by stars, including escaped stars and slashes. */
-export function matchWildcardPattern(pattern: string, command: string): boolean {
 	const trimmed = pattern.trim();
 	const fragments: string[] = [];
 	let literal = "";
@@ -417,18 +413,102 @@ export function matchWildcardPattern(pattern: string, command: string): boolean 
 		previousStar = false;
 	}
 
-	if (stars === 0) return command === literal;
-	const prefix = fragments[0]!;
-	if (stars === 1 && !literal && prefix.endsWith(" ") && command === prefix.slice(0, -1)) return true;
-	const end = command.length - literal.length;
-	if (prefix.length > end || !command.startsWith(prefix) || !command.endsWith(literal)) return false;
+	const prefix = fragments[0] ?? "";
+	const compiled: CompiledWildcard = {
+		type: "wildcard",
+		pattern,
+		fragments,
+		prefix,
+		literal,
+		stars,
+		trailingSpaceNoLiteral: stars === 1 && !literal && prefix.endsWith(" "),
+	};
+	setBoundedCache(wildcardPatternCache, pattern, compiled);
+	return compiled;
+}
 
-	let cursor = prefix.length;
+function getCompiledRuleEntry(content: string): CompiledRuleEntry {
+	const cached = shellRuleCache.get(content);
+	if (cached) return cached;
+
+	let entry: CompiledRuleEntry;
+	const prefixMatch = content.match(/^(.+):\*$/);
+	if (prefixMatch?.[1]) {
+		const prefix = prefixMatch[1];
+		const xargsPrefix = `xargs ${prefix}`;
+		entry = {
+			kind: { type: "prefix", prefix },
+			compiled: {
+				type: "prefix",
+				prefix,
+				prefixSpace: `${prefix} `,
+				xargsPrefix,
+				xargsPrefixSpace: `${xargsPrefix} `,
+			},
+		};
+	} else if (hasWildcards(content)) {
+		entry = {
+			kind: { type: "wildcard", pattern: content },
+			compiled: compileWildcardPattern(content),
+		};
+	} else {
+		entry = {
+			kind: { type: "exact", command: content },
+			compiled: { type: "exact", command: content },
+		};
+	}
+	setBoundedCache(shellRuleCache, content, entry);
+	return entry;
+}
+
+/** "npm:*" → prefix "npm"; "git *" → wildcard; otherwise exact. */
+export function parseShellRule(content: string): ShellRuleKind {
+	return getCompiledRuleEntry(content).kind;
+}
+
+/**
+ * Whether a pattern has unescaped wildcards (excluding legacy :* prefix form).
+ */
+export function hasWildcards(pattern: string): boolean {
+	if (pattern.endsWith(":*")) return false;
+	for (let i = 0; i < pattern.length; i++) {
+		if (pattern[i] === "*") {
+			let bs = 0;
+			let j = i - 1;
+			while (j >= 0 && pattern[j] === "\\") { bs++; j--; }
+			if (bs % 2 === 0) return true;
+		}
+	}
+	return false;
+}
+
+function matchCompiledWildcard(compiled: CompiledWildcard, command: string): boolean {
+	if (compiled.stars === 0) return command === compiled.literal;
+	if (compiled.trailingSpaceNoLiteral && command === compiled.prefix.slice(0, -1)) return true;
+	const end = command.length - compiled.literal.length;
+	if (
+		compiled.prefix.length > end ||
+		!command.startsWith(compiled.prefix) ||
+		!command.endsWith(compiled.literal)
+	) {
+		return false;
+	}
+
+	let cursor = compiled.prefix.length;
+	const fragments = compiled.fragments;
 	for (let i = 1; i < fragments.length; i++) {
-		cursor = findFragment(fragments[i]!, command, cursor, end);
-		if (cursor === -1) return false;
+		const frag = fragments[i]!;
+		if (frag.length === 0 || cursor + frag.length > end) return false;
+		const idx = command.indexOf(frag, cursor);
+		if (idx === -1 || idx + frag.length > end) return false;
+		cursor = idx + frag.length;
 	}
 	return true;
+}
+
+/** Match literal fragments separated by stars, including escaped stars and slashes. */
+export function matchWildcardPattern(pattern: string, command: string): boolean {
+	return matchCompiledWildcard(compileWildcardPattern(pattern), command);
 }
 
 /**
@@ -436,21 +516,23 @@ export function matchWildcardPattern(pattern: string, command: string): boolean 
  * Word-boundary check: "ls" never matches "lsof".
  * Also matches "xargs <prefix> ..." form.
  */
-function prefixMatchesCandidate(prefix: string, cmd: string): boolean {
-	if (cmd === prefix) return true;
-	if (cmd.startsWith(`${prefix} `)) return true;
-	const xargsPrefix = `xargs ${prefix}`;
-	if (cmd === xargsPrefix) return true;
-	if (cmd.startsWith(`${xargsPrefix} `)) return true;
+function prefixMatchesCandidate(
+	rule: Extract<CompiledShellRule, { type: "prefix" }>,
+	cmd: string,
+): boolean {
+	if (cmd === rule.prefix) return true;
+	if (cmd.startsWith(rule.prefixSpace)) return true;
+	if (cmd === rule.xargsPrefix) return true;
+	if (cmd.startsWith(rule.xargsPrefixSpace)) return true;
 	return false;
 }
 
 /** Whether ONE candidate matches the rule (any type). */
-function candidateMatchesRule(rule: ShellRuleKind, candidate: string): boolean {
+function candidateMatchesRule(rule: CompiledShellRule, candidate: string): boolean {
 	switch (rule.type) {
 		case "exact": return rule.command === candidate;
-		case "prefix": return prefixMatchesCandidate(rule.prefix, candidate);
-		case "wildcard": return matchWildcardPattern(rule.pattern, candidate);
+		case "prefix": return prefixMatchesCandidate(rule, candidate);
+		case "wildcard": return matchCompiledWildcard(rule, candidate);
 	}
 }
 
@@ -458,7 +540,7 @@ function candidateMatchesRule(rule: ShellRuleKind, candidate: string): boolean {
  * Allow-shaped match of a single split subcommand.
  * Strips safe wrappers and re-checks for compound operators (reference guard).
  */
-function subcommandMatchesAllowRule(rule: ShellRuleKind, sub: string): boolean {
+function subcommandMatchesAllowRule(rule: CompiledShellRule, sub: string): boolean {
 	if (isCompoundCommand(sub)) return false;
 	if (candidateMatchesRule(rule, sub)) return true;
 	const stripped = stripSafeWrappers(sub);
@@ -475,11 +557,33 @@ const RUNS_REST = new Set([
 const MAX_EMBEDDED_DEPTH = 8;
 const MAX_EMBEDDED_COMMANDS = 128;
 
+function isWhitespaceCode(c: number): boolean {
+	return (
+		c === 32 ||
+		c === 9 ||
+		c === 10 ||
+		c === 13 ||
+		c === 11 ||
+		c === 12 ||
+		c === 0x00a0 ||
+		(c >= 0x2000 && c <= 0x200a) ||
+		c === 0x1680 ||
+		c === 0x2028 ||
+		c === 0x2029 ||
+		c === 0x202f ||
+		c === 0x205f ||
+		c === 0x3000 ||
+		c === 0xfeff
+	);
+}
+
 function basenameLeadingCommand(cmd: string): string {
-	const match = /^(\S+)([\s\S]*)$/.exec(cmd);
-	if (!match) return cmd;
-	const word = match[1]!;
-	return word.slice(word.lastIndexOf("/") + 1) + match[2]!;
+	let ws = 0;
+	while (ws < cmd.length && !isWhitespaceCode(cmd.charCodeAt(ws))) ws++;
+	if (ws === 0) return cmd;
+	const slash = cmd.lastIndexOf("/", ws - 1);
+	if (slash === -1) return cmd;
+	return cmd.slice(slash + 1);
 }
 
 const ANSI_ESCAPES: Record<string, string> = {
@@ -501,6 +605,14 @@ function decodeAnsiQuote(text: string): string {
 
 /** Aggressive word normalization for deny/ask. Only raw syntax is re-split. */
 export function deobfuscateShellWord(cmd: string): string {
+	if (
+		!cmd.includes("$") &&
+		!cmd.includes("\\") &&
+		!cmd.includes("'") &&
+		!cmd.includes('"')
+	) {
+		return cmd.replace(/[ \t]+/g, " ").trim();
+	}
 	return cmd
 		.replace(/\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g, " ")
 		.replace(/\\([\s\S])|\$'((?:\\[\s\S]|[^'\\])*)'|['"]/g, (_source, escaped, ansi) => {
@@ -513,8 +625,17 @@ export function deobfuscateShellWord(cmd: string): string {
 
 /** Remove one shell word's outer quoting while retaining nested payload syntax. */
 function unquoteShellWord(word: string): string {
+	if (
+		!word.includes("'") &&
+		!word.includes('"') &&
+		!word.includes("\\") &&
+		!word.includes("$")
+	) {
+		return word;
+	}
 	let quote: Quote;
-	let text = "";
+	const parts: string[] = [];
+	let chunkStart = 0;
 	const ansi = /\$'((?:\\[\s\S]|[^'\\])*)'/y;
 	for (let i = 0; i < word.length; i++) {
 		const char = word[i]!;
@@ -523,21 +644,29 @@ function unquoteShellWord(word: string): string {
 			ansi.lastIndex = i;
 			const quoted = ansi.exec(word);
 			if (quoted) {
-				text += decodeAnsiQuote(quoted[1]!);
+				if (i > chunkStart) parts.push(word.slice(chunkStart, i));
+				parts.push(decodeAnsiQuote(quoted[1]!));
+				chunkStart = ansi.lastIndex;
 				i = ansi.lastIndex - 1;
 				continue;
 			}
 		}
 		if (char === "\\" && next !== undefined && (!quote || (quote === '"' && '$"`\\\n'.includes(next)))) {
-			if (next !== "\n") text += next;
+			if (i > chunkStart) parts.push(word.slice(chunkStart, i));
+			chunkStart = next === "\n" ? i + 2 : i + 1;
 			i++;
 		} else {
 			const after = nextQuote(quote, char);
-			if (after === quote) text += char;
+			if (after !== quote) {
+				if (i > chunkStart) parts.push(word.slice(chunkStart, i));
+				chunkStart = i + 1;
+			}
 			quote = after;
 		}
 	}
-	return text;
+	if (chunkStart === 0) return word;
+	if (chunkStart < word.length) parts.push(word.slice(chunkStart));
+	return parts.join("");
 }
 
 interface ShellWord {
@@ -546,8 +675,8 @@ interface ShellWord {
 	value: string;
 }
 
-function* shellWords(text: string): Generator<ShellWord, void> {
-	const spans = substitutionSpans(text);
+function* shellWords(text: string, precomputedSpans?: Map<number, EmbeddedSpan>): Generator<ShellWord, void> {
+	const spans = precomputedSpans ?? substitutionSpans(text);
 	let start = 0;
 	while (start < text.length) {
 		while (isHorizontalSpace(text[start]) || isLineBreak(text[start])) start++;
@@ -600,56 +729,253 @@ function stripWrapperToCommand(text: string, wrapper: string, words: Generator<S
 }
 
 interface EmbeddedCommands {
-	commands: string[];
+	entries: { command: string; parts: string[] }[];
+	rootParts: string[];
 	limited: boolean;
 }
 
 function extractEmbeddedCommands(command: string): EmbeddedCommands {
-	const commands: string[] = [];
+	const entries: { command: string; parts: string[] }[] = [];
+	let rootParts: string[] = [];
 	const seen = new Set([command]);
-	const queue = [{ text: command, depth: 0 }];
+	const queue = [{ text: command, depth: 0, entryIdx: -1 }];
 	let limited = false;
-	for (const { text, depth } of queue) {
+	for (const { text, depth, entryIdx } of queue) {
 		const add = (candidate: string | undefined) => {
 			const trimmed = candidate?.trim();
 			if (!trimmed || seen.has(trimmed)) return;
-			if (depth >= MAX_EMBEDDED_DEPTH || commands.length >= MAX_EMBEDDED_COMMANDS) {
+			if (depth >= MAX_EMBEDDED_DEPTH || entries.length >= MAX_EMBEDDED_COMMANDS) {
 				limited = true;
 				return;
 			}
-			commands.push(trimmed);
+			const idx = entries.length;
+			entries.push({ command: trimmed, parts: [] });
 			seen.add(trimmed);
-			queue.push({ text: trimmed, depth: depth + 1 });
+			queue.push({ text: trimmed, depth: depth + 1, entryIdx: idx });
 		};
 
 		const spans = substitutionSpans(text);
 		for (const { bodyStart, end } of spans.values()) {
 			add(text.slice(bodyStart, end - 1));
-			if (limited) return { commands, limited };
+			if (limited) return { entries, rootParts, limited };
 		}
 
-		const heredoc = /<<(-?)[ \t]*(['"]?)(\w+)\2[ \t]*(?:\r\n|\r|\n)/.exec(text);
-		if (heredoc) {
-			const body = text.slice(heredoc.index + heredoc[0].length);
-			for (const line of body.split(/\r\n|\r|\n/)) {
-				if ((heredoc[1] ? line.replace(/^\t+/, "") : line) === heredoc[3]) break;
-				add(line);
-				if (limited) return { commands, limited };
+		if (text.includes("<<")) {
+			const heredoc = /<<(-?)[ \t]*(['"]?)(\w+)\2[ \t]*(?:\r\n|\r|\n)/.exec(text);
+			if (heredoc) {
+				const body = text.slice(heredoc.index + heredoc[0].length);
+				for (const line of body.split(/\r\n|\r|\n/)) {
+					if ((heredoc[1] ? line.replace(/^\t+/, "") : line) === heredoc[3]) break;
+					add(line);
+					if (limited) return { entries, rootParts, limited };
+				}
 			}
 		}
 
-		for (const sub of splitShell(text, spans).parts) {
+		const parts = splitShell(text, spans).parts;
+		if (entryIdx === -1) rootParts = parts;
+		else entries[entryIdx]!.parts = parts;
+
+		for (const sub of parts) {
 			const source = stripSafeWrappers(stripAllLeadingEnvVars(sub));
-			const words = shellWords(source);
+			const words = shellWords(source, source === text ? spans : undefined);
 			const leading = words.next().value;
 			if (!leading) continue;
 			const wrapper = leading.value.slice(leading.value.lastIndexOf("/") + 1);
 			if (SHELL_INTERPRETERS.has(wrapper)) add(interpreterCommand(words));
 			else if (RUNS_REST.has(wrapper)) add(stripWrapperToCommand(source, wrapper, words));
-			if (limited) return { commands, limited };
+			if (limited) return { entries, rootParts, limited };
 		}
 	}
-	return { commands, limited };
+	return { entries, rootParts, limited };
+}
+
+// ── Prepared Shell Command (single-pass per checkPermission) ──────────────────
+
+interface PreparedGrabbyCommand {
+	alwaysMatches: boolean;
+	variants: string[];
+}
+
+export interface PreparedShellCommand {
+	readonly raw: string;
+	readonly trimmed: string;
+	grabby?: PreparedGrabbyCommand;
+	hasNull?: boolean;
+	hasUnsafeAllow?: boolean;
+	trimmedSplit?: ShellSplit;
+	rawSplit?: ShellSplit;
+}
+
+const grabbyCommandCache = new Map<string, PreparedGrabbyCommand>();
+
+function prepareGrabbyCommand(trimmedCmd: string): PreparedGrabbyCommand {
+	const cached = grabbyCommandCache.get(trimmedCmd);
+	if (cached) return cached;
+
+	const checked = new Set<string>();
+	const variantSet = new Set<string>();
+	let alwaysMatches = false;
+
+	const collectGrabbyVariants = (base: string): boolean => {
+		const local = new Set([base]);
+		for (const candidate of local) {
+			variantSet.add(candidate);
+			const basename = basenameLeadingCommand(candidate);
+			if (basename !== candidate) variantSet.add(basename);
+			local.add(stripAllLeadingEnvVars(candidate));
+			local.add(stripSafeWrappers(candidate));
+			if (local.size > MAX_WRAPPER_CANDIDATES) {
+				alwaysMatches = true;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const consider = (source: string): boolean => {
+		const candidate = source.trim();
+		if (!candidate || checked.has(candidate)) return false;
+		checked.add(candidate);
+		if (collectGrabbyVariants(candidate)) return true;
+		const deobfuscated = deobfuscateShellWord(candidate);
+		return deobfuscated !== candidate && collectGrabbyVariants(deobfuscated);
+	};
+
+	// Extract embedded commands and root split parts in a single pass.
+	// Note: if trimmedCmd is empty, consider("") returns false and splitShell("") is [].
+	if (consider(trimmedCmd)) {
+		// Even if consider(trimmedCmd) hit MAX_WRAPPER_CANDIDATES, alwaysMatches is true.
+		const result: PreparedGrabbyCommand = {
+			alwaysMatches,
+			variants: alwaysMatches ? [] : Array.from(variantSet),
+		};
+		if (!alwaysMatches) {
+			// Still need rootParts + embedded in case alwaysMatches wasn't triggered (actually consider only returns true if alwaysMatches!).
+		}
+		if (trimmedCmd.length <= 65536) {
+			setBoundedCache(grabbyCommandCache, trimmedCmd, result, MAX_GRABBY_CACHE_ENTRIES);
+		}
+		return result;
+	}
+
+	const embedded = extractEmbeddedCommands(trimmedCmd);
+	let exhausted = embedded.limited;
+	if (!exhausted) {
+		for (const part of embedded.rootParts) {
+			if (consider(part)) {
+				exhausted = true;
+				break;
+			}
+		}
+	}
+	if (!exhausted) {
+		for (const entry of embedded.entries) {
+			if (consider(entry.command)) {
+				exhausted = true;
+				break;
+			}
+			for (const part of entry.parts) {
+				if (consider(part)) {
+					exhausted = true;
+					break;
+				}
+			}
+			if (exhausted) break;
+		}
+	}
+
+	const result: PreparedGrabbyCommand = {
+		alwaysMatches: exhausted || alwaysMatches,
+		variants: exhausted || alwaysMatches ? [] : Array.from(variantSet),
+	};
+	if (trimmedCmd.length <= 65536) {
+		setBoundedCache(grabbyCommandCache, trimmedCmd, result, MAX_GRABBY_CACHE_ENTRIES);
+	}
+	return result;
+}
+
+export function prepareShellCommand(command: string): PreparedShellCommand {
+	return {
+		raw: command,
+		trimmed: command.trim(),
+	};
+}
+
+function getPreparedGrabby(prepared: PreparedShellCommand): PreparedGrabbyCommand {
+	if (!prepared.grabby) prepared.grabby = prepareGrabbyCommand(prepared.trimmed);
+	return prepared.grabby;
+}
+
+function getHasUnsafeAllow(prepared: PreparedShellCommand): boolean {
+	if (prepared.hasUnsafeAllow === undefined) {
+		prepared.hasUnsafeAllow = hasUnsafeAllowSyntax(prepared.raw);
+	}
+	return prepared.hasUnsafeAllow;
+}
+
+function getRawSplit(prepared: PreparedShellCommand): ShellSplit {
+	if (!prepared.rawSplit) prepared.rawSplit = splitShell(prepared.raw);
+	return prepared.rawSplit;
+}
+
+function getTrimmedSplit(prepared: PreparedShellCommand): ShellSplit {
+	if (!prepared.trimmedSplit) {
+		prepared.trimmedSplit =
+			prepared.trimmed === prepared.raw ? getRawSplit(prepared) : splitShell(prepared.trimmed);
+	}
+	return prepared.trimmedSplit;
+}
+
+export function preparedCommandMatchesRule(
+	ruleContent: string,
+	prepared: PreparedShellCommand,
+	behavior: "allow" | "deny" | "ask",
+): boolean {
+	const { compiled } = getCompiledRuleEntry(ruleContent);
+
+	if (behavior === "allow") {
+		if (prepared.hasNull === undefined) prepared.hasNull = prepared.raw.includes("\0");
+		if (prepared.hasNull) return false;
+		if (compiled.type === "exact" && compiled.command === prepared.trimmed) return true;
+		if (getHasUnsafeAllow(prepared)) return false;
+		const { parts, hasSeparator } = getTrimmedSplit(prepared);
+		return !hasSeparator && parts.length === 1 && subcommandMatchesAllowRule(compiled, parts[0]!);
+	}
+
+	const grabby = getPreparedGrabby(prepared);
+	if (grabby.alwaysMatches) return true;
+	const variants = grabby.variants;
+	for (let i = 0; i < variants.length; i++) {
+		if (candidateMatchesRule(compiled, variants[i]!)) return true;
+	}
+	return false;
+}
+
+export function preparedCommandAllowedByRuleUnion(
+	allowRuleContents: readonly string[],
+	prepared: PreparedShellCommand,
+	isSubcommandPreapproved?: (sub: string) => boolean,
+	cwd: string = process.cwd(),
+): boolean {
+	if (getHasUnsafeAllow(prepared)) return false;
+	const { parts, hasPipeOrBackground } = getRawSplit(prepared);
+	if (hasPipeOrBackground) return false;
+
+	const subs = filterCdCwdSubcommands(parts, cwd);
+	if (subs.length === 0 || subs.length > MAX_SUBCOMMANDS_FOR_SECURITY_CHECK) return false;
+	if (subs.some(isCompoundCommand)) return false;
+
+	const cdCount = subs.filter((s) => isNormalizedCdCommand(s)).length;
+	if (cdCount > 1) return false;
+	if (cdCount > 0 && subs.some((s) => isNormalizedGitCommand(s))) return false;
+
+	const rules = allowRuleContents.map((c) => getCompiledRuleEntry(c).compiled);
+	return subs.every(
+		(sub) =>
+			rules.some((rule) => subcommandMatchesAllowRule(rule, sub)) ||
+			(isSubcommandPreapproved?.(sub) ?? false),
+	);
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -667,31 +993,7 @@ export function commandMatchesRuleForBehavior(
 	command: string,
 	behavior: "allow" | "deny" | "ask",
 ): boolean {
-	const cmd = command.trim();
-	const rule = parseShellRule(ruleContent);
-
-	if (behavior === "allow") {
-		if (command.includes("\0")) return false;
-		if (rule.type === "exact" && rule.command === cmd) return true;
-		if (hasUnsafeAllowSyntax(command)) return false;
-		const { parts, hasSeparator } = splitShell(cmd);
-		return !hasSeparator && parts.length === 1 && subcommandMatchesAllowRule(rule, parts[0]!);
-	}
-
-	const matches = (candidate: string) => candidateMatchesRule(rule, candidate);
-	const checked = new Set<string>();
-	const consider = (source: string): boolean => {
-		const candidate = source.trim();
-		if (!candidate || checked.has(candidate)) return false;
-		checked.add(candidate);
-		if (matchesGrabbyVariants(candidate, matches)) return true;
-		const deobfuscated = deobfuscateShellWord(candidate);
-		return deobfuscated !== candidate && matchesGrabbyVariants(deobfuscated, matches);
-	};
-
-	if (consider(cmd) || splitCommand(cmd).some(consider)) return true;
-	const embedded = extractEmbeddedCommands(cmd);
-	return embedded.limited || embedded.commands.some((source) => consider(source) || splitCommand(source).some(consider));
+	return preparedCommandMatchesRule(ruleContent, prepareShellCommand(command), behavior);
 }
 
 /** Max subcommands before the allow-union refuses to auto-approve (CC-643). */
@@ -746,7 +1048,7 @@ export function commandAllowedByRuleUnion(
 	if (cdCount > 1) return false;
 	if (cdCount > 0 && subs.some((s) => isNormalizedGitCommand(s))) return false;
 
-	const rules = allowRuleContents.map(parseShellRule);
+	const rules = allowRuleContents.map((c) => getCompiledRuleEntry(c).compiled);
 	return subs.every(
 		(sub) =>
 			rules.some((rule) => subcommandMatchesAllowRule(rule, sub)) ||
@@ -755,6 +1057,41 @@ export function commandAllowedByRuleUnion(
 }
 
 // ── Glob matching (no `ignore` package available) ─────────────────────────────
+
+export interface PreparedGlobPath {
+	readonly absPath: string;
+	readonly segments: readonly string[];
+	readonly resolvedBase: string;
+}
+
+export function prepareGlobPath(path: string, base?: string): PreparedGlobPath {
+	const resolvedBase = toSlash(base ?? process.cwd());
+	const slashPath = toSlash(path);
+	const absPath = posix.normalize(
+		isAbsSlash(slashPath) ? slashPath : posix.join(resolvedBase, slashPath),
+	);
+	return {
+		absPath,
+		segments: absPath.split("/"),
+		resolvedBase,
+	};
+}
+
+export function globMatchPrepared(pattern: string, prepared: PreparedGlobPath): boolean {
+	let resolvedPattern: string;
+	if (pattern.startsWith("//")) {
+		resolvedPattern = pattern.slice(1);
+	} else if (pattern.startsWith("~/")) {
+		resolvedPattern = posix.join(homedir(), pattern.slice(2));
+	} else if (isAbsSlash(pattern)) {
+		resolvedPattern = pattern;
+	} else {
+		resolvedPattern = posix.join(prepared.resolvedBase, pattern);
+	}
+	const compiled = getCompiledGlob(resolvedPattern);
+	if (!compiled) return false;
+	return matchCompiledGlob(compiled, prepared.segments);
+}
 
 /**
  * Simple glob matcher using gitignore-like semantics.
@@ -766,41 +1103,7 @@ export function commandAllowedByRuleUnion(
  * @param base - Root against which relative paths are resolved (cwd by default).
  */
 export function globMatch(pattern: string, path: string, base?: string): boolean {
-	// Resolve both to absolute posix paths for comparison. The `path` argument is
-	// a concrete FILE PATH (not a glob), so slash-normalizing it is safe — it has
-	// no glob-escape semantics — and it lets a Windows path (backslashes, or a
-	// 'C:/' drive-absolute the bare posix.isAbsolute would miss) match a
-	// posix-written deny/allow rule instead of being re-joined under base and
-	// evading it. The `pattern` is deliberately NOT touched: globMatchRaw treats
-	// '\\' as a glob escape there.
-	const resolvedBase = toSlash(base ?? process.cwd());
-	const slashPath = toSlash(path);
-	const absPath = posix.normalize(
-		isAbsSlash(slashPath) ? slashPath : posix.join(resolvedBase, slashPath),
-	);
-
-	let resolvedPattern: string;
-	if (pattern.startsWith("//")) {
-		// // → filesystem root
-		resolvedPattern = pattern.slice(1);
-	} else if (pattern.startsWith("~/")) {
-		resolvedPattern = posix.join(homedir(), pattern.slice(2));
-	} else if (isAbsSlash(pattern)) {
-		// isAbsSlash (not bare posix.isAbsolute) so a drive-absolute rule like
-		// 'C:/prod/**' is recognized as absolute rather than re-joined under base.
-		// Only absolute-DETECTION changes; the pattern text is left intact so its
-		// glob-escape semantics are preserved.
-		resolvedPattern = pattern;
-	} else {
-		resolvedPattern = posix.join(resolvedBase, pattern);
-	}
-
-	// A trailing "/**" must match the directory itself AND everything beneath it.
-	// The "**" segment in globMatchRaw already matches zero-or-more segments, so
-	// pass the pattern through unchanged. (Previously this stripped "/**" down to
-	// the bare directory, which matched the dir but NOT its children, silently
-	// voiding a path-scoped rule like deny Edit(//prod/**).)
-	return globMatchRaw(resolvedPattern, absPath);
+	return globMatchPrepared(pattern, prepareGlobPath(path, base));
 }
 
 const GLOBSTAR = Symbol("globstar");
@@ -813,7 +1116,16 @@ interface GlobClass {
 }
 
 type GlobToken = string | typeof STAR | typeof ANY_CHAR | GlobClass;
-type GlobSegment = readonly GlobToken[] | typeof GLOBSTAR;
+type LiteralGlobSegment = { kind: "literal"; text: string };
+type GlobSegment = readonly GlobToken[] | LiteralGlobSegment | typeof GLOBSTAR;
+
+interface CompiledGlob {
+	segments: readonly GlobSegment[];
+	hasGlobstar: boolean;
+	trailingGlobstarOnly: boolean;
+}
+
+const compiledGlobCache = new Map<string, CompiledGlob | null>();
 
 function parseGlobClass(segment: string, start: number): { token: GlobClass; end: number } | undefined {
 	const negative = segment[start] === "!" || segment[start] === "^";
@@ -842,18 +1154,22 @@ function parseGlobClass(segment: string, start: number): { token: GlobClass; end
 	return { token: { negative, ranges }, end: i };
 }
 
-function parseGlobSegment(segment: string): GlobToken[] | undefined {
+function parseGlobSegment(segment: string): GlobSegment | undefined {
 	const tokens: GlobToken[] = [];
+	let allLiteral = true;
 	for (let i = 0; i < segment.length; i++) {
 		const char = segment[i]!;
 		if (char === "\\") {
 			if (++i === segment.length) return undefined;
 			tokens.push(segment[i]!);
 		} else if (char === "*") {
+			allLiteral = false;
 			if (tokens.at(-1) !== STAR) tokens.push(STAR);
 		} else if (char === "?") {
+			allLiteral = false;
 			tokens.push(ANY_CHAR);
 		} else if (char === "[") {
+			allLiteral = false;
 			const parsed = parseGlobClass(segment, i + 1);
 			if (!parsed) return undefined;
 			tokens.push(parsed.token);
@@ -862,41 +1178,94 @@ function parseGlobSegment(segment: string): GlobToken[] | undefined {
 			tokens.push(char);
 		}
 	}
+	if (allLiteral) return { kind: "literal", text: tokens.join("") };
 	return tokens;
 }
 
-function globMatchRaw(pattern: string, path: string): boolean {
+function getCompiledGlob(pattern: string): CompiledGlob | null {
+	const cached = compiledGlobCache.get(pattern);
+	if (cached !== undefined) return cached;
+
 	const segments: GlobSegment[] = [];
+	let globstarCount = 0;
 	for (const segment of pattern.split("/")) {
 		if (segment === "**") {
-			if (segments.at(-1) !== GLOBSTAR) segments.push(GLOBSTAR);
+			if (segments.at(-1) !== GLOBSTAR) {
+				segments.push(GLOBSTAR);
+				globstarCount++;
+			}
 		} else {
-			const tokens = parseGlobSegment(segment);
-			if (!tokens) return false;
-			segments.push(tokens);
+			const parsed = parseGlobSegment(segment);
+			if (!parsed) {
+				setBoundedCache(compiledGlobCache, pattern, null);
+				return null;
+			}
+			segments.push(parsed);
 		}
 	}
-	return matchSegments(segments, path.split("/"));
+	const compiled: CompiledGlob = {
+		segments,
+		hasGlobstar: globstarCount > 0,
+		trailingGlobstarOnly: globstarCount === 1 && segments.at(-1) === GLOBSTAR,
+	};
+	setBoundedCache(compiledGlobCache, pattern, compiled);
+	return compiled;
 }
 
-function matchSegments(pattern: GlobSegment[], path: string[]): boolean {
+function matchSegmentEntry(segment: Exclude<GlobSegment, typeof GLOBSTAR>, name: string): boolean {
+	if (!Array.isArray(segment)) return (segment as LiteralGlobSegment).text === name;
+	return matchGlobSegment(segment, name);
+}
+
+let segScratchA = new Uint8Array(64);
+let segScratchB = new Uint8Array(64);
+let tokScratchA = new Uint8Array(128);
+let tokScratchB = new Uint8Array(128);
+
+function matchCompiledGlob(compiled: CompiledGlob, path: readonly string[]): boolean {
+	const pattern = compiled.segments;
 	const trailingEmpty = path.at(-1) === "";
-	if (!pattern.includes(GLOBSTAR)) {
+	if (!compiled.hasGlobstar) {
 		if (pattern.length !== path.length && !(trailingEmpty && pattern.length === path.length - 1)) return false;
-		return pattern.every((segment, i) => segment !== GLOBSTAR && matchGlobSegment(segment, path[i]!));
+		for (let i = 0; i < pattern.length; i++) {
+			const segment = pattern[i]!;
+			if (segment === GLOBSTAR || !matchSegmentEntry(segment, path[i]!)) return false;
+		}
+		return true;
 	}
 
-	// One row per pattern segment. Each (pattern index, path index) is
-	// visited once, and only the previous row is needed.
-	let previous = new Uint8Array(path.length + 1);
-	let current = new Uint8Array(path.length + 1);
+	if (compiled.trailingGlobstarOnly) {
+		const prefixLen = pattern.length - 1;
+		if (path.length < prefixLen) return false;
+		for (let i = 0; i < prefixLen; i++) {
+			const segment = pattern[i]!;
+			if (segment === GLOBSTAR || !matchSegmentEntry(segment, path[i]!)) return false;
+		}
+		return true;
+	}
+
+	const needed = path.length + 1;
+	if (segScratchA.length < needed) {
+		segScratchA = new Uint8Array(needed * 2);
+		segScratchB = new Uint8Array(needed * 2);
+	}
+	let previous = segScratchA;
+	let current = segScratchB;
 	previous[0] = 1;
-	for (const segment of pattern) {
-		current[0] = segment === GLOBSTAR ? previous[0]! : 0;
-		for (let i = 1; i <= path.length; i++) {
-			current[i] = segment === GLOBSTAR
-				? previous[i]! | current[i - 1]!
-				: Number(previous[i - 1] === 1 && matchGlobSegment(segment, path[i - 1]!));
+	for (let i = 1; i <= path.length; i++) previous[i] = 0;
+
+	for (let s = 0; s < pattern.length; s++) {
+		const segment = pattern[s]!;
+		if (segment === GLOBSTAR) {
+			current[0] = previous[0]!;
+			for (let i = 1; i <= path.length; i++) {
+				current[i] = previous[i]! | current[i - 1]!;
+			}
+		} else {
+			current[0] = 0;
+			for (let i = 1; i <= path.length; i++) {
+				current[i] = previous[i - 1] === 1 && matchSegmentEntry(segment, path[i - 1]!) ? 1 : 0;
+			}
 		}
 		[previous, current] = [current, previous];
 	}
@@ -912,19 +1281,36 @@ function matchGlobChar(token: Exclude<GlobToken, typeof STAR>, char: string): bo
 
 function matchGlobSegment(tokens: readonly GlobToken[], name: string): boolean {
 	if (!tokens.includes(STAR)) {
-		return tokens.length === name.length &&
-			tokens.every((token, i) => token !== STAR && matchGlobChar(token, name[i]!));
+		if (tokens.length !== name.length) return false;
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i]!;
+			if (token === STAR || !matchGlobChar(token, name[i]!)) return false;
+		}
+		return true;
 	}
 
-	let previous = new Uint8Array(name.length + 1);
-	let current = new Uint8Array(name.length + 1);
+	const needed = name.length + 1;
+	if (tokScratchA.length < needed) {
+		tokScratchA = new Uint8Array(needed * 2);
+		tokScratchB = new Uint8Array(needed * 2);
+	}
+	let previous = tokScratchA;
+	let current = tokScratchB;
 	previous[0] = 1;
-	for (const token of tokens) {
-		current[0] = token === STAR ? previous[0]! : 0;
-		for (let i = 1; i <= name.length; i++) {
-			current[i] = token === STAR
-				? previous[i]! | current[i - 1]!
-				: Number(previous[i - 1] === 1 && matchGlobChar(token, name[i - 1]!));
+	for (let i = 1; i <= name.length; i++) previous[i] = 0;
+
+	for (let t = 0; t < tokens.length; t++) {
+		const token = tokens[t]!;
+		if (token === STAR) {
+			current[0] = previous[0]!;
+			for (let i = 1; i <= name.length; i++) {
+				current[i] = previous[i]! | current[i - 1]!;
+			}
+		} else {
+			current[0] = 0;
+			for (let i = 1; i <= name.length; i++) {
+				current[i] = previous[i - 1] === 1 && matchGlobChar(token, name[i - 1]!) ? 1 : 0;
+			}
 		}
 		[previous, current] = [current, previous];
 	}
