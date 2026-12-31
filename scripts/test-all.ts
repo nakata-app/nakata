@@ -472,6 +472,15 @@ const EXCLUSIVE_UNIT_FILES = new Set([
 	// non-deterministically (CI main fail 52835130096). Keep it in the serial
 	// lane; its assertions and the neighbouring suites' remain unchanged.
 	"src/tasks/schedule-badge.test.ts",
+	// Real SIGSTOP/SIGTERM process-group kill assertions. Each spawns and stops
+	// child process trees on tight <1.5 s deadlines; under the 4-way parallel
+	// lane's CPU contention the descendant's pipe handoff or the runner's kill
+	// window slips and produces a different flaky failure per full-suite run
+	// (observed 2026-12-31: development-loop redirected-descendant, test-runner
+	// stopped-suite group). Both are 100% green standalone; the exclusive lane
+	// keeps the kill assertions intact without loosening any timing.
+	"src/harness/development-loop.test.ts",
+	"scripts/test-runner.test.ts",
 ]);
 const isExclusiveUnitFile = (file: string): boolean =>
 	[...EXCLUSIVE_UNIT_FILES].some((relative) => file.endsWith(relative));
