@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -87,6 +87,21 @@ describe("live session lease & fork conflict detection", () => {
 		expect(
 			readActiveSessionLease(cwd, sessionId, { home, pid: 2002, isAlive: () => true }),
 		).toBeNull();
+	});
+
+	test("a symlinked cwd alias resolves to the same lease as the real workspace path", () => {
+		const { home, cwd: real } = makeEnv();
+		const alias = join(home, "alias-cwd");
+		symlinkSync(real, alias, process.platform === "win32" ? "junction" : "dir");
+		const sessionId = "44444444-4444-4444-8444-444444444444";
+
+		acquireSessionLease(alias, sessionId, { home, pid: 1001, tty: "ttys001" });
+		const conflict = readActiveSessionLease(real, sessionId, {
+			home,
+			pid: 2002,
+			isAlive: (pid) => pid === 1001,
+		});
+		expect(conflict?.pid).toBe(1001);
 	});
 
 	test("forkSession clones full conversation history and carries over title with (fork) suffix", () => {
