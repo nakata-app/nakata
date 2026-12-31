@@ -45,7 +45,7 @@ import { EMPTY_POST_TOOL_NUDGE_LIMIT, SILENT_TOOL_THRESHOLD, steerBudgetOverride
 import { type ToolExecutor, type ToolResult, type ToolRunner } from "./tool-execution.ts";
 import { finalizeTurn } from "./turn-finalize.ts";
 import { createTurnGuardState } from "./turn-guard.ts";
-import { drainSteer, drainSystem, executeToolTurn, yieldToUi } from "./turn-loop.ts";
+import { drainSteer, drainSystem, executeToolTurn, maybeYieldToUi } from "./turn-loop.ts";
 import {
 	createToolDeadlineSignal,
 	createWallClockBudget,
@@ -529,7 +529,8 @@ export async function* runAgent(
 					const result = capToolResult(settled[index]!);
 					messages.push({ type: "tool_result", toolCallId: call.id, toolName: call.name, ...result });
 					yield { type: "tool_result", toolResult: { toolCallId: call.id, content: result.content, isError: result.isError, images: result.images } };
-					await yieldToUi();
+					const tick = maybeYieldToUi(guard);
+					if (tick) await tick;
 				}
 				guard.completedToolCalls += settled.reduce((count, result) => count + (result.isError ? 0 : 1), 0);
 				recovery.postToolBoundaryPending = settled.length > 0;
@@ -582,7 +583,8 @@ export async function* runAgent(
 
 			for (const call of pendingCalls) {
 				yield { type: "tool_call", toolCall: call };
-				await yieldToUi();
+				const tick = maybeYieldToUi(guard);
+				if (tick) await tick;
 			}
 
 			if (assistantText.length > 0 || pendingCalls.length > 0) {

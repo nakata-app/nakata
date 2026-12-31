@@ -8,8 +8,26 @@ import type { ToolOperationManager } from "./operation-runtime.ts";
 import { executeTurnTools, startSafeToolBatch, type ToolResult } from "./tool-execution.ts";
 import type { TurnGuardState } from "./turn-guard.ts";
 
+const UI_YIELD_BUDGET_MS = 8;
+const lastUiYieldByGuard = new WeakMap<TurnGuardState, number>();
+
 export function yieldToUi(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+export function maybeYieldToUi(
+	guard: TurnGuardState | undefined,
+): Promise<void> | undefined {
+	const now = performance.now();
+	if (!guard) return yieldToUi();
+	const prev = lastUiYieldByGuard.get(guard);
+	if (prev === undefined) {
+		lastUiYieldByGuard.set(guard, now);
+		return undefined;
+	}
+	if (now - prev < UI_YIELD_BUDGET_MS) return undefined;
+	lastUiYieldByGuard.set(guard, now);
+	return yieldToUi();
 }
 
 /**
@@ -61,12 +79,6 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 	const { pendingCalls, opts, operationManager, skipToolReason, resolveGraceMs, noteToolSampleMs, guard } = input;
 	if (pendingCalls.length > 0) yield { type: "assistant_committed" };
 	const turnResults = new Array<ToolResult>(pendingCalls.length);
-	// Only coalesce UI timer ticks for homogeneous read workloads. Each result
-	// still streams immediately. Mixed and mutating batches retain every tick.
-	const readBurst = pendingCalls.length > 1 && pendingCalls.every(call =>
-		["Read", "Glob", "Grep", "LS"].includes(call.name));
-	let lastTick = performance.now();
-	let sinceTick = 0;
 	// Detach a single safe call first. Multi-call groups keep the streaming
 	// scheduler below so a fast sibling stays visible while another is slow.
 	// Detaching a whole multi batch would hide fast results until the slow
@@ -126,7 +138,8 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 				type: "tool_result",
 				toolResult: { toolCallId: call.id, content: result.content, isError: result.isError, images: result.images },
 			};
-			await yieldToUi();
+			const tick = maybeYieldToUi(guard);
+			if (tick) await tick;
 		}
 	} else if (startedSafe && startedSafe.immediate.length > 0 && startedSafe.operations.length + startedSafe.immediate.length === pendingCalls.length) {
 		// Denied at the gate: consume directly instead of falling back to
@@ -139,7 +152,8 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 				type: "tool_result",
 				toolResult: { toolCallId: call.id, content: item.result.content, isError: item.result.isError, images: item.result.images },
 			};
-			await yieldToUi();
+			const tick = maybeYieldToUi(guard);
+			if (tick) await tick;
 		}
 		for (const op of startedSafe.operations) {
 			const result = await operationManager.wait(op.operationId);
@@ -149,7 +163,8 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 				type: "tool_result",
 				toolResult: { toolCallId: call.id, content: result.content, isError: result.isError, images: result.images },
 			};
-			await yieldToUi();
+			const tick = maybeYieldToUi(guard);
+			if (tick) await tick;
 		}
 	} else for await (const { index: k, result } of executeTurnTools(pendingCalls, {
 		executeTool: scoped(opts.executeTool),
@@ -174,12 +189,8 @@ export async function* executeToolTurn(input: ToolTurnInput): AsyncGenerator<Eng
 				images: result.images,
 			},
 		};
-		if (!readBurst || ++sinceTick >= 8 || performance.now() - lastTick >= 8) {
-			await yieldToUi();
-			lastTick = performance.now();
-			sinceTick = 0;
-		}
+		const tick = maybeYieldToUi(guard);
+		if (tick) await tick;
 	}
-	if (sinceTick) await yieldToUi();
 	return turnResults;
 }
