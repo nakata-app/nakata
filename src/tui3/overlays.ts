@@ -94,8 +94,20 @@ function wrapPlain(text: string, width: number): string[] {
 			out.push("");
 			continue;
 		}
-		for (let i = 0; i < clean.length; i += safeW) {
-			out.push(clean.slice(i, i + safeW));
+		for (let i = 0; i < clean.length; ) {
+			let end = Math.min(clean.length, i + safeW);
+			// Never split a surrogate pair across two chunks: a UTF-16 slice
+			// would leave the high surrogate at the end and the low surrogate at
+			// the start of the next row, rendering broken glyphs.
+			if (end < clean.length) {
+				const last = clean.charCodeAt(end - 1);
+				if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+			}
+			// Width 1 cannot fit the pair: keep it whole (one column over) instead
+			// of emitting two broken halves.
+			if (end <= i) end = Math.min(clean.length, i + 2);
+			out.push(clean.slice(i, end));
+			i = end;
 		}
 	}
 	return out.length > 0 ? out : [""];

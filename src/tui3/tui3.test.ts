@@ -3155,3 +3155,27 @@ describe("TUI3 Full Frame Viewport & AnsiScreen Verification", () => {
 		expect(renderedBash[0]).not.toContain(fgSgr(graphite.accentError));
 	});
 });
+
+describe("wrapPlain surrogate boundary", () => {
+	test("never splits an emoji across wrapped code-surface lines", () => {
+		const theme = getTui3Theme("nocturne");
+		for (const width of [8, 9, 10, 12, 16, 24]) {
+			const lines = renderTui3Permission(
+				{ toolName: "Bash", detail: "😀" + "b".repeat(6), resolve: () => {} },
+				width,
+				theme,
+				0,
+			);
+			for (const line of lines) {
+				const plain = stripVTControlCharacters(line);
+				for (let i = 0; i < plain.length; i++) {
+					const code = plain.charCodeAt(i);
+					const isHigh = code >= 0xd800 && code <= 0xdbff;
+					const isLow = code >= 0xdc00 && code <= 0xdfff;
+					if (isHigh) expect(plain.charCodeAt(i + 1) >= 0xdc00 && plain.charCodeAt(i + 1) <= 0xdfff).toBe(true);
+					if (isLow) expect(plain.charCodeAt(i - 1) >= 0xd800 && plain.charCodeAt(i - 1) <= 0xdbff).toBe(true);
+				}
+			}
+		}
+	});
+});
