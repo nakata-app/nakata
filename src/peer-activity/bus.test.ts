@@ -5,13 +5,15 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	createPeerActivityPoller,
 	type PeerActivityEvent,
@@ -184,4 +186,109 @@ test("peer activity poller re-reads a UTF-8 character split at the read-window b
 	const chunks = events.filter((e) => e.type === "tool_output").map((e) => (e as { chunk: string }).chunk);
 	expect(chunks.some((c) => c.includes("\uFFFD"))).toBe(false);
 	expect(chunks).toContain("ağb");
+});
+
+test("poller handles 64 peers, new peer discovery, file truncation and inode replacement", () => {
+	const cwd = tempRoot();
+	const activityHome = tempRoot();
+	const writers: PeerActivityWriter[] = [];
+	for (let i = 0; i < 64; i++) {
+		const sid = `${i.toString(16).padStart(8, "0")}-1111-4111-8111-111111111111`;
+		const w = new PeerActivityWriter(cwd, sid, `Peer ${i}`, activityHome);
+		w.sessionStart();
+		writers.push(w);
+	}
+	const events: PeerActivityEvent[] = [];
+	const poller = createPeerActivityPoller({
+		cwd,
+		activityHome,
+		onEvent: (e) => events.push(e),
+		initialReplayMs: 60_000,
+	});
+	poller.pollNow();
+	expect(events).toHaveLength(64);
+	// Idle poll delivers nothing new.
+	poller.pollNow();
+	expect(events).toHaveLength(64);
+
+	// Active peers emit incremental chunks.
+	writers[0]!.toolOutput("c1", "chunk-a");
+	writers[63]!.toolOutput("c2", "chunk-b");
+	poller.pollNow();
+	expect(events).toHaveLength(66);
+
+	// File replacement with a new inode AND larger size resets cursor instead of missing events.
+	const targetPath = writers[0]!.path;
+	const rotated = `${targetPath}.new`;
+	const fakeEvent = JSON.stringify({
+		v: 1,
+		seq: 99,
+		sessionId: writers[0]!.sessionId,
+		pid: process.pid,
+		createdAt: Date.now(),
+		type: "turn",
+		actor: "Peer 0",
+	});
+	writeFileSync(rotated, `${fakeEvent}\n${fakeEvent}\n${fakeEvent}\n${fakeEvent}\n`, { mode: 0o600 });
+	renameSync(rotated, targetPath);
+	poller.pollNow();
+	expect(events.filter((e) => e.type === "turn")).toHaveLength(4);
+
+	// Truncation to smaller size resets cursor cleanly.
+	writeFileSync(targetPath, `${fakeEvent}\n`, { mode: 0o600 });
+	poller.pollNow();
+	expect(events.filter((e) => e.type === "turn")).toHaveLength(5);
+	poller.stop();
+});
+
+test("mid-run symlink swap on peer file or directory is blocked for both poller and writer", () => {
+	const cwd = tempRoot();
+	const activityHome = tempRoot();
+	const sid = "44444444-4444-4444-8444-444444444444";
+	const writer = new PeerActivityWriter(cwd, sid, "Peer Sec", activityHome);
+	writer.sessionStart();
+
+	const events: PeerActivityEvent[] = [];
+	const poller = createPeerActivityPoller({
+		cwd,
+		activityHome,
+		onEvent: (e) => events.push(e),
+		initialReplayMs: 60_000,
+	});
+	poller.pollNow();
+	expect(events).toHaveLength(1);
+
+	// 1. Mid-run file swap to a symlink pointing at a victim file containing a valid event.
+	const victimFile = join(cwd, "victim-events.jsonl");
+	const injected = `${JSON.stringify({
+		v: 1,
+		seq: 2,
+		sessionId: sid,
+		pid: process.pid,
+		createdAt: Date.now(),
+		type: "turn",
+		actor: "Attacker",
+	})}\n`;
+	writeFileSync(victimFile, injected, { mode: 0o600 });
+	unlinkSync(writer.path);
+	symlinkSync(victimFile, writer.path);
+
+	// Poller must ignore the symlinked file (no injected events).
+	poller.pollNow();
+	expect(events).toHaveLength(1);
+	// Writer must refuse to append through the symlink (O_NOFOLLOW) and leave victim untouched.
+	writer.toolOutput("c-evil", "should-not-write");
+	expect(readFileSync(victimFile, "utf8")).toBe(injected);
+
+	// 2. Mid-run directory swap to a symlink pointing at a victim directory.
+	const eventDirPath = dirname(writer.path);
+	const victimDir = tempRoot();
+	rmSync(eventDirPath, { recursive: true, force: true });
+	symlinkSync(victimDir, eventDirPath);
+
+	writer.toolOutput("c-evil-dir", "must-not-create-in-victim");
+	poller.pollNow();
+	expect(events).toHaveLength(1);
+	expect(() => readFileSync(join(victimDir, `${sid}.jsonl`), "utf8")).toThrow();
+	poller.stop();
 });

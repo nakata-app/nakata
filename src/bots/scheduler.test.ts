@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeF
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { saveBot, type Bot } from "./bot.ts";
-import { postMessage } from "./board.ts";
+import { postMessage, readBoard } from "./board.ts";
 import { acquireRunLock } from "./execute.ts";
 import { listRuns } from "./runs.ts";
-import { MAX_CONCURRENT_RUNS, planTick, schedulerCommand, schedulerPlist, tick, upcoming } from "./scheduler.ts";
+import { createTickStarter, MAX_CONCURRENT_RUNS, planTick, schedulerCommand, schedulerPlist, tick, upcoming } from "./scheduler.ts";
 
 const bot = (name: string, overrides: Partial<Bot> = {}): Bot => ({
 	name,
@@ -150,4 +150,46 @@ test("the scheduler runs a nakata that knows `bot tick`, preferring the installe
 	} finally {
 		if (saved !== undefined) process.env.NAKATA_BIN = saved;
 	}
+});
+
+test("createTickStarter resolves scheduler env lazily at most once per tick across multiple runs", () => {
+	let envCalls = 0;
+	const launched: { name: string; env: NodeJS.ProcessEnv | undefined }[] = [];
+	const starter = createTickStarter(
+		(name, _args, env) => {
+			launched.push({ name, env });
+			return 1234;
+		},
+		() => {
+			envCalls++;
+			return { CUSTOM_KEY: "secret-val" };
+		},
+	);
+	expect(envCalls).toBe(0);
+	starter({ kind: "run", bot: "a", routine: "r1", task: "t1", plannedAt: "2026-10-30T10:00:00.000Z", trigger: "schedule" }, "run-1");
+	starter({ kind: "deliver", bot: "b", messageId: "m1", from: "a", text: "hi", hops: 1 }, "run-2");
+	expect(envCalls).toBe(1);
+	expect(launched.length).toBe(2);
+	expect(launched[0]!.env).toBe(launched[1]!.env);
+	expect(launched[0]!.env?.CUSTOM_KEY).toBe("secret-val");
+});
+
+test("tick compacts an oversized board even off the :00 minute so it never grows unbounded", () => {
+	const home = mkdtempSync(join(tmpdir(), "sched-compact-"));
+	saveBot(bot("a"), home);
+	const bPath = join(home, ".nakata", "bots", "board.jsonl");
+	mkdirSync(dirname(bPath), { recursive: true });
+	const lines: string[] = [];
+	for (let i = 0; i < 1050; i++) {
+		lines.push(
+			JSON.stringify({
+				op: "post",
+				message: { id: `m${i}`, from: "a", to: "b", kind: "note", text: `note ${i}`, at: "2026-10-30T09:00:00.000Z", hops: 0 },
+			}),
+		);
+	}
+	writeFileSync(bPath, `${lines.join("\n")}\n`, { mode: 0o600 });
+	// Run tick at :17 (not :00) — off-hour compaction should still trim back to 500.
+	tick({ home, now: at("2026-10-30T10:17:00"), start: () => {} });
+	expect(readBoard(home).length).toBe(500);
 });

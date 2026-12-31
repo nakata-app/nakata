@@ -1,17 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-	appendFileSync,
 	closeSync,
-	existsSync,
+	constants as fsConstants,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
 	realpathSync,
-	statSync,
-	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -25,6 +24,11 @@ const MAX_READ_BYTES = 256 * 1024;
 const DEFAULT_INTERVAL_MS = 150;
 const INITIAL_REPLAY_MS = 60_000;
 const GIT_SCOPE_TIMEOUT_MS = 2_000;
+const DIR_REVALIDATE_MS = 2_000;
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const READ_FLAGS = fsConstants.O_RDONLY | O_NOFOLLOW;
+const APPEND_FLAGS = fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | O_NOFOLLOW;
+const TRUNC_FLAGS = fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_CREAT | O_NOFOLLOW;
 
 export type PeerActivityEvent =
 	| PeerEventBase & { type: "session_start" | "session_end" | "turn"; actor: string }
@@ -112,25 +116,29 @@ function eventDir(cwd: string, activityHome?: string): string {
 	return join(home, key);
 }
 
-function eventPath(cwd: string, sessionId: string, activityHome?: string): string {
-	return join(eventDir(cwd, activityHome), `${sessionId}.jsonl`);
+interface ValidatedDir {
+	dev: number;
+	ino: number;
+	size: number;
+	ctimeMs: number;
+	mtimeMs: number;
+	validatedAt: number;
 }
 
-function assertPeerActivityPathSafe(
-	cwd: string,
-	path?: string,
-	activityHome?: string,
-): void {
-	const dir = eventDir(cwd, activityHome);
-	for (const candidate of [dir, path].filter(
-		(value): value is string => Boolean(value),
-	)) {
-		assertNoSymlinkAncestors(candidate, "peer activity");
-		if (existsSync(candidate) && lstatSync(candidate).isSymbolicLink()) {
-			throw new Error(`peer activity refuses symlink: ${candidate}`);
+function assertDirAndFileSafe(dir: string, path?: string): void {
+	assertNoSymlinkAncestors(dir, "peer activity");
+	const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+	if (dirStat?.isSymbolicLink()) {
+		throw new Error(`peer activity refuses symlink: ${dir}`);
+	}
+	if (path) {
+		const fileStat = lstatSync(path, { throwIfNoEntry: false });
+		if (fileStat?.isSymbolicLink()) {
+			throw new Error(`peer activity refuses symlink: ${path}`);
 		}
 	}
 }
+
 
 // Length of an incomplete UTF-8 sequence at the end of a byte window (0 when
 // the window ends on a character boundary). Only lead + continuation bytes are
@@ -162,6 +170,45 @@ function incompleteUtf8TailLength(buf: Buffer): number {
 	return 0;
 }
 
+function validateDirCached(
+	dir: string,
+	prev: ValidatedDir | null,
+	now: number,
+	force = false,
+): ValidatedDir {
+	const st = lstatSync(dir, { throwIfNoEntry: false });
+	if (!st) {
+		throw new Error(`peer activity directory missing: ${dir}`);
+	}
+	if (st.isSymbolicLink()) {
+		throw new Error(`peer activity refuses symlink: ${dir}`);
+	}
+	if (!st.isDirectory()) {
+		throw new Error(`peer activity expects directory: ${dir}`);
+	}
+	if (
+		!force &&
+		prev !== null &&
+		prev.dev === st.dev &&
+		prev.ino === st.ino &&
+		prev.size === st.size &&
+		prev.ctimeMs === st.ctimeMs &&
+		prev.mtimeMs === st.mtimeMs &&
+		now - prev.validatedAt < DIR_REVALIDATE_MS
+	) {
+		return prev;
+	}
+	assertNoSymlinkAncestors(dir, "peer activity");
+	return {
+		dev: st.dev,
+		ino: st.ino,
+		size: st.size,
+		ctimeMs: st.ctimeMs,
+		mtimeMs: st.mtimeMs,
+		validatedAt: now,
+	};
+}
+
 function bounded(value: string | undefined, max = MAX_EVENT_CHARS): string | undefined {
 	if (value === undefined) return undefined;
 	return value.length <= max ? value : `${value.slice(0, max)}\n[truncated]`;
@@ -169,7 +216,11 @@ function bounded(value: string | undefined, max = MAX_EVENT_CHARS): string | und
 
 export class PeerActivityWriter {
 	readonly path: string;
+	private readonly dir: string;
 	private seq = 0;
+	private validatedDir: ValidatedDir | null = null;
+	private fileDev: number | null = null;
+	private fileIno: number | null = null;
 
 	constructor(
 		readonly cwd: string,
@@ -177,30 +228,60 @@ export class PeerActivityWriter {
 		readonly actor = ACTOR,
 		readonly activityHome?: string,
 	) {
-		this.path = eventPath(cwd, sessionId, activityHome);
-		assertPeerActivityPathSafe(cwd, this.path, activityHome);
-		mkdirSync(eventDir(cwd, activityHome), { recursive: true, mode: 0o700 });
-		assertPeerActivityPathSafe(cwd, this.path, activityHome);
+		this.dir = eventDir(cwd, activityHome);
+		this.path = join(this.dir, `${sessionId}.jsonl`);
+		assertDirAndFileSafe(this.dir, this.path);
+		mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+		assertDirAndFileSafe(this.dir, this.path);
+		this.validatedDir = validateDirCached(this.dir, null, Date.now(), true);
 	}
 
 	private append(payload: PeerActivityPayload): void {
+		const now = Date.now();
 		const event = {
 			...payload,
 			v: VERSION,
 			seq: ++this.seq,
 			sessionId: this.sessionId,
 			pid: process.pid,
-			createdAt: Date.now(),
+			createdAt: now,
 		} as PeerActivityEvent;
 		const line = `${JSON.stringify(event)}\n`;
 		try {
-			assertPeerActivityPathSafe(this.cwd, this.path, this.activityHome);
-			if (existsSync(this.path) && statSync(this.path).size > MAX_FILE_BYTES) {
-				writeFileSync(this.path, line, { encoding: "utf8", mode: 0o600 });
-				return;
+			this.validatedDir = validateDirCached(this.dir, this.validatedDir, now);
+			if (!O_NOFOLLOW && lstatSync(this.path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+				throw new Error(`peer activity refuses symlink: ${this.path}`);
 			}
-			appendFileSync(this.path, line, { encoding: "utf8", mode: 0o600 });
+			let fd = openSync(this.path, APPEND_FLAGS, 0o600);
+			try {
+				const st = fstatSync(fd);
+				if (!st.isFile()) return;
+				if (this.fileIno !== null && (st.ino !== this.fileIno || st.dev !== this.fileDev)) {
+					this.validatedDir = validateDirCached(this.dir, this.validatedDir, now, true);
+				}
+				this.fileDev = st.dev;
+				this.fileIno = st.ino;
+				if (st.size > MAX_FILE_BYTES) {
+					closeSync(fd);
+					fd = -1;
+					this.validatedDir = validateDirCached(this.dir, this.validatedDir, now, true);
+					if (!O_NOFOLLOW && lstatSync(this.path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+						throw new Error(`peer activity refuses symlink: ${this.path}`);
+					}
+					fd = openSync(this.path, TRUNC_FLAGS, 0o600);
+					const rotSt = fstatSync(fd);
+					if (!rotSt.isFile()) return;
+					this.fileDev = rotSt.dev;
+					this.fileIno = rotSt.ino;
+				}
+				writeSync(fd, line, null, "utf8");
+			} finally {
+				if (fd >= 0) closeSync(fd);
+			}
 		} catch {
+			this.validatedDir = null;
+			this.fileDev = null;
+			this.fileIno = null;
 			// Observability is best-effort and must never block peer execution.
 		}
 	}
@@ -307,6 +388,11 @@ export interface PeerActivityPollerOptions {
 
 interface Cursor {
 	offset: number;
+	dev: number;
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
 	partial: string;
 	skipLeadingPartial: boolean;
 }
@@ -320,38 +406,55 @@ export function createPeerActivityPoller(options: PeerActivityPollerOptions): {
 	const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
 	const initialReplayMs = options.initialReplayMs ?? INITIAL_REPLAY_MS;
 	let timer: ReturnType<typeof setInterval> | null = null;
+	let validatedDir: ValidatedDir | null = null;
+	let cachedFiles: string[] | null = null;
 
-	const pollFile = (file: string): void => {
+	const pollFile = (file: string, now: number): void => {
 		const path = join(dir, file);
-		try {
-			assertPeerActivityPathSafe(options.cwd, path, options.activityHome);
-		} catch {
+		const stats = lstatSync(path, { throwIfNoEntry: false });
+		if (!stats || stats.isSymbolicLink() || !stats.isFile()) {
+			cursors.delete(file);
 			return;
 		}
-		let stats;
-		try {
-			stats = statSync(path);
-		} catch {
-			return;
-		}
-		if (!stats.isFile()) return;
 		let cursor = cursors.get(file);
+		if (
+			cursor &&
+			stats.dev === cursor.dev &&
+			stats.ino === cursor.ino &&
+			stats.size === cursor.offset &&
+			stats.size === cursor.size &&
+			stats.mtimeMs === cursor.mtimeMs &&
+			stats.ctimeMs === cursor.ctimeMs
+		) {
+			return;
+		}
 		if (!cursor) {
-			const recent = Date.now() - stats.mtimeMs <= initialReplayMs;
+			const recent = now - stats.mtimeMs <= initialReplayMs;
 			const offset = recent ? Math.max(0, stats.size - MAX_READ_BYTES) : stats.size;
 			cursor = {
 				offset,
+				dev: stats.dev,
+				ino: stats.ino,
+				size: stats.size,
+				mtimeMs: stats.mtimeMs,
+				ctimeMs: stats.ctimeMs,
 				partial: "",
 				skipLeadingPartial: recent && offset > 0,
 			};
 			cursors.set(file, cursor);
-		}
-		if (stats.size < cursor.offset) {
+		} else if (stats.dev !== cursor.dev || stats.ino !== cursor.ino || stats.size < cursor.offset) {
 			cursor.offset = 0;
+			cursor.dev = stats.dev;
+			cursor.ino = stats.ino;
 			cursor.partial = "";
 			cursor.skipLeadingPartial = false;
 		}
-		if (stats.size === cursor.offset) return;
+		if (stats.size === cursor.offset) {
+			cursor.size = stats.size;
+			cursor.mtimeMs = stats.mtimeMs;
+			cursor.ctimeMs = stats.ctimeMs;
+			return;
+		}
 
 		const available = Math.min(stats.size - cursor.offset, MAX_READ_BYTES);
 		if (stats.size - cursor.offset > MAX_READ_BYTES) {
@@ -359,9 +462,16 @@ export function createPeerActivityPoller(options: PeerActivityPollerOptions): {
 			cursor.partial = "";
 			cursor.skipLeadingPartial = true;
 		}
-		const fd = openSync(path, "r");
+		let fd: number;
 		try {
-			const buffer = Buffer.alloc(available);
+			fd = openSync(path, READ_FLAGS);
+		} catch {
+			return;
+		}
+		try {
+			const fstat = fstatSync(fd);
+			if (!fstat.isFile()) return;
+			const buffer = Buffer.allocUnsafe(available);
 			const read = readSync(fd, buffer, 0, available, cursor.offset);
 			// A read can land in the middle of a multi-byte UTF-8 sequence. Hold
 			// back the incomplete trailing bytes (do not advance the byte offset
@@ -369,6 +479,11 @@ export function createPeerActivityPoller(options: PeerActivityPollerOptions): {
 			const decodedBytes = buffer.subarray(0, read);
 			const utf8Tail = incompleteUtf8TailLength(decodedBytes);
 			cursor.offset += read - utf8Tail;
+			cursor.dev = fstat.dev;
+			cursor.ino = fstat.ino;
+			cursor.size = fstat.size;
+			cursor.mtimeMs = fstat.mtimeMs;
+			cursor.ctimeMs = fstat.ctimeMs;
 			let text = cursor.partial + decodedBytes.subarray(0, read - utf8Tail).toString("utf8");
 			if (cursor.skipLeadingPartial) {
 				const firstNewline = text.indexOf("\n");
@@ -392,16 +507,64 @@ export function createPeerActivityPoller(options: PeerActivityPollerOptions): {
 	};
 
 	const pollNow = (): void => {
-		if (!existsSync(dir)) return;
-		let files: string[];
-		try {
-			files = readdirSync(dir)
-				.filter((name) => /^[0-9a-f-]{16,64}\.jsonl$/i.test(name))
-				.slice(0, 64);
-		} catch {
+		const now = Date.now();
+		const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+		if (!dirStat) {
+			validatedDir = null;
+			cachedFiles = null;
+			cursors.clear();
 			return;
 		}
-		for (const file of files) pollFile(file);
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+			validatedDir = null;
+			cachedFiles = null;
+			return;
+		}
+		const dirUnchanged =
+			validatedDir !== null &&
+			validatedDir.dev === dirStat.dev &&
+			validatedDir.ino === dirStat.ino &&
+			validatedDir.size === dirStat.size &&
+			validatedDir.ctimeMs === dirStat.ctimeMs &&
+			validatedDir.mtimeMs === dirStat.mtimeMs;
+		const needRevalidate = !dirUnchanged || now - validatedDir!.validatedAt >= DIR_REVALIDATE_MS;
+		if (needRevalidate) {
+			try {
+				assertNoSymlinkAncestors(dir, "peer activity");
+			} catch {
+				validatedDir = null;
+				cachedFiles = null;
+				return;
+			}
+			validatedDir = {
+				dev: dirStat.dev,
+				ino: dirStat.ino,
+				size: dirStat.size,
+				ctimeMs: dirStat.ctimeMs,
+				mtimeMs: dirStat.mtimeMs,
+				validatedAt: now,
+			};
+		}
+		let files: string[];
+		if (cachedFiles !== null && dirUnchanged && !needRevalidate) {
+			files = cachedFiles;
+		} else {
+			try {
+				files = readdirSync(dir)
+					.filter((name) => /^[0-9a-f-]{16,64}\.jsonl$/i.test(name))
+					.slice(0, 64);
+			} catch {
+				return;
+			}
+			cachedFiles = files;
+			if (cursors.size > files.length) {
+				const active = new Set(files);
+				for (const key of cursors.keys()) {
+					if (!active.has(key)) cursors.delete(key);
+				}
+			}
+		}
+		for (const file of files) pollFile(file, now);
 	};
 
 	return {

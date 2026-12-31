@@ -89,18 +89,25 @@ export function loadRun(bot: string, id: string, home = homedir()): RunRecord | 
 	}
 }
 
-/** Newest first. A "running" record whose process is gone is reported as crashed. */
-export function listRuns(bot: string, home = homedir(), limit = 50): RunRecord[] {
+/** Newest first run IDs (up to `limit`), without reading the JSON files. */
+export function listRunIds(bot: string, home = homedir(), limit = 50): string[] {
 	const dir = runsDir(bot, home);
 	if (!existsSync(dir)) return [];
-	const ids = readdirSync(dir)
+	return readdirSync(dir)
 		.filter((f) => f.endsWith(".json") && !f.endsWith(".policy.json"))
 		.map((f) => f.slice(0, -5))
 		.filter(isRunId)
 		.sort()
 		.reverse()
 		.slice(0, limit);
-	return ids.map((id) => loadRun(bot, id, home)).filter((r): r is RunRecord => r !== null).map(settleStale);
+}
+
+/** Newest first. A "running" record whose process is gone is reported as crashed. */
+export function listRuns(bot: string, home = homedir(), limit = 50): RunRecord[] {
+	return listRunIds(bot, home, limit)
+		.map((id) => loadRun(bot, id, home))
+		.filter((r): r is RunRecord => r !== null)
+		.map(settleStale);
 }
 
 export function pidAlive(pid: number | undefined): boolean {
@@ -163,27 +170,70 @@ function touchFor(name: string, input: Record<string, unknown>): FileTouch | nul
 	return null;
 }
 
+export interface RunEventIndex {
+	toolsById: Map<string, ToolCallRecord>;
+	filesByPath: Map<string, FileTouch>;
+	toolsLen: number;
+	filesLen: number;
+}
+
+const eventIndices = new WeakMap<RunRecord, RunEventIndex>();
+
+function getEventIndex(record: RunRecord, explicit?: RunEventIndex): RunEventIndex {
+	let idx = explicit ?? eventIndices.get(record);
+	if (!idx) {
+		idx = { toolsById: new Map(), filesByPath: new Map(), toolsLen: -1, filesLen: -1 };
+		if (!explicit) eventIndices.set(record, idx);
+	}
+	if (idx.toolsLen !== record.tools.length) {
+		idx.toolsById.clear();
+		for (const call of record.tools) {
+			if (!idx.toolsById.has(call.id)) idx.toolsById.set(call.id, call);
+		}
+		idx.toolsLen = record.tools.length;
+	}
+	if (idx.filesLen !== record.files.length) {
+		idx.filesByPath.clear();
+		for (const file of record.files) {
+			if (!idx.filesByPath.has(file.path)) idx.filesByPath.set(file.path, file);
+		}
+		idx.filesLen = record.files.length;
+	}
+	return idx;
+}
+
 /**
  * Fold one stream-json line into the record (pure apart from `pending`, the
  * per-run map of in-flight call inputs). Returns true when the change is
  * worth persisting right away (a tool boundary or the end).
  */
-export function applyEvent(record: RunRecord, event: Record<string, unknown>, pending: Map<string, { name: string; input: Record<string, unknown> }>): boolean {
+export function applyEvent(
+	record: RunRecord,
+	event: Record<string, unknown>,
+	pending: Map<string, { name: string; input: Record<string, unknown> }>,
+	index?: RunEventIndex,
+): boolean {
 	const now = new Date().toISOString();
 	switch (event.type) {
 		case "tool_call": {
+			const idx = getEventIndex(record, index);
 			const id = String(event.id ?? "");
 			const name = String(event.name ?? "");
 			const input = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
 			pending.set(id, { name, input });
-			record.tools.push({ id, name, summary: callSummary(name, input).slice(name.length + 2), at: now });
+			const entry: ToolCallRecord = { id, name, summary: callSummary(name, input).slice(name.length + 2), at: now };
+			record.tools.push(entry);
+			if (!idx.toolsById.has(id)) idx.toolsById.set(id, entry);
+			idx.toolsLen = record.tools.length;
 			// A tool call starts a new answer: the text before it was narration.
 			record.result = "";
 			return true;
 		}
 		case "tool_result": {
+			const idx = getEventIndex(record, index);
 			const id = String(event.id ?? "");
-			const call = record.tools.find((t) => t.id === id);
+			let call = idx.toolsById.get(id);
+			if (call && call.id !== id) call = record.tools.find((t) => t.id === id);
 			const ok = event.is_error !== true;
 			if (call) {
 				call.ok = ok;
@@ -194,9 +244,14 @@ export function applyEvent(record: RunRecord, event: Record<string, unknown>, pe
 			pending.delete(id);
 			const touch = started && ok ? touchFor(started.name, started.input) : null;
 			if (touch) {
-				const existing = record.files.find((f) => f.path === touch.path);
-				if (!existing) record.files.push(touch);
-				else if (touch.mode === "write") existing.mode = "write";
+				const existing = idx.filesByPath.get(touch.path);
+				if (!existing) {
+					record.files.push(touch);
+					idx.filesByPath.set(touch.path, touch);
+					idx.filesLen = record.files.length;
+				} else if (touch.mode === "write") {
+					existing.mode = "write";
+				}
 			}
 			return true;
 		}
