@@ -582,11 +582,20 @@ const STEP_ICONS = {
 	generic: '<circle cx="8" cy="8" r="3"/>',
 	think: '<path d="M8 1.5l1.4 4.1 4.1 1.4-4.1 1.4L8 12.5 6.6 8.4 2.5 7l4.1-1.4z"/>',
 };
+const stepIconTemplates = new Map();
 function stepIconNode(name, kind = stepIconKind(name)) {
 	const span = document.createElement("span");
 	span.className = "run-step-icon";
 	span.setAttribute("aria-hidden", "true");
-	span.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${STEP_ICONS[kind]}</svg>`;
+	let tpl = stepIconTemplates.get(kind);
+	if (!tpl) {
+		const host = document.createElement("span");
+		host.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${STEP_ICONS[kind]}</svg>`;
+		tpl = host.firstChild;
+		if (tpl) stepIconTemplates.set(kind, tpl);
+	}
+	if (tpl && typeof tpl.cloneNode === "function") span.append(tpl.cloneNode(true));
+	else span.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${STEP_ICONS[kind]}</svg>`;
 	return span;
 }
 let pendingTimer = null;
@@ -597,11 +606,33 @@ function formatElapsed(ms) {
 	return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
 }
 
+function findLastRunningTool(ledger) {
+	for (let i = ledger.length - 1; i >= 0; i--) {
+		const entry = ledger[i];
+		if (entry.kind === "tool" && entry.status === "running") return entry;
+	}
+	return undefined;
+}
+
+function findDirectMessage(cls, excludeCls = "") {
+	for (const el of messages.children) {
+		if (el.classList.contains("message") && el.classList.contains(cls) && (!excludeCls || !el.classList.contains(excludeCls))) {
+			return el;
+		}
+	}
+	return null;
+}
+
+function findDirectChildByClass(parent, cls) {
+	for (const el of parent.children) {
+		if (el.classList.contains(cls)) return el;
+	}
+	return null;
+}
+
 function renderPendingIndicator() {
 	ensureRunStart();
-	const runningTool = [...state.ledger]
-		.reverse()
-		.find((entry) => entry.kind === "tool" && entry.status === "running");
+	const runningTool = findLastRunningTool(state.ledger);
 	const node = document.createElement("article");
 	node.className = "message pending";
 	const dots = document.createElement("span");
@@ -693,7 +724,7 @@ const BACKGROUND_OFFER_MS = 3000;
 const backgroundRequested = new Set();
 
 function syncBackgroundOffer(node, runningTool, act) {
-	let button = node.querySelector(".live-bg");
+	let button = findDirectChildByClass(node, "live-bg");
 	const eligible =
 		runningTool && /^(Bash|Monitor)$/.test(runningTool.name ?? "") && runningTool.id &&
 		(act?.output?.id === runningTool.id || Date.now() - (toolStartedAt.get(runningTool.id) ?? Date.now()) >= BACKGROUND_OFFER_MS);
@@ -726,7 +757,7 @@ function syncBackgroundOffer(node, runningTool, act) {
 			pushStatus(`Could not move it to the background: ${error}`, "info");
 		});
 	});
-	const label = node.querySelector(".thinking-time") ?? node.querySelector(".thinking-label");
+	const label = findDirectChildByClass(node, "thinking-time") ?? findDirectChildByClass(node, "thinking-label");
 	if (label) label.after(button);
 	else node.append(button);
 }
@@ -741,15 +772,18 @@ function awaitingApprovalNow() {
 // pending rows are on screen (cheap: no conversation re-render).
 function paintLiveActivity() {
 	const act = liveActivity.get(activeThreadId);
-	const runningTool = [...state.ledger].reverse().find((entry) => entry.kind === "tool" && entry.status === "running");
+	const runningTool = findLastRunningTool(state.ledger);
 	// A permission/question card for THIS thread's run is open: nothing runs
 	// until the user answers, so say that instead of "Running…".
 	const awaiting = awaitingApprovalNow();
-	const head = messages.querySelector(".message.run-chain.live .run-head-label");
+	const liveChain = findDirectMessage("run-chain");
+	const headEl = liveChain?.classList.contains("live") ? findDirectChildByClass(liveChain, "run-head") : null;
+	const head = headEl ? findDirectChildByClass(headEl, "run-head-label") : null;
 	if (head && awaiting) head.textContent = i18n("Waiting for your approval…");
 	else if (head && head.textContent.startsWith(i18n("Waiting for your approval"))) head.textContent = liveHeadline(runningTool);
-	for (const node of messages.querySelectorAll(".message.pending")) {
-		const label = node.querySelector(".thinking-label");
+	for (const node of messages.children) {
+		if (!node.classList.contains("message") || !node.classList.contains("pending")) continue;
+		const label = findDirectChildByClass(node, "thinking-label");
 		if (awaiting) {
 			if (label) {
 				label.textContent = i18n("Waiting for your approval");
@@ -776,7 +810,7 @@ function paintLiveActivity() {
 			label.textContent = runningTool ? liveHeadline(runningTool).replace(/…$/, "") : idle;
 		}
 		syncBackgroundOffer(node, runningTool, act);
-		let peek = node.querySelector(".live-output");
+		let peek = findDirectChildByClass(node, "live-output");
 		const text = runningTool && act?.output?.id === runningTool.id ? liveOutputLines(act.output.text) : "";
 		if (!text) {
 			peek?.remove();
@@ -786,7 +820,7 @@ function paintLiveActivity() {
 			peek = document.createElement("pre");
 			peek.className = "live-output";
 			peek.setAttribute("aria-live", "off");
-			const steps = node.querySelector(".run-steps");
+			const steps = findDirectChildByClass(node, "run-steps");
 			if (steps) node.insertBefore(peek, steps);
 			else node.append(peek);
 		}
@@ -798,7 +832,7 @@ function renderLiveTail() {
 	const node = renderPendingIndicator();
 	node.classList.add("live-tail");
 	node.querySelector(".run-steps")?.remove();
-	const runningTool = [...state.ledger].reverse().find((entry) => entry.kind === "tool" && entry.status === "running");
+	const runningTool = findLastRunningTool(state.ledger);
 	const label = node.querySelector(".thinking-label");
 	if (label && !runningTool) label.textContent = "Working";
 	queueMicrotask(paintLiveActivity);
@@ -816,8 +850,13 @@ function ensureRunStart() {
 
 const liveToolFrom = new Map();
 
-function toolsIn(from, to) {
-	return state.ledger.slice(from, to).filter((entry) => entry.kind === "tool");
+function toolsIn(from, to = state.ledger.length) {
+	const out = [];
+	for (let i = from; i < to; i++) {
+		const entry = state.ledger[i];
+		if (entry.kind === "tool") out.push(entry);
+	}
+	return out;
 }
 
 function liveToolEntries() {
@@ -997,87 +1036,298 @@ function stepDetail(entry) {
 	return box;
 }
 
+function reconcileChildren(parent, desired) {
+	const cur = parent.children;
+	if (cur.length === desired.length) {
+		let same = true;
+		for (let i = 0; i < desired.length; i++) {
+			if (cur[i] !== desired[i]) { same = false; break; }
+		}
+		if (same) return;
+	}
+	if (cur.length + 1 === desired.length) {
+		let prefixSame = true;
+		for (let i = 0; i < cur.length; i++) {
+			if (cur[i] !== desired[i]) { prefixSame = false; break; }
+		}
+		if (prefixSame) {
+			parent.append(desired[desired.length - 1]);
+			return;
+		}
+	}
+	const frag = document.createDocumentFragment();
+	for (const child of desired) frag.append(child);
+	parent.replaceChildren(frag);
+}
+
+// Reconcile `.run-steps` in-place keyed by `${activeThreadId}:${entry.id}` so
+// tool updates only create/patch the changed step while preserving openSteps
+// and signatureShellGroups <details> state.
+function createStepRecord(entry, stepKey, baseKey) {
+	const li = document.createElement("li");
+	const row = document.createElement("button");
+	row.type = "button";
+	row.className = "run-step-row";
+	const icon = stepIconNode(entry.name);
+	const text = document.createElement("span");
+	text.className = "run-step-text";
+	row.append(icon, text);
+	li.append(row);
+	const rec = {
+		li,
+		row,
+		icon,
+		text,
+		entry: null,
+		isWaiting: null,
+		streak: -1,
+		faceEl: null,
+		showDiff: false,
+		snapshot: undefined,
+		diffKey: baseKey,
+		stepKey,
+		setOpen: null,
+	};
+	const setOpen = (open) => {
+		li.classList.toggle("open", open);
+		findDirectChildByClass(li, "run-step-detail")?.remove();
+		if (open) li.append(stepDetail(rec.entry));
+	};
+	row.addEventListener("click", () => {
+		const open = !li.classList.contains("open");
+		if (open) openSteps.add(stepKey);
+		else openSteps.delete(stepKey);
+		setOpen(open);
+	});
+	rec.setOpen = setOpen;
+	return rec;
+}
+
+function patchStepRecord(rec, entry, isWaiting, streak, showDiff, snapshot) {
+	const entryChanged = rec.entry !== entry;
+	if (entryChanged || rec.isWaiting !== isWaiting) {
+		const stepState = postHookFlagged(entry) ? " warn" : isDeniedResult(entry.result) ? " denied" : entry.isError ? " error" : "";
+		const isOpen = openSteps.has(rec.stepKey);
+		rec.li.className = `run-step${entry.status === "running" ? " running" : ""}${stepState}${isOpen ? " open" : ""}`;
+		if (isWaiting) {
+			const target = toolTarget(entry.name, entry.input);
+			rec.text.textContent = target ? `Waiting for approval: ${target}` : "Waiting for approval";
+		} else {
+			rec.text.textContent = stepSentence(entry);
+		}
+		if (rec.entry && rec.entry.name !== entry.name) {
+			const nextIcon = stepIconNode(entry.name);
+			rec.icon.replaceWith(nextIcon);
+			rec.icon = nextIcon;
+		}
+		rec.entry = entry;
+		rec.isWaiting = isWaiting;
+		if (isOpen && (entryChanged || !findDirectChildByClass(rec.li, "run-step-detail"))) {
+			rec.setOpen(true);
+		}
+	}
+
+	if (rec.streak !== streak) {
+		rec.faceEl?.remove();
+		rec.faceEl = null;
+		if (streak > 0) {
+			const face = createOrb({ size: 20, color: NAKATA_ORB_COLOR, expression: streak >= 2 ? "angry" : "surprised", blink: false });
+			face.el.classList.add("step-face");
+			rec.row.append(face.el);
+			rec.faceEl = face.el;
+		}
+		rec.streak = streak;
+	}
+
+	if (rec.showDiff !== showDiff || (showDiff && (entryChanged || rec.snapshot !== snapshot))) {
+		findDirectChildByClass(rec.li, "diff-card")?.remove();
+		if (showDiff) {
+			const card = diffCard(entry, rec.diffKey);
+			if (card) {
+				const detailEl = findDirectChildByClass(rec.li, "run-step-detail");
+				if (detailEl) rec.li.insertBefore(card, detailEl);
+				else rec.li.append(card);
+			}
+		}
+		rec.showDiff = showDiff;
+		rec.snapshot = snapshot;
+	}
+}
+
+function syncRunSteps(stepsEl, entries) {
+	const stepByKey = (stepsEl._stepByKey ??= new Map());
+	const groupByFirstKey = (stepsEl._groupByFirstKey ??= new Map());
+	const awaiting = awaitingApprovalNow();
+	const isSignature = document.documentElement.classList.contains("ui-signature");
+
+	// O(1) incremental fast-path for Current mode when entries only appended 1 or settled in-place
+	const prevEntries = stepsEl._prevEntries;
+	const prevRecs = stepsEl._prevRecs;
+	const prevThread = stepsEl._prevThread;
+	if (!isSignature && !awaiting && prevEntries && prevRecs && prevThread === activeThreadId) {
+		const n = entries.length;
+		const pn = prevEntries.length;
+		if (n === pn && n > 0) {
+			let firstDiff = -1;
+			let multiDiff = false;
+			for (let i = n - 1; i >= 0; i--) {
+				if (entries[i] !== prevEntries[i]) {
+					if (firstDiff !== -1) { multiDiff = true; break; }
+					firstDiff = i;
+				}
+			}
+			if (!multiDiff) {
+				if (firstDiff !== -1) {
+					const entry = entries[firstDiff];
+					const rec = prevRecs[firstDiff];
+					const prevFailed = firstDiff > 0 ? failedStep(entries[firstDiff - 1]) : false;
+					const showFace = failedStep(entry) && entry.status !== "running";
+					const streak = showFace ? (prevFailed ? 2 : 1) : 0;
+					const showDiff = isEditTool(entry.name) && editLanded(entry);
+					const snapshot = showDiff ? editSnapshots.get(rec.diffKey) : undefined;
+					patchStepRecord(rec, entry, false, streak, showDiff, snapshot);
+					if (firstDiff + 1 < n) {
+						const nextEntry = entries[firstDiff + 1];
+						const nextRec = prevRecs[firstDiff + 1];
+						const nextShowFace = failedStep(nextEntry) && nextEntry.status !== "running";
+						const nextStreak = nextShowFace ? (failedStep(entry) ? 2 : 1) : 0;
+						if (nextRec.streak !== nextStreak) {
+							patchStepRecord(nextRec, nextEntry, false, nextStreak, nextRec.showDiff, nextRec.snapshot);
+						}
+					}
+					prevEntries[firstDiff] = entry;
+				}
+				return;
+			}
+		} else if (n === pn + 1 && pn > 0 && entries[0] === prevEntries[0] && entries[pn - 1] === prevEntries[pn - 1]) {
+			let prefixOk = true;
+			for (let i = pn - 2; i > 0; i--) {
+				if (entries[i] !== prevEntries[i]) { prefixOk = false; break; }
+			}
+			if (prefixOk) {
+				const entry = entries[pn];
+				const baseKey = `${activeThreadId}:${entry.id ?? `idx-${pn}`}`;
+				let stepKey = baseKey;
+				if (stepByKey.has(stepKey)) {
+					let d = 1;
+					while (stepByKey.has(`${baseKey}#${d}`)) d++;
+					stepKey = `${baseKey}#${d}`;
+				}
+				const prevFailed = failedStep(entries[pn - 1]);
+				const showFace = failedStep(entry) && entry.status !== "running";
+				const streak = showFace ? (prevFailed ? 2 : 1) : 0;
+				const showDiff = isEditTool(entry.name) && editLanded(entry);
+				const snapshot = showDiff ? editSnapshots.get(baseKey) : undefined;
+				const rec = createStepRecord(entry, stepKey, baseKey);
+				patchStepRecord(rec, entry, false, streak, showDiff, snapshot);
+				stepByKey.set(stepKey, rec);
+				stepsEl.append(rec.li);
+				prevEntries.push(entry);
+				prevRecs.push(rec);
+				return;
+			}
+		}
+	}
+
+	const seenKeys = new Set();
+	const dupCounts = new Map();
+	const stepKeys = [];
+	const desiredLis = [];
+	const nextRecs = [];
+	let prevToolFailed = false;
+
+	for (let idx = 0; idx < entries.length; idx++) {
+		const entry = entries[idx];
+		const baseKey = `${activeThreadId}:${entry.id ?? `idx-${idx}`}`;
+		const dup = dupCounts.get(baseKey) ?? 0;
+		dupCounts.set(baseKey, dup + 1);
+		const stepKey = dup === 0 ? baseKey : `${baseKey}#${dup}`;
+		seenKeys.add(stepKey);
+		stepKeys.push(stepKey);
+
+		const showFace = failedStep(entry) && entry.status !== "running";
+		const streak = showFace ? (prevToolFailed ? 2 : 1) : 0;
+		if (entry.kind === "tool") prevToolFailed = failedStep(entry);
+		const isWaiting = entry.status === "running" && awaiting;
+		const showDiff = isEditTool(entry.name) && editLanded(entry);
+		const snapshot = showDiff ? editSnapshots.get(baseKey) : undefined;
+
+		let rec = stepByKey.get(stepKey);
+		if (!rec) {
+			rec = createStepRecord(entry, stepKey, baseKey);
+			stepByKey.set(stepKey, rec);
+		}
+		patchStepRecord(rec, entry, isWaiting, streak, showDiff, snapshot);
+		nextRecs.push(rec);
+		desiredLis.push(rec.li);
+	}
+
+	for (const k of stepByKey.keys()) {
+		if (!seenKeys.has(k)) stepByKey.delete(k);
+	}
+
+	stepsEl._prevEntries = entries.slice();
+	stepsEl._prevRecs = nextRecs;
+	stepsEl._prevThread = activeThreadId;
+
+	if (!isSignature) {
+		groupByFirstKey.clear();
+		reconcileChildren(stepsEl, desiredLis);
+		return;
+	}
+
+	// Signature makes completed command bursts one quiet, expandable event.
+	// Original Current mode retains its per-tool rendering.
+	const groups = signatureShellGroups(entries);
+	const expectedTop = [];
+	const usedGroupKeys = new Set();
+	let gIdx = 0;
+	for (let i = 0; i < entries.length;) {
+		if (gIdx < groups.length && i === groups[gIdx].start) {
+			const { start, end } = groups[gIdx++];
+			const groupKey = stepKeys[start];
+			usedGroupKeys.add(groupKey);
+			let gRec = groupByFirstKey.get(groupKey);
+			const count = end - start;
+			if (!gRec) {
+				const group = document.createElement("li");
+				group.className = "run-step-command-group";
+				const detail = document.createElement("details");
+				detail.className = "run-command-details";
+				const summary = document.createElement("summary");
+				const nested = document.createElement("ol");
+				nested.className = "run-command-items";
+				detail.append(summary, nested);
+				group.append(detail);
+				gRec = { group, summary, nested, count: -1 };
+				groupByFirstKey.set(groupKey, gRec);
+			}
+			if (gRec.count !== count) {
+				gRec.summary.textContent = i18n("Commands · {n} completed", { n: count });
+				gRec.summary.setAttribute("aria-label", `Expand ${count} completed shell commands`);
+				gRec.count = count;
+			}
+			reconcileChildren(gRec.nested, desiredLis.slice(start, end));
+			expectedTop.push(gRec.group);
+			i = end;
+		} else {
+			expectedTop.push(desiredLis[i]);
+			i++;
+		}
+	}
+	for (const k of groupByFirstKey.keys()) {
+		if (!usedGroupKeys.has(k)) groupByFirstKey.delete(k);
+	}
+	reconcileChildren(stepsEl, expectedTop);
+}
+
 // One step per tool, joined by a thin vertical line; a click opens the real
 // call and its output. Null with no tools.
 function buildRunSteps(entries = liveToolEntries()) {
 	if (!entries.length) return null;
 	const steps = document.createElement("ol");
 	steps.className = "run-steps";
-	for (const entry of entries) {
-		const key = `${activeThreadId}:${entry.id}`;
-		const li = document.createElement("li");
-		// A post-hook complaint is a warning about a change that DID land.
-		// A denied call is the user's decision, not a failure: muted, not red.
-		const stepState = postHookFlagged(entry) ? " warn" : isDeniedResult(entry.result) ? " denied" : entry.isError ? " error" : "";
-		li.className = `run-step${entry.status === "running" ? " running" : ""}${stepState}`;
-		const row = document.createElement("button");
-		row.type = "button";
-		row.className = "run-step-row";
-		const text = document.createElement("span");
-		text.className = "run-step-text";
-		text.textContent = stepSentence(entry);
-		// The running step is the one the open permission card is about.
-		if (entry.status === "running" && awaitingApprovalNow()) {
-			const target = toolTarget(entry.name, entry.input);
-			text.textContent = target ? `Waiting for approval: ${target}` : "Waiting for approval";
-		}
-		row.append(stepIconNode(entry.name), text);
-		// The mascot reacts right where it went wrong: surprised at a failure,
-		// angry when they pile up back to back.
-		if (failedStep(entry) && entry.status !== "running") {
-			const prev = entries.slice(0, entries.indexOf(entry)).filter((e) => e.kind === "tool");
-			const streak = prev.length && failedStep(prev.at(-1)) ? 2 : 1;
-			const face = createOrb({ size: 20, color: NAKATA_ORB_COLOR, expression: streak >= 2 ? "angry" : "surprised", blink: false });
-			face.el.classList.add("step-face");
-			row.append(face.el);
-		}
-		li.append(row);
-		// Edits show their diff right away, the way a terminal session does.
-		// A PostToolUse hook runs AFTER the edit landed: its "blocked" verdict
-		// marks the result as an error but the file did change, so the diff
-		// still shows (the hook's note is in the step detail).
-		if (isEditTool(entry.name) && editLanded(entry)) {
-			const card = diffCard(entry, key);
-			if (card) li.append(card);
-		}
-		const setOpen = (open) => {
-			li.classList.toggle("open", open);
-			li.querySelector(".run-step-detail")?.remove();
-			if (open) li.append(stepDetail(entry));
-		};
-		if (openSteps.has(key)) setOpen(true);
-		row.addEventListener("click", () => {
-			const open = !li.classList.contains("open");
-			if (open) openSteps.add(key);
-			else openSteps.delete(key);
-			setOpen(open);
-		});
-		steps.append(li);
-	}
-  // Signature makes completed command bursts one quiet, expandable event.
-  // Original Current mode retains its per-tool rendering.
-  if (document.documentElement.classList.contains("ui-signature")) {
-    const original = [...steps.children];
-    for (const { start, end } of signatureShellGroups(entries)) {
-      const first = original[start];
-      if (!first?.parentNode) continue;
-      const group = document.createElement("li");
-      group.className = "run-step-command-group";
-      const detail = document.createElement("details");
-      detail.className = "run-command-details";
-      const summary = document.createElement("summary");
-      summary.textContent = i18n("Commands · {n} completed", { n: end - start });
-      summary.setAttribute("aria-label", `Expand ${end - start} completed shell commands`);
-      const nested = document.createElement("ol");
-      nested.className = "run-command-items";
-      detail.append(summary, nested);
-      group.append(detail);
-      steps.insertBefore(group, first);
-      for (let i = start; i < end; i++) {
-        if (original[i]) nested.append(original[i]);
-      }
-    }
-  }
+	syncRunSteps(steps, entries);
 	return steps;
 }
 
@@ -1157,33 +1407,38 @@ function settleRunChain() {
 // Tool events do not re-render the whole conversation; patch only the chain.
 function refreshRunChain() {
 	// The live tail is a status row, never the chain's host.
-	const pending = messages.querySelector(".message.pending:not(.live-tail)");
-	const tail = messages.querySelector(".message.pending.live-tail");
+	const pending = findDirectMessage("pending", "live-tail");
+	const tail = findDirectMessage("live-tail");
 	// Every live status row (the pending row and the live tail) names what is
 	// running right now; a streamed-args label (dataset.live) is left to
 	// paintLiveActivity below.
-	const runningNow = [...state.ledger].reverse().find((entry) => entry.kind === "tool" && entry.status === "running");
-	for (const row of messages.querySelectorAll(".message.pending")) {
-		const label = row.querySelector(".thinking-label");
+	const runningNow = findLastRunningTool(state.ledger);
+	for (const row of messages.children) {
+		if (!row.classList.contains("message") || !row.classList.contains("pending")) continue;
+		const label = findDirectChildByClass(row, "thinking-label");
 		if (!label || label.dataset.live) continue;
 		const idle = row === tail ? i18n("Working") : i18n("Thinking");
 		label.textContent = runningNow ? liveHeadline(runningNow).replace(/…$/, "") : idle;
 	}
 	if (pending || tail) pendingOrb?.set(runningNow ? exprForTool(runningNow.name) : "thinking");
 	paintLiveActivity();
-	const liveHead = messages.querySelector(".message.run-chain.live .run-head-label");
+	const liveChain = findDirectMessage("run-chain");
+	const liveHeadParent = liveChain?.classList.contains("live") ? findDirectChildByClass(liveChain, "run-head") : null;
+	const liveHead = liveHeadParent ? findDirectChildByClass(liveHeadParent, "run-head-label") : null;
 	if (liveHead) {
-		const running = [...state.ledger].reverse().find((entry) => entry.kind === "tool" && entry.status === "running");
-		liveHead.textContent = liveHeadline(running);
+		liveHead.textContent = liveHeadline(runningNow);
 	}
-	const steps = buildRunSteps();
-	if (!steps) return;
-	const host = pending ?? messages.querySelector(".message.run-chain.live");
+	const entries = liveToolEntries();
+	if (!entries.length) return;
+	const host = pending ?? (liveChain?.classList.contains("live") ? liveChain : null);
 	if (!host) return renderConversation({ keepPosition: true });
 	const follow = isAtBottom();
-	const old = host.querySelector(".run-steps");
-	if (old) old.replaceWith(steps);
-	else host.append(steps);
+	const old = findDirectChildByClass(host, "run-steps");
+	if (old) syncRunSteps(old, entries);
+	else {
+		const steps = buildRunSteps(entries);
+		if (steps) host.append(steps);
+	}
 	if (follow) conversationEl.scrollTop = conversationEl.scrollHeight;
 	updateScrollLatestButton();
 }
@@ -1636,18 +1891,39 @@ document.querySelector("#plan-close")?.addEventListener("click", () => {
 // as items complete. Hidden until the agent has written one.
 // The Plan card can be closed; a changed list brings it back.
 let dismissedPlan = null;
+let lastPlanTodosRef = null;
+let lastPlanDismissed = null;
+let lastPlanLedgerRef = null;
+let cachedPlanCard = null;
+let cachedPlanList = null;
 function renderPlan() {
-	const card = document.querySelector("#plan-card");
-	const list = document.querySelector("#plan-list");
+	if (!cachedPlanCard || !cachedPlanCard.isConnected) cachedPlanCard = document.querySelector("#plan-card");
+	if (!cachedPlanList || !cachedPlanList.isConnected) cachedPlanList = document.querySelector("#plan-list");
+	const card = cachedPlanCard;
+	const list = cachedPlanList;
 	if (!card || !list) return;
-	const entry = [...state.ledger]
-		.reverse()
-		.find((e) => e.kind === "tool" && e.name === "TodoWrite" && Array.isArray(e.input?.todos));
+	if (lastPlanLedgerRef === state.ledger && lastPlanDismissed === dismissedPlan) return;
+	lastPlanLedgerRef = state.ledger;
+	let entry = null;
+	for (let i = state.ledger.length - 1; i >= 0; i--) {
+		const e = state.ledger[i];
+		if (e.kind === "tool" && e.name === "TodoWrite" && Array.isArray(e.input?.todos)) {
+			entry = e;
+			break;
+		}
+	}
+	if (!entry || entry.input.todos.length === 0) {
+		card.hidden = true;
+		if (list.childNodes.length) list.replaceChildren();
+		lastPlanTodosRef = null;
+		lastPlanDismissed = dismissedPlan;
+		return;
+	}
+	if (lastPlanTodosRef === entry.input.todos && lastPlanDismissed === dismissedPlan) return;
+	lastPlanTodosRef = entry.input.todos;
+	lastPlanDismissed = dismissedPlan;
 	list.replaceChildren();
-	card.hidden =
-		!entry ||
-		entry.input.todos.length === 0 ||
-		dismissedPlan === JSON.stringify(entry.input.todos);
+	card.hidden = dismissedPlan === JSON.stringify(entry.input.todos);
 	if (card.hidden) return;
 	for (const todo of entry.input.todos) {
 		const li = document.createElement("li");
@@ -1657,109 +1933,275 @@ function renderPlan() {
 	}
 }
 
+let ledgerRenderedThread = null;
+const ledgerRowsByKey = new Map();
+let ledgerPrevEntries = [];
+let ledgerPrevRows = [];
+let ledgerEmptyShown = false;
+
+function formatFeedDetail(entry) {
+	const parts = [];
+	if (entry.input && Object.keys(entry.input).length) {
+		parts.push(`in  ${JSON.stringify(entry.input, null, 2)}`);
+	}
+	if (typeof entry.result === "string" && entry.result) {
+		parts.push(`out ${entry.result.slice(0, 2000)}`);
+	}
+	return parts.join("\n");
+}
+
+function bindLedgerExpandable(row) {
+	if (row._expandBound) return;
+	row._expandBound = true;
+	const toggleRow = () => {
+		const expanded = !row.classList.contains("expanded");
+		row.classList.toggle("expanded", expanded);
+		row.setAttribute("aria-expanded", String(expanded));
+		const detail = row._detailEl;
+		if (detail) {
+			if (expanded && row._detailDirty) {
+				detail.textContent = formatFeedDetail(row._ledgerEntry);
+				row._detailDirty = false;
+			}
+			detail.hidden = !expanded;
+		}
+	};
+	row.addEventListener("click", toggleRow);
+	row.addEventListener("keydown", (event) => {
+		if (event.key !== "Enter" && event.key !== " ") return;
+		event.preventDefault();
+		toggleRow();
+	});
+}
+
+function patchLedgerToolRow(row, entry) {
+	const activity = activityState(entry.name, entry.input);
+	const wasExpanded = row.classList.contains("expanded");
+	const hasDetail = Boolean(entry.result || (entry.input && Object.keys(entry.input).length));
+	row.className = `feed-tool${entry.status === "running" ? " running" : ""}${entry.isError ? " error" : ""}${hasDetail ? " expandable" : ""}${wasExpanded ? " expanded" : ""}`;
+	row.dataset.toolId = entry.id ?? "";
+	row.dataset.toolName = entry.name ?? "";
+	row.dataset.status = entry.status;
+	row.dataset.activity = activity;
+	row._stateEl.textContent = entry.status === "running" ? "●" : entry.isError ? "✕" : "✓";
+	row._lineEl.textContent = toolLine(entry.name, entry.input);
+	row._summaryEl.textContent = entry.status === "running" ? `${activity}…` : toolResultSummary(entry);
+
+	if (row._prevInput !== entry.input) {
+		const delta = editDelta(entry.input);
+		if (delta && (delta.added || delta.removed)) {
+			if (!row._deltaEl) {
+				row._deltaEl = document.createElement("span");
+				row._deltaEl.className = "feed-delta";
+				if (row._detailEl) row.insertBefore(row._deltaEl, row._detailEl);
+				else row.append(row._deltaEl);
+			}
+			row._deltaEl.textContent = editDelta.format(delta);
+		} else if (row._deltaEl) {
+			row._deltaEl.remove();
+			row._deltaEl = null;
+		}
+		row._prevInput = entry.input;
+	}
+
+	row._ledgerEntry = entry;
+	if (hasDetail) {
+		row.tabIndex = 0;
+		row.setAttribute("role", "button");
+		row.setAttribute("aria-expanded", String(wasExpanded));
+		bindLedgerExpandable(row);
+		if (!row._detailEl) {
+			const detail = document.createElement("pre");
+			detail.className = "feed-detail";
+			detail.hidden = !wasExpanded;
+			row._detailEl = detail;
+			row.append(detail);
+		}
+		if (wasExpanded) {
+			row._detailEl.textContent = formatFeedDetail(entry);
+			row._detailDirty = false;
+		} else {
+			row._detailDirty = true;
+		}
+	} else if (row._detailEl) {
+		row._detailEl.remove();
+		row._detailEl = null;
+		row._detailDirty = false;
+		row.removeAttribute("role");
+		row.removeAttribute("aria-expanded");
+	}
+}
+
+function createLedgerRow(entry) {
+	const row = document.createElement("div");
+	if (entry.kind === "tool") {
+		const stateEl = document.createElement("span");
+		stateEl.className = "feed-state";
+		const line = document.createElement("span");
+		line.className = "feed-line";
+		const summary = document.createElement("span");
+		summary.className = "feed-summary";
+		row.append(stateEl, line, summary);
+		row._stateEl = stateEl;
+		row._lineEl = line;
+		row._summaryEl = summary;
+		row._deltaEl = null;
+		row._detailEl = null;
+		row._detailDirty = false;
+		row._prevInput = undefined;
+		patchLedgerToolRow(row, entry);
+	} else {
+		row.className = "feed-verify";
+		const stateEl = document.createElement("span");
+		stateEl.className = "feed-state";
+		stateEl.textContent = "✓";
+		const line = document.createElement("span");
+		line.className = "feed-line";
+		line.textContent = `Verified · ${entry.verdict}`;
+		const summary = document.createElement("span");
+		summary.className = "feed-summary";
+		summary.textContent = entry.evidence ?? "";
+		row.append(stateEl, line, summary);
+		row._lineEl = line;
+		row._summaryEl = summary;
+		row._ledgerEntry = entry;
+	}
+	return row;
+}
+
 function renderLedger() {
 	renderPlan();
-	ledgerItems.replaceChildren();
 	if (state.ledger.length === 0) {
-		const p = document.createElement("p");
-		p.id = "proof-state";
-		p.textContent =
-			state.status === "idle" ? "Ready for instruction" : "Running";
-		const small = document.createElement("small");
-		small.id = "proof-detail";
-		small.textContent =
-			"Tool calls and verification land here as they happen.";
-		ledgerItems.append(p, small);
+		ledgerRowsByKey.clear();
+		ledgerPrevEntries = [];
+		ledgerPrevRows = [];
+		ledgerRenderedThread = activeThreadId;
+		if (!ledgerEmptyShown) {
+			const p = document.createElement("p");
+			p.id = "proof-state";
+			p.textContent = state.status === "idle" ? "Ready for instruction" : "Running";
+			const small = document.createElement("small");
+			small.id = "proof-detail";
+			small.textContent = "Tool calls and verification land here as they happen.";
+			ledgerItems.replaceChildren(p, small);
+			ledgerEmptyShown = true;
+		} else {
+			const p = ledgerItems.firstChild;
+			if (p) p.textContent = state.status === "idle" ? "Ready for instruction" : "Running";
+		}
 		return;
 	}
-	for (const entry of state.ledger) {
-		const row = document.createElement("div");
-		if (entry.kind === "tool") {
-			// Semantic activity state (Testing / Building / Editing / …) derived
-			// from the tool + command content — the higher-signal label for a live
-			// invocation. data-activity lets CSS style by state without a second
-			// event system.
-			const activity = activityState(entry.name, entry.input);
-			row.className = `feed-tool${entry.status === "running" ? " running" : ""}${entry.isError ? " error" : ""}`;
-			row.dataset.toolId = entry.id ?? "";
-			row.dataset.toolName = entry.name ?? "";
-			row.dataset.status = entry.status;
-			row.dataset.activity = activity;
-			// Pending tools carry a live spinner; settled ones a compact result.
-			const stateEl = document.createElement("span");
-			stateEl.className = "feed-state";
-			stateEl.textContent =
-				entry.status === "running" ? "●" : entry.isError ? "✕" : "✓";
-			const line = document.createElement("span");
-			line.className = "feed-line";
-			line.textContent = toolLine(entry.name, entry.input);
-			const summary = document.createElement("span");
-			summary.className = "feed-summary";
-			// While a tool runs, the summary reads as its live semantic state
-			// ("Testing…"); once settled it becomes the compact result copy.
-			summary.textContent =
-				entry.status === "running"
-					? `${activity}…`
-					: toolResultSummary(entry);
-			row.append(stateEl, line, summary);
-			// Compact +X −Y delta for edits, when the input carries the evidence.
-			const delta = editDelta(entry.input);
-			if (delta && (delta.added || delta.removed)) {
-				const deltaEl = document.createElement("span");
-				deltaEl.className = "feed-delta";
-				deltaEl.textContent = editDelta.format(delta);
-				row.append(deltaEl);
+
+	if (ledgerEmptyShown || ledgerRenderedThread !== activeThreadId) {
+		ledgerItems.replaceChildren();
+		ledgerRowsByKey.clear();
+		ledgerPrevEntries = [];
+		ledgerPrevRows = [];
+		ledgerEmptyShown = false;
+		ledgerRenderedThread = activeThreadId;
+	}
+
+	// O(1) incremental fast-path when state.ledger only appended 1 or settled 1 in-place
+	const n = state.ledger.length;
+	const pn = ledgerPrevEntries.length;
+	if (pn > 0 && n === pn) {
+		let firstDiff = -1;
+		let multiDiff = false;
+		for (let i = n - 1; i >= 0; i--) {
+			if (state.ledger[i] !== ledgerPrevEntries[i]) {
+				if (firstDiff !== -1) { multiDiff = true; break; }
+				firstDiff = i;
 			}
-			// Progressive disclosure: click to expand the raw input/output.
-			if (entry.result || (entry.input && Object.keys(entry.input).length)) {
-				row.classList.add("expandable");
-				// Keyboard access: the row is a button that toggles on Enter/Space.
-				row.tabIndex = 0;
-				row.setAttribute("role", "button");
-				row.setAttribute("aria-expanded", "false");
-				const toggleRow = () => {
-					row.classList.toggle("expanded");
-					const expanded = row.classList.contains("expanded");
-					row.setAttribute("aria-expanded", String(expanded));
-					const detail = row.querySelector(".feed-detail");
-					if (detail) detail.hidden = !expanded;
-				};
-				row.addEventListener("click", toggleRow);
-				row.addEventListener("keydown", (event) => {
-					if (event.key !== "Enter" && event.key !== " ") return;
-					event.preventDefault();
-					toggleRow();
-				});
-				const detail = document.createElement("pre");
-				detail.className = "feed-detail";
-				detail.hidden = true;
-				const parts = [];
-				if (entry.input && Object.keys(entry.input).length) {
-					parts.push(`in  ${JSON.stringify(entry.input, null, 2)}`);
+		}
+		if (!multiDiff) {
+			if (firstDiff !== -1) {
+				const entry = state.ledger[firstDiff];
+				const row = ledgerPrevRows[firstDiff];
+				if (row && (entry.kind === "tool" || entry.kind === "verification")) {
+					if (entry.kind === "tool") patchLedgerToolRow(row, entry);
+					else {
+						row._lineEl.textContent = `Verified · ${entry.verdict}`;
+						row._summaryEl.textContent = entry.evidence ?? "";
+						row._ledgerEntry = entry;
+					}
+					ledgerPrevEntries[firstDiff] = entry;
 				}
-				if (typeof entry.result === "string" && entry.result) {
-					parts.push(`out ${entry.result.slice(0, 2000)}`);
-				}
-				detail.textContent = parts.join("\n");
-				row.append(detail);
 			}
-		} else if (entry.kind === "verification") {
-			row.className = "feed-verify";
-			const stateEl = document.createElement("span");
-			stateEl.className = "feed-state";
-			stateEl.textContent = "✓";
-			const line = document.createElement("span");
-			line.className = "feed-line";
-			line.textContent = `Verified · ${entry.verdict}`;
-			const summary = document.createElement("span");
-			summary.className = "feed-summary";
-			summary.textContent = entry.evidence ?? "";
-			row.append(stateEl, line, summary);
-		} else {
+			return;
+		}
+	} else if (pn > 0 && n === pn + 1 && state.ledger[0] === ledgerPrevEntries[0] && state.ledger[pn - 1] === ledgerPrevEntries[pn - 1]) {
+		let prefixOk = true;
+		for (let i = pn - 2; i > 0; i--) {
+			if (state.ledger[i] !== ledgerPrevEntries[i]) { prefixOk = false; break; }
+		}
+		if (prefixOk) {
+			const entry = state.ledger[pn];
+			if (entry.kind === "tool" || entry.kind === "verification") {
+				const baseKey = entry.kind === "tool" ? (entry.id ? `t:${entry.id}` : `t-idx:${pn}`) : `v:${pn}`;
+				let key = baseKey;
+				if (ledgerRowsByKey.has(key)) {
+					let d = 1;
+					while (ledgerRowsByKey.has(`${baseKey}#${d}`)) d++;
+					key = `${baseKey}#${d}`;
+				}
+				const row = createLedgerRow(entry);
+				ledgerRowsByKey.set(key, row);
+				ledgerItems.append(row);
+				ledgerPrevEntries.push(entry);
+				ledgerPrevRows.push(row);
+			} else {
+				ledgerPrevEntries.push(entry);
+				ledgerPrevRows.push(null);
+			}
+			return;
+		}
+	}
+
+	const desiredRows = [];
+	const nextPrevEntries = [];
+	const nextPrevRows = [];
+	const seenKeys = new Set();
+	const dupCounts = new Map();
+	for (let i = 0; i < state.ledger.length; i++) {
+		const entry = state.ledger[i];
+		if (entry.kind !== "tool" && entry.kind !== "verification") {
+			nextPrevEntries.push(entry);
+			nextPrevRows.push(null);
 			continue;
 		}
-		ledgerItems.append(row);
+		const baseKey = entry.kind === "tool"
+			? (entry.id ? `t:${entry.id}` : `t-idx:${i}`)
+			: `v:${i}`;
+		const dup = dupCounts.get(baseKey) ?? 0;
+		dupCounts.set(baseKey, dup + 1);
+		const key = dup === 0 ? baseKey : `${baseKey}#${dup}`;
+		seenKeys.add(key);
+
+		let row = ledgerRowsByKey.get(key);
+		if (row) {
+			if (row._ledgerEntry !== entry) {
+				if (entry.kind === "tool") patchLedgerToolRow(row, entry);
+				else {
+					row._lineEl.textContent = `Verified · ${entry.verdict}`;
+					row._summaryEl.textContent = entry.evidence ?? "";
+					row._ledgerEntry = entry;
+				}
+			}
+		} else {
+			row = createLedgerRow(entry);
+			ledgerRowsByKey.set(key, row);
+		}
+		desiredRows.push(row);
+		nextPrevEntries.push(entry);
+		nextPrevRows.push(row);
 	}
+
+	for (const k of ledgerRowsByKey.keys()) {
+		if (!seenKeys.has(k)) ledgerRowsByKey.delete(k);
+	}
+	ledgerPrevEntries = nextPrevEntries;
+	ledgerPrevRows = nextPrevRows;
+	reconcileChildren(ledgerItems, desiredRows);
 }
 
 /** Load a binary image file and set it as the card thumbnail's data: src. */
@@ -2492,7 +2934,7 @@ function handleStreamedEvent(event, meta) {
 		});
 	} else {
 		flushPaint();
-		renderTimeline();
+		if (event.type !== "tool_result") renderTimeline();
 		if (event.type === "error") {
 			renderConversation({ keepPosition: true });
 			renderArtifacts();
@@ -2517,10 +2959,10 @@ function handleStreamedEvent(event, meta) {
 		previewCandidates.delete(event.id);
 		if (/^(Write|Edit|MultiEdit)$/.test(event.name ?? "")) void previewAgentFile(target);
 	}
-	if (event.type === "tool_call" || (event.type === "tool_result" && patch.artifacts)) {
+	if (patch.artifacts && (event.type === "tool_call" || event.type === "tool_result")) {
 		renderArtifacts(); // a new artifact card landed
 	}
-	if (event.type === "tool_call" || event.type === "tool_result") {
+	if (event.type === "tool_result" && isEditTool(event.name)) {
 		renderSessionDiff(); // an edit landed: refresh "+N -M lines"
 	}
 	if (event.type === "result") {

@@ -398,3 +398,129 @@ describe("SVG and HTML artifact blocks", () => {
 		expect(fragment).toContain("<p>x</p>");
 	});
 });
+
+describe("createStreamingMarkdown parity, XSS, and incremental scaling", () => {
+	test("complex multi-block document matches renderMarkdown across odd chunk sizes and edge transitions", () => {
+		const doc = [
+			"# Heading 1",
+			"## Heading 2",
+			"Paragraph line 1",
+			"a | b",
+			"not-a-separator",
+			"",
+			"```ts",
+			"const x = 1;",
+			"",
+			"```",
+			"Immediately after fence",
+			"",
+			"```ts",
+			"const y = 2;",
+			"",
+			"",
+			"```",
+			"",
+			"```ts",
+			"```",
+			"",
+			"- [x] Done task",
+			"- [ ] Open task",
+			"- regular item",
+			"1. switched to ordered",
+			"2) second ordered",
+			"",
+			"| Col A | Col B | Col C |",
+			"| :--- | :---: | ---: |",
+			"| **bold** | `code` | 42 |",
+			"| x | y | z |",
+			"Paragraph right after table",
+			"",
+			"> quoted line 1",
+			"> quoted line 2",
+			"---",
+			"",
+			"$$",
+			"\\frac{1}{2}",
+			"$$",
+			"",
+			"```",
+			'<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>',
+			"```",
+			"",
+			'```chart\n{"chartType":"bar","title":"T","xKey":"k","series":[{"dataKey":"v","label":"V"}],"data":[{"k":"A","v":10}]}\n```',
+			"",
+			"```mermaid\nflowchart LR\nA[Start] --> B[End]\n```",
+			"",
+		].join("\n");
+		const expected = shape(renderMarkdown(doc));
+		for (const step of [1, 3, 17, 97]) {
+			const stream = createStreamingMarkdown();
+			for (let i = step; i < doc.length; i += step) stream.update(doc.slice(0, i));
+			stream.update(doc);
+			expect(shape(stream.node)).toEqual(expected);
+		}
+	});
+
+	test("streamed code block copy button copies full final source, not opening chunk", () => {
+		let copied = "";
+		const origNav = globalThis.navigator;
+		globalThis.navigator = { clipboard: { writeText: async (txt) => { copied = txt; } } };
+		try {
+			const stream = createStreamingMarkdown();
+			stream.update("```js\nconst a = 1;");
+			stream.update("```js\nconst a = 1;\nconst b = 2;\n```\n");
+			const btn = findAll(stream.node, (n) => n.className === "md-code-copy")[0];
+			expect(btn).toBeTruthy();
+			btn.onclick();
+			expect(copied).toBe("const a = 1;\nconst b = 2;");
+		} finally {
+			globalThis.navigator = origNav;
+		}
+	});
+
+	test("non-append edit, shrink, or empty reset re-syncs cleanly without stale nodes", () => {
+		const stream = createStreamingMarkdown();
+		stream.update("```ts\nconst a = 1;\nconst b = 2;\n```\n\n- item 1\n- item 2");
+		stream.update("# Replaced\n\nNew content");
+		expect(shape(stream.node)).toEqual(shape(renderMarkdown("# Replaced\n\nNew content")));
+		stream.update("");
+		expect(stream.node.childNodes).toHaveLength(0);
+	});
+
+	test("streaming preserves XSS sanitization (tags stay text, javascript: href stays #)", () => {
+		const xss = "Hello <script>alert(1)</script> and <img src=x onerror=alert(2)> and [bad](javascript:alert(3))\n\n```html\n<script>alert(4)</script><p>ok</p>\n```\n";
+		const stream = createStreamingMarkdown();
+		for (let i = 5; i < xss.length; i += 7) stream.update(xss.slice(0, i));
+		stream.update(xss);
+		expect(shape(stream.node)).toEqual(shape(renderMarkdown(xss)));
+		expect(findAll(stream.node, (n) => n.tagName === "SCRIPT" || n.tagName === "IMG")).toHaveLength(0);
+		const link = findAll(stream.node, (n) => n.className === "md-link")[0];
+		expect(link?.href).toBe("#");
+		expect(isOpenableUrl(link?.dataset.href)).toBe(false);
+		const frame = findAll(stream.node, (n) => n.tagName === "IFRAME")[0];
+		expect(frame?.sandbox).toBe("");
+		expect(frame?.srcdoc).toContain("default-src 'none'");
+	});
+
+	test("large streamed TS fence and list stay O(N) in node allocations and match one-shot", () => {
+		let nodeCount = 0;
+		const origCreate = globalThis.document.createElement;
+		const origText = globalThis.document.createTextNode;
+		globalThis.document.createElement = (tag) => { nodeCount++; return origCreate(tag); };
+		globalThis.document.createTextNode = (t) => { nodeCount++; return origText(t); };
+		try {
+			const line = "const total = items.reduce((a, b) => a + b, 0);\n";
+			const fence = "```ts\n" + line.repeat(400) + "```\n";
+			nodeCount = 0;
+			const stream = createStreamingMarkdown();
+			const step = Math.ceil(fence.length / 200);
+			for (let p = step; p < fence.length; p += step) stream.update(fence.slice(0, p));
+			stream.update(fence);
+			expect(nodeCount).toBeLessThan(60_000);
+			expect(shape(stream.node)).toEqual(shape(renderMarkdown(fence)));
+		} finally {
+			globalThis.document.createElement = origCreate;
+			globalThis.document.createTextNode = origText;
+		}
+	});
+});

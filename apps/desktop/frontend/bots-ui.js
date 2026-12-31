@@ -162,34 +162,61 @@ export function setupBotsUi(deps) {
 	const learnedFromTurn = new Set();
 	const faceTimers = new WeakMap();
 	const toolErrorStreak = new Map();
+	let cachedBotSessionMap = null;
+
+	function invalidateBotSessionMap() {
+		cachedBotSessionMap = null;
+	}
+
+	if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+		window.addEventListener("storage", (event) => {
+			if (!event?.key || event.key === "svelka.prefs.botSessions") {
+				cachedBotSessionMap = null;
+			}
+		});
+	}
 
 	function botSessionMap() {
+		if (cachedBotSessionMap !== null) return cachedBotSessionMap;
 		try {
-			return JSON.parse(prefs.get("botSessions", "{}")) || {};
+			const parsed = JSON.parse(prefs.get("botSessions", "{}"));
+			cachedBotSessionMap = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
 		} catch {
-			return {};
+			cachedBotSessionMap = {};
 		}
+		return cachedBotSessionMap;
+	}
+
+	function writeBotSessionMap(nextMap) {
+		cachedBotSessionMap = nextMap;
+		prefs.set("botSessions", JSON.stringify(nextMap));
 	}
 
 	function rememberBotForThread(threadId) {
 		const bot = threadBots.get(threadId);
 		const sid = getThreads().tabs.find((t) => t.id === threadId)?.sessionId;
 		if (!bot || !sid) return;
-		const map = botSessionMap();
-		map[sid] = bot.name;
-		prefs.set("botSessions", JSON.stringify(map));
+		const next = { ...botSessionMap(), [sid]: bot.name };
+		writeBotSessionMap(next);
 	}
 
 	function forgetBotSession(sessionId) {
-		const map = botSessionMap();
-		delete map[sessionId];
-		prefs.set("botSessions", JSON.stringify(map));
+		const cur = botSessionMap();
+		if (!(sessionId in cur)) return;
+		const next = { ...cur };
+		delete next[sessionId];
+		writeBotSessionMap(next);
 	}
 
 	function forgetBotSessions(name) {
-		const map = botSessionMap();
-		for (const [sid, bot] of Object.entries(map)) if (bot === name) delete map[sid];
-		prefs.set("botSessions", JSON.stringify(map));
+		const cur = botSessionMap();
+		let changed = false;
+		const next = {};
+		for (const [sid, bot] of Object.entries(cur)) {
+			if (bot === name) changed = true;
+			else next[sid] = bot;
+		}
+		if (changed) writeBotSessionMap(next);
 	}
 
 	function botAvatar(bot, size = "", options = {}) {
@@ -1097,6 +1124,7 @@ export function setupBotsUi(deps) {
 		getBotCache: () => botCache,
 		setBotCache: (next) => { botCache = next; },
 		botSessionMap,
+		invalidateBotSessionMap,
 		rememberBotForThread,
 		forgetBotSession,
 		forgetBotSessions,
