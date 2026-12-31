@@ -81,3 +81,67 @@ describe("createStdinKeyRouter", () => {
 		}
 	});
 });
+
+describe("createStdinKeyRouter UTF-8 chunk boundary", () => {
+	test("a multi-byte character split across two reads produces one insert, not bogus meta chords", () => {
+		const actions: CoreAction[] = [];
+		const router = createStdinKeyRouter({
+			setInputFrame: () => {},
+			isBusy: () => false,
+			abortTurn: () => {},
+			markActivity: () => {},
+			handleMouse: () => {},
+			handleVoiceKey: () => false,
+			hasAnyOverlay: () => false,
+			isInputEmpty: () => true,
+			isVimEnabled: () => false,
+			getVimMode: () => "insert",
+			isMenuOpen: () => false,
+			onAction: (a) => actions.push(a),
+			requestRender: () => {},
+			now: () => 1000,
+			escapeFlushMs: 500,
+		});
+		try {
+			const bytes = Buffer.from("ğ", "utf8");
+			router.onData(bytes.subarray(0, 1));
+			router.onData(bytes.subarray(1));
+			expect(actions).toEqual([{ type: "insert", text: "ğ" }]);
+		} finally {
+			router.dispose();
+		}
+	});
+});
+
+describe("createStdinKeyRouter UTF-8 tail across an ESC flush", () => {
+	test("an escape-timeout flush does not discard a pending partial UTF-8 tail", () => {
+		const actions: CoreAction[] = [];
+		const router = createStdinKeyRouter({
+			setInputFrame: () => {},
+			isBusy: () => false,
+			abortTurn: () => {},
+			markActivity: () => {},
+			handleMouse: () => {},
+			handleVoiceKey: () => false,
+			hasAnyOverlay: () => false,
+			isInputEmpty: () => true,
+			isVimEnabled: () => false,
+			getVimMode: () => "insert",
+			isMenuOpen: () => false,
+			onAction: (a) => actions.push(a),
+			requestRender: () => {},
+			now: () => 1000,
+			escapeFlushMs: 500,
+		});
+		try {
+			const bytes = Buffer.from("ğ", "utf8");
+			router.onData(bytes.subarray(0, 1));
+			router.flushIncomplete();
+			expect(actions.filter((a) => a.type === "insert")).toEqual([]);
+			router.onData(bytes.subarray(1));
+			expect(actions).toEqual([{ type: "insert", text: "ğ" }]);
+		} finally {
+			router.dispose();
+		}
+	});
+});
