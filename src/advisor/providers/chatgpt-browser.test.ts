@@ -6,6 +6,7 @@
 // parsing from a captured transcript.
 
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { buildTriggerMessage } from "../protocol.ts";
 import type { AdvisorCheckpoint } from "../types.ts";
 import { parseVerdict, VERDICT_CLOSE, VERDICT_OPEN } from "../verdict-schema.ts";
@@ -87,5 +88,59 @@ describe("isolation: the driver holds all DOM knowledge", () => {
 	test("driver script contains the selectors; provider module does not", () => {
 		expect(CHATGPT_DRIVER_SCRIPT).toContain("prompt-textarea");
 		expect(CHATGPT_DRIVER_SCRIPT).toContain("data-message-author-role");
+	});
+});
+
+
+// A stub child whose stdout emits a driver result JSON split mid-character.
+function fakeSplitSpawn(replyText: string) {
+	return ((_bin: string, _args: string[]) => {
+		const child = new EventEmitter() as EventEmitter & {
+			stdin: { write: () => void; end: () => void };
+			stdout: EventEmitter;
+			stderr: EventEmitter;
+			kill: () => void;
+		};
+		child.stdin = { write: () => {}, end: () => {} };
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		child.kill = () => {};
+		setTimeout(() => {
+			const payload = Buffer.from(`${JSON.stringify({ ok: true, replyText })}\n`, "utf8");
+			const idx = payload.indexOf(Buffer.from("ğ", "utf8"));
+			child.stdout.emit("data", payload.subarray(0, idx + 1));
+			child.stdout.emit("data", payload.subarray(idx + 1));
+			child.emit("close", 0);
+		}, 5);
+		return child;
+	}) as never;
+}
+
+describe("ChatGptBrowserAdvisorProvider — stdout UTF-8 decoding", () => {
+	test("keeps a multibyte reply char split across stdout chunks intact", async () => {
+		const { mkdirSync, writeFileSync, mkdtempSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const mods = mkdtempSync(join(tmpdir(), "pw-"));
+		mkdirSync(join(mods, "playwright"), { recursive: true });
+		writeFileSync(join(mods, "playwright", "package.json"), "{}");
+		const reply = [
+			VERDICT_OPEN,
+			JSON.stringify({
+				checkpointId: "cp-m2",
+				verdict: "CONTINUE",
+				confidence: 0.9,
+				summary: "ağb",
+				findings: [],
+			}),
+			VERDICT_CLOSE,
+		].join("\n");
+		const p = new ChatGptBrowserAdvisorProvider({
+			playwrightModules: mods,
+			spawnImpl: fakeSplitSpawn(reply),
+		});
+		const verdict = await p.requestReview(checkpoint);
+		expect(verdict.summary).toBe("ağb");
+		expect(verdict.summary).not.toContain("\uFFFD");
 	});
 });

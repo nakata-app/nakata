@@ -3,9 +3,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { AX_HELPER_PROTOCOL_VERSION, AX_HELPER_SWIFT } from "../advisor/native/ax-helper.swift.ts";
 
-export interface ChatGptProposerOptions { targetName?: string; composerDesc?: string; sendMarkerDesc?: string; timeoutMs?: number; }
+export interface ChatGptProposerOptions { targetName?: string; composerDesc?: string; sendMarkerDesc?: string; timeoutMs?: number; /** Injectable spawn + helper path for tests. */ spawnImpl?: typeof spawn; helperBin?: string; }
 export interface Proposal { architecture: string; mechanism: string; files: string[]; expectedEffects: string[]; risks: string[]; }
 
 /** Validate the proposal contract while tolerating models that emit one item as a string. */
@@ -40,7 +41,7 @@ export async function proposeWithChatGpt(goal: string, options: ChatGptProposerO
     `Correlation: H2P-${randomUUID().slice(0,8)}`,
   ].join("\n\n");
   const req=JSON.stringify({v:AX_HELPER_PROTOCOL_VERSION,op:"prompt",nonce:`H2P-${randomUUID().slice(0,8)}`,message,targetName:options.targetName??"Nakata",composerDesc:options.composerDesc??"Ask ChatGPT",sendMarkerDesc:options.sendMarkerDesc??"Send",genTimeoutMs:Math.max(10000,(options.timeoutMs??180000)-5000),allowDirty:true});
-  const result=await new Promise<string>((resolve,reject)=>{ const c=spawn(helper(),[],{stdio:["pipe","pipe","pipe"]}); let out=""; const t=setTimeout(()=>{try{c.kill("SIGKILL")}catch{};reject(new Error("ChatGPT proposer timeout"))},options.timeoutMs??180000); c.stdout.on("data",d=>out+=d); c.on("error",e=>{clearTimeout(t);reject(e)}); c.on("close",()=>{clearTimeout(t); const line=out.split("\n").find(x=>x.trim().startsWith("{")); if(!line)return reject(new Error("ChatGPT proposer returned no protocol line")); try{const r=JSON.parse(line); if(r.ok!==true) return reject(new Error(`ChatGPT proposer: ${r.stage}: ${r.error}`)); resolve(String(r.reply??""))}catch(e){reject(e)}}); c.stdin.end(req+"\n")});
+  const result=await new Promise<string>((resolve,reject)=>{ const c=(options.spawnImpl ?? spawn)(options.helperBin ?? helper(),[],{stdio:["pipe","pipe","pipe"]}); let out=""; const dec=new StringDecoder("utf8"); const t=setTimeout(()=>{try{c.kill("SIGKILL")}catch{};reject(new Error("ChatGPT proposer timeout"))},options.timeoutMs??180000); c.stdout.on("data",(d: Buffer)=>{out+=dec.write(d)}); c.on("error",e=>{clearTimeout(t);reject(e)}); c.on("close",()=>{clearTimeout(t); out+=dec.end(); const line=out.split("\n").find(x=>x.trim().startsWith("{")); if(!line)return reject(new Error("ChatGPT proposer returned no protocol line")); try{const r=JSON.parse(line); if(r.ok!==true) return reject(new Error(`ChatGPT proposer: ${r.stage}: ${r.error}`)); resolve(String(r.reply??""))}catch(e){reject(e)}}); c.stdin.end(req+"\n")});
   const cleaned=result.replace(/```json|```/g,"").trim();
   // The native helper returns the brace-matched, JSON-validated proposal object.
   // Parse it strictly first; only fall back to brace extraction / separator

@@ -5,6 +5,7 @@
 // never throw (errors come back as a nonzero code + error string).
 
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
 export interface ExecFileOptions {
 	abortSignal?: AbortSignal;
@@ -41,12 +42,19 @@ export function execFileNoThrow(
 		}
 		let stdout = "";
 		let stderr = "";
-		proc.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
-		proc.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
+		// StringDecoder keeps a multi-byte UTF-8 char split across chunks intact.
+		const stdoutDecoder = new StringDecoder("utf8");
+		const stderrDecoder = new StringDecoder("utf8");
+		proc.stdout?.on("data", (d: Buffer) => { stdout += stdoutDecoder.write(d); });
+		proc.stderr?.on("data", (d: Buffer) => { stderr += stderrDecoder.write(d); });
 		proc.on("error", (err: Error) => {
+			stdout += stdoutDecoder.end();
+			stderr += stderrDecoder.end();
 			resolve({ stdout, stderr, code: 1, error: err.message });
 		});
 		proc.on("close", (code: number | null) => {
+			stdout += stdoutDecoder.end();
+			stderr += stderrDecoder.end();
 			resolve({ stdout, stderr, code: code ?? 0 });
 		});
 		if (options.input !== undefined && proc.stdin) {

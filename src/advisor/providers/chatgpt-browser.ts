@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { AdvisorContext } from "../context.ts";
 import { buildEvidencePacket, type EvidencePacketBudget } from "../evidence-packet.ts";
 import { buildTriggerMessage } from "../protocol.ts";
@@ -62,6 +63,8 @@ export interface ChatGptBrowserOptions {
 	evidenceContext?: AdvisorContext;
 	/** Optional byte/token budget override for the evidence packet. */
 	evidenceBudget?: EvidencePacketBudget;
+	/** Injectable spawn for tests (defaults to node:child_process spawn). */
+	spawnImpl?: typeof spawn;
 }
 
 /** Thrown when the browser transport cannot run at all (degrade → failureMode). */
@@ -76,6 +79,7 @@ export class ChatGptBrowserAdvisorProvider implements AdvisorProvider {
 	private readonly cdpEndpoint?: string;
 	private readonly evidenceContext?: AdvisorContext;
 	private readonly evidenceBudget?: EvidencePacketBudget;
+	private readonly spawnImpl: typeof spawn;
 
 	constructor(opts: ChatGptBrowserOptions = {}) {
 		this.profileDir = opts.profileDir ?? DEFAULT_PROFILE_DIR;
@@ -85,6 +89,7 @@ export class ChatGptBrowserAdvisorProvider implements AdvisorProvider {
 		this.cdpEndpoint = opts.cdpEndpoint;
 		this.evidenceContext = opts.evidenceContext;
 		this.evidenceBudget = opts.evidenceBudget;
+		this.spawnImpl = opts.spawnImpl ?? spawn;
 	}
 
 	/** True when Playwright is resolvable — used to degrade gracefully. */
@@ -147,7 +152,7 @@ export class ChatGptBrowserAdvisorProvider implements AdvisorProvider {
 		signal?: AbortSignal,
 	): Promise<ChatGptDriverResult> {
 		return new Promise((resolve, reject) => {
-			const proc = spawn("node", ["-e", CHATGPT_DRIVER_SCRIPT], {
+			const proc = this.spawnImpl("node", ["-e", CHATGPT_DRIVER_SCRIPT], {
 				env: { ...process.env, NODE_PATH: this.pwModules },
 				stdio: ["pipe", "pipe", "pipe"],
 				// Hard cap slightly above the driver's own budget so the child is
@@ -156,8 +161,11 @@ export class ChatGptBrowserAdvisorProvider implements AdvisorProvider {
 			});
 			let stdout = "";
 			let stderr = "";
-			proc.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
-			proc.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+			// StringDecoder keeps a multi-byte UTF-8 char split across chunks intact.
+			const stdoutDecoder = new StringDecoder("utf8");
+			const stderrDecoder = new StringDecoder("utf8");
+			proc.stdout?.on("data", (d: Buffer) => (stdout += stdoutDecoder.write(d)));
+			proc.stderr?.on("data", (d: Buffer) => (stderr += stderrDecoder.write(d)));
 
 			const onAbort = (): void => {
 				proc.kill("SIGTERM");
@@ -167,6 +175,8 @@ export class ChatGptBrowserAdvisorProvider implements AdvisorProvider {
 
 			proc.on("close", () => {
 				cleanup();
+				stdout += stdoutDecoder.end();
+				stderr += stderrDecoder.end();
 				if (signal?.aborted) return reject(new Error("chatgpt-browser: aborted"));
 				const line = stdout.trim().split("\n").filter(Boolean).pop() ?? "";
 				try {
