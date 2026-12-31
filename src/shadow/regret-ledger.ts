@@ -10,6 +10,62 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { RegretEntry, ShadowDomain } from "./types.ts";
 
+const SESSION_ID_RE = /^[A-Za-z0-9_-]+$/;
+const MAX_COUNT_CACHE_ENTRIES = 4096;
+
+interface StatSignature {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+}
+
+interface SessionCountCacheEntry extends StatSignature {
+  count: number;
+}
+
+export interface RegretSessionMeta {
+  sessionId: string;
+  mtimeMs: number;
+  size: number;
+}
+
+interface InternalRegretSessionMeta extends RegretSessionMeta, StatSignature {
+  path: string;
+}
+
+const sessionCountCache = new Map<string, SessionCountCacheEntry>();
+
+function getCachedSessionCount(path: string, sig: StatSignature): number | undefined {
+  const cached = sessionCountCache.get(path);
+  if (!cached) return undefined;
+  if (
+    cached.mtimeMs === sig.mtimeMs &&
+    cached.ctimeMs === sig.ctimeMs &&
+    cached.size === sig.size &&
+    cached.ino === sig.ino
+  ) {
+    return cached.count;
+  }
+  return undefined;
+}
+
+function setCachedSessionCount(path: string, sig: StatSignature, count: number): void {
+  if (sessionCountCache.has(path)) {
+    sessionCountCache.delete(path);
+  } else if (sessionCountCache.size >= MAX_COUNT_CACHE_ENTRIES) {
+    const oldest = sessionCountCache.keys().next().value;
+    if (oldest !== undefined) sessionCountCache.delete(oldest);
+  }
+  sessionCountCache.set(path, {
+    mtimeMs: sig.mtimeMs,
+    ctimeMs: sig.ctimeMs,
+    size: sig.size,
+    ino: sig.ino,
+    count,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
@@ -23,7 +79,7 @@ export function ledgerDir(home: string = homedir()): string {
 export function resolveLedgerPath(sessionId: string, home: string = homedir()): string {
   // Defense-in-depth: sessionId flows in from callers that may not validate it.
   // Reject anything but a plain id token so "../.." can't escape the ledger dir.
-  if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) {
+  if (!SESSION_ID_RE.test(sessionId)) {
     throw new Error(`invalid sessionId: ${JSON.stringify(sessionId)}`);
   }
   return join(ledgerDir(home), `${sessionId}.jsonl`);
@@ -54,6 +110,8 @@ export function appendRegret(entry: RegretEntry, home: string = homedir()): void
       divergencePath: [],
     };
     try { appendFileSync(path, JSON.stringify(fallback) + "\n", "utf8"); } catch { /* best effort */ }
+  } finally {
+    sessionCountCache.delete(path);
   }
 }
 
@@ -82,14 +140,7 @@ export function readRegrets(sessionId: string, home: string = homedir()): Regret
   return entries;
 }
 
-/**
- * List all regret ledger sessions with entry counts and mtime.
- */
-export function listRegretSessions(home: string = homedir()): {
-  sessionId: string;
-  count: number;
-  mtimeMs: number;
-}[] {
+function listRegretSessionMetaInternal(home: string = homedir()): InternalRegretSessionMeta[] {
   const dir = ledgerDir(home);
   let files: string[];
   try {
@@ -97,10 +148,11 @@ export function listRegretSessions(home: string = homedir()): {
   } catch {
     return [];
   }
-  const results: { sessionId: string; count: number; mtimeMs: number }[] = [];
+  const results: InternalRegretSessionMeta[] = [];
   for (const file of files) {
     if (!file.endsWith(".jsonl")) continue;
-    const sessionId = file.replace(/\.jsonl$/, "");
+    const sessionId = file.slice(0, -".jsonl".length);
+    if (!SESSION_ID_RE.test(sessionId)) continue;
     const path = join(dir, file);
     let stat;
     try {
@@ -108,12 +160,61 @@ export function listRegretSessions(home: string = homedir()): {
     } catch {
       continue;
     }
-    // Count only parseable entries. A crash can leave a partial JSONL tail; that
-    // must not inflate /shadow status or history.
-    const count = readRegrets(sessionId, home).length;
-    results.push({ sessionId, count, mtimeMs: stat.mtimeMs });
+    if (!stat.isFile()) continue;
+    results.push({
+      sessionId,
+      path,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      ino: stat.ino,
+    });
   }
   results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results;
+}
+
+/**
+ * List regret ledger session metadata sorted by mtime DESC without reading file bodies.
+ */
+export function listRegretSessionMeta(home: string = homedir()): RegretSessionMeta[] {
+  return listRegretSessionMetaInternal(home).map(({ sessionId, mtimeMs, size }) => ({
+    sessionId,
+    mtimeMs,
+    size,
+  }));
+}
+
+/**
+ * List regret ledger sessions with exact parseable entry counts and mtime.
+ * Uses a stat-validated (mtimeMs, ctimeMs, size, ino) in-memory count cache.
+ */
+export function listRegretSessions(
+  home: string = homedir(),
+  opts?: { limit?: number },
+): {
+  sessionId: string;
+  count: number;
+  mtimeMs: number;
+}[] {
+  const limit =
+    opts?.limit === undefined || !Number.isFinite(opts.limit)
+      ? undefined
+      : Math.max(0, Math.floor(opts.limit));
+  if (limit === 0) return [];
+  const metas = listRegretSessionMetaInternal(home);
+  const selected = limit === undefined ? metas : metas.slice(0, limit);
+  const results: { sessionId: string; count: number; mtimeMs: number }[] = [];
+  for (const meta of selected) {
+    // Count only parseable entries. A crash can leave a partial JSONL tail; that
+    // must not inflate /shadow status or history.
+    let count = getCachedSessionCount(meta.path, meta);
+    if (count === undefined) {
+      count = readRegrets(meta.sessionId, home).length;
+      setCachedSessionCount(meta.path, meta, count);
+    }
+    results.push({ sessionId: meta.sessionId, count, mtimeMs: meta.mtimeMs });
+  }
   return results;
 }
 
@@ -126,11 +227,13 @@ export function queryRegretsByDomain(
   limit: number = 20,
   home: string = homedir(),
 ): RegretEntry[] {
-  const sessions = listRegretSessions(home);
+  if (limit <= 0) return [];
+  const sessions = listRegretSessionMetaInternal(home);
   const entries: RegretEntry[] = [];
-  for (const { sessionId } of sessions) {
+  for (const meta of sessions) {
     if (entries.length >= limit * 2) break; // rough early stop
-    const sessionEntries = readRegrets(sessionId, home);
+    const sessionEntries = readRegrets(meta.sessionId, home);
+    setCachedSessionCount(meta.path, meta, sessionEntries.length);
     for (const e of sessionEntries) {
       if (e.domain === domain) entries.push(e);
     }

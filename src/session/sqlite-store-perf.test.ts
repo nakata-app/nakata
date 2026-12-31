@@ -32,6 +32,8 @@ describe("GEN-007 WAL atomicity and composite query plans", () => {
         const sessionIndexes = db.query("PRAGMA index_list('sessions')").all() as Array<{ name: string }>;
         const messageIndexes = db.query("PRAGMA index_list('messages')").all() as Array<{ name: string }>;
         expect(sessionIndexes.some((row) => row.name === "idx_sessions_cwd_archived")).toBe(true);
+        expect(sessionIndexes.some((row) => row.name === "idx_sessions_cwd_active_recency")).toBe(true);
+        expect(sessionIndexes.some((row) => row.name === "idx_sessions_cwd_recency")).toBe(true);
         expect(messageIndexes.some((row) => row.name === "idx_messages_session_id_id")).toBe(true);
       } finally {
         db.close();
@@ -52,12 +54,23 @@ describe("GEN-007 WAL atomicity and composite query plans", () => {
           (db.query("EXPLAIN QUERY PLAN " + sql).all(...args) as Array<{ detail: string }>)
             .map((row) => row.detail).join("\n");
         const listing = plan(
-          "SELECT id, updated_at FROM sessions WHERE cwd = ? AND archived_at IS NULL ORDER BY COALESCE(closed_at, updated_at) DESC",
+          "SELECT id, updated_at FROM sessions WHERE cwd = ? AND archived_at IS NULL ORDER BY COALESCE(closed_at, updated_at) DESC, created_at DESC LIMIT ?",
           f.cwd,
+          20,
         );
         expect(listing).toContain("SEARCH");
-        expect(listing).toContain("idx_sessions_cwd_archived");
+        expect(listing).toContain("idx_sessions_cwd_active_recency");
         expect(listing).not.toContain("SCAN sessions");
+        expect(listing).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+        const archivedListing = plan(
+          "SELECT id, updated_at FROM sessions WHERE cwd = ? ORDER BY COALESCE(closed_at, updated_at) DESC, created_at DESC LIMIT ?",
+          f.cwd,
+          20,
+        );
+        expect(archivedListing).toContain("SEARCH");
+        expect(archivedListing).toContain("idx_sessions_cwd_recency");
+        expect(archivedListing).not.toContain("SCAN sessions");
+        expect(archivedListing).not.toContain("USE TEMP B-TREE FOR ORDER BY");
         const tail = plan(
           "SELECT * FROM (SELECT m.* FROM messages m INDEXED BY idx_messages_session_id_id JOIN sessions s ON s.id = m.session_id WHERE m.session_id = ? AND s.cwd = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC",
           session.id, f.cwd, 20,

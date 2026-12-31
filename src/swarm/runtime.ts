@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -558,6 +559,7 @@ function launchSwarmRun(
 		communicationMs: 0,
 	};
 	active.set(path, run);
+	invalidateSwarmSummaryCache(path);
 	// Do not allocate one long-lived async loop per logical concurrency slot.
 	// A bounded pump set claims work on demand; acquire() remains the process-wide
 	// admission gate. This keeps 1000-slot configurations from creating 1000
@@ -640,6 +642,7 @@ function launchSwarmRun(
 				}
 			} catch { /* organization learning is advisory */ }
 			queue.close();
+			invalidateSwarmSummaryCache(path);
 			const preserveSummary = finalPreserveNotes.length > 0 ? ` ${finalPreserveNotes.join(" ")}` : "";
 			notify(key, `Swarm ${id}: run stopped. Check completed and failed tasks with SwarmStatus.${preserveSummary}`);
 		});
@@ -807,12 +810,334 @@ export function resumeSwarm(ctx: ToolContext, id: string): string {
 export function swarmStatus(cwd: string, sessionId: string, id: string) {
 	const path = location(cwd, sessionId, id);
 	if (!existsSync(path)) throw new Error("Run not found in this session");
+	const summary = readSwarmRunSummary(id, path);
+	if (summary) return summary;
 	const queue = new SwarmQueue(path);
 	try {
 		const isolation = queue.getMeta("isolation") ?? undefined;
 		const executionCwd = queue.getMeta("execution-cwd") ?? undefined;
 		return summarizeRun(id, path, queue.results(), parseSwarmIntelligencePlan(queue.getMeta("intelligence")), timing(queue), { isolation, executionCwd });
 	} finally { queue.close(); }
+}
+
+export interface ListSwarmRunsOptions {
+	full?: boolean;
+	/** Omit task rows and aggregates; fetch only swarm_meta and GROUP BY status counts. */
+	summaryOnly?: boolean;
+	/** Inspect only a single run ID without scanning sibling .db files. */
+	runId?: string;
+}
+
+const SUMMARY_META_KEYS_SQL =
+	"SELECT key, value FROM swarm_meta WHERE key IN ('intelligence', 'created-at', 'completed-at', 'isolation', 'execution-cwd')";
+const SUMMARY_COUNTS_SQL = "SELECT status, COUNT(*) AS count FROM tasks GROUP BY status";
+const SUMMARY_TASKS_LIMIT_SQL = `SELECT id, title, status,
+	CASE
+		WHEN (title GLOB 'Verify:*' OR title GLOB 'Adversarial verify:*') AND status = 'done' THEN result
+		ELSE SUBSTR(result, 1, 2000)
+	END AS result,
+	error
+FROM tasks
+ORDER BY id
+LIMIT 50`;
+const SUMMARY_TASKS_FULL_SQL = `SELECT id, title, status,
+	CASE
+		WHEN (title GLOB 'Verify:*' OR title GLOB 'Adversarial verify:*') AND status = 'done' THEN result
+		ELSE SUBSTR(result, 1, 2000)
+	END AS result,
+	error
+FROM tasks
+ORDER BY id`;
+const SUMMARY_TASKS_TAIL_SQL = `SELECT id, title, status,
+	CASE
+		WHEN (title GLOB 'Verify:*' OR title GLOB 'Adversarial verify:*') AND status = 'done' THEN result
+		ELSE NULL
+	END AS result
+FROM tasks
+WHERE id > ?
+ORDER BY id`;
+
+function sqliteErrorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function isMissingTableError(error: unknown, table: string): boolean {
+	return sqliteErrorMessage(error).toLowerCase().includes(`no such table: ${table.toLowerCase()}`);
+}
+
+function shouldFallbackToSwarmQueue(error: unknown): boolean {
+	const msg = sqliteErrorMessage(error).toLowerCase();
+	if (msg.includes("no such table: tasks")) return true;
+	if (msg.includes("readonly") || msg.includes("unable to open database")) return true;
+	const code = error && typeof error === "object" ? String((error as { code?: unknown }).code ?? "") : "";
+	return code.startsWith("SQLITE_READONLY") || code === "SQLITE_CANTOPEN";
+}
+
+function readSwarmRunViaQueue(
+	id: string,
+	path: string,
+	opts?: ListSwarmRunsOptions,
+): (ReturnType<typeof summarizeRun> & { tasks: SwarmTaskView[] }) | null {
+	const queue = new SwarmQueue(path);
+	try {
+		const full = queue.results();
+		const summary = summarizeRun(
+			id,
+			path,
+			full,
+			parseSwarmIntelligencePlan(queue.getMeta("intelligence")),
+			timing(queue),
+			{ isolation: queue.getMeta("isolation") ?? undefined, executionCwd: queue.getMeta("execution-cwd") ?? undefined },
+		);
+		return {
+			...summary,
+			tasks: opts?.summaryOnly
+				? []
+				: opts?.full
+					? full.map(t => ({ ...t, result: t.result?.slice(0, 2000) ?? null }))
+					: summary.tasks,
+		};
+	} finally {
+		queue.close();
+	}
+}
+
+interface SwarmFileSignature {
+	mtimeMs: number;
+	ctimeMs: number;
+	size: number;
+	ino: number;
+}
+
+interface SwarmDbSignature {
+	db: SwarmFileSignature;
+	wal: SwarmFileSignature | null;
+}
+
+type SwarmSummaryMode = "summary" | "default" | "full";
+
+interface CachedSwarmRunSnapshot {
+	sig: SwarmDbSignature;
+	isolation?: string;
+	executionCwd?: string;
+	persistedPlan?: SwarmIntelligencePlan;
+	createdAt?: number;
+	completedAt?: number;
+	byStatus: SwarmRunAggregates["byStatus"];
+	total: number;
+	aggregates: SwarmRunAggregates;
+	tasks: SwarmTaskView[];
+	omittedTasks: number;
+}
+
+const MAX_SWARM_SUMMARY_CACHE = 512;
+const swarmSummaryCache = new Map<string, CachedSwarmRunSnapshot>();
+
+function statFileSignature(path: string): SwarmFileSignature | null {
+	try {
+		const s = statSync(path);
+		return { mtimeMs: s.mtimeMs, ctimeMs: s.ctimeMs, size: s.size, ino: s.ino };
+	} catch {
+		return null;
+	}
+}
+
+function sameFileSignature(a: SwarmFileSignature | null, b: SwarmFileSignature | null): boolean {
+	if (a === null || b === null) return a === b;
+	return a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.size === b.size && a.ino === b.ino;
+}
+
+function readDbSignature(path: string): SwarmDbSignature | null {
+	const db = statFileSignature(path);
+	if (!db) return null;
+	const wal = statFileSignature(`${path}-wal`);
+	return { db, wal };
+}
+
+function swarmSummaryMode(opts?: ListSwarmRunsOptions): SwarmSummaryMode {
+	if (opts?.summaryOnly) return "summary";
+	return opts?.full ? "full" : "default";
+}
+
+function invalidateSwarmSummaryCache(path: string): void {
+	swarmSummaryCache.delete(`${path}\0summary`);
+	swarmSummaryCache.delete(`${path}\0default`);
+	swarmSummaryCache.delete(`${path}\0full`);
+}
+
+function setCachedSwarmSnapshot(key: string, entry: CachedSwarmRunSnapshot): void {
+	if (swarmSummaryCache.has(key)) {
+		swarmSummaryCache.delete(key);
+	} else if (swarmSummaryCache.size >= MAX_SWARM_SUMMARY_CACHE) {
+		const oldest = swarmSummaryCache.keys().next().value;
+		if (oldest !== undefined) swarmSummaryCache.delete(oldest);
+	}
+	swarmSummaryCache.set(key, entry);
+}
+
+function materializeSwarmRunSummary(
+	id: string,
+	path: string,
+	snapshot: CachedSwarmRunSnapshot,
+): ReturnType<typeof summarizeRun> & { tasks: SwarmTaskView[] } {
+	const metrics = {
+		peakConcurrency: active.get(path)?.peak ?? finishedPeaks.get(path) ?? 0,
+		concurrencyLimit: swarmConcurrencyLimit(),
+	};
+	const plan = active.get(path)?.plan ?? snapshot.persistedPlan;
+	const end = snapshot.completedAt ?? Date.now();
+	const elapsedSec = snapshot.createdAt ? Math.max(0, Math.round((end - snapshot.createdAt) / 1000)) : 0;
+	const counts = { total: snapshot.total, ...snapshot.byStatus };
+	const status = active.has(path)
+		? "running"
+		: counts.pending > 0 || counts.running > 0
+			? "interrupted"
+			: counts.cancelled > 0
+				? "cancelled"
+				: counts.failed > 0
+					? "failed"
+					: "completed";
+	return {
+		runId: id,
+		...(snapshot.isolation ? { isolation: snapshot.isolation } : {}),
+		...(snapshot.executionCwd ? { cwd: snapshot.executionCwd } : {}),
+		...(plan ? { intelligence: plan } : {}),
+		elapsedSec,
+		aggregates: {
+			verification: { ...snapshot.aggregates.verification },
+			risk: { highRisk: [...snapshot.aggregates.risk.highRisk] },
+			byStatus: { ...snapshot.byStatus },
+		},
+		counts,
+		metrics,
+		omittedTasks: snapshot.omittedTasks,
+		status,
+		tasks: snapshot.tasks.slice(),
+	};
+}
+
+function readSwarmRunSummary(
+	id: string,
+	path: string,
+	opts?: ListSwarmRunsOptions,
+): (ReturnType<typeof summarizeRun> & { tasks: SwarmTaskView[] }) | null {
+	const mode = swarmSummaryMode(opts);
+	const cacheKey = `${path}\0${mode}`;
+	const canCache = !active.has(path);
+	const sig = canCache ? readDbSignature(path) : null;
+	if (sig) {
+		const cached = swarmSummaryCache.get(cacheKey);
+		if (cached && sameFileSignature(cached.sig.db, sig.db) && sameFileSignature(cached.sig.wal, sig.wal)) {
+			return materializeSwarmRunSummary(id, path, cached);
+		}
+	}
+
+	let db: Database;
+	try {
+		db = new Database(path, { readonly: true });
+	} catch (error) {
+		if (shouldFallbackToSwarmQueue(error)) {
+			return readSwarmRunViaQueue(id, path, opts);
+		}
+		return null;
+	}
+	try {
+		db.exec("PRAGMA busy_timeout=1000");
+		const metaMap = new Map<string, string>();
+		try {
+			const metaRows = db.query(SUMMARY_META_KEYS_SQL).all() as Array<{ key: string; value: string }>;
+			for (const row of metaRows) metaMap.set(row.key, row.value);
+		} catch (error) {
+			if (!isMissingTableError(error, "swarm_meta")) throw error;
+		}
+
+		const byStatus = { done: 0, failed: 0, pending: 0, running: 0, cancelled: 0 };
+		let total = 0;
+		const statusRows = db.query(SUMMARY_COUNTS_SQL).all() as Array<{ status: string; count: number }>;
+		for (const row of statusRows) {
+			const count = Number(row.count) || 0;
+			total += count;
+			if (row.status === "done") byStatus.done += count;
+			else if (row.status === "failed") byStatus.failed += count;
+			else if (row.status === "running") byStatus.running += count;
+			else if (row.status === "cancelled") byStatus.cancelled += count;
+			else byStatus.pending += count;
+		}
+
+		const persistedPlan = parseSwarmIntelligencePlan(metaMap.get("intelligence"));
+		const createdAt = parsePositiveEpoch(metaMap.get("created-at"));
+		const completedAt = parsePositiveEpoch(metaMap.get("completed-at"));
+		const isolation = metaMap.get("isolation") ?? undefined;
+		const executionCwd = metaMap.get("execution-cwd") ?? undefined;
+
+		let aggregates: SwarmRunAggregates;
+		let tasks: SwarmTaskView[];
+		let omittedTasks: number;
+
+		if (opts?.summaryOnly) {
+			aggregates = {
+				verification: { verifiers: 0, adversarial: 0, passed: 0, failed: 0, missing: 0 },
+				risk: { highRisk: [] },
+				byStatus,
+			};
+			tasks = [];
+			omittedTasks = total;
+		} else {
+			const primaryRows = db.query(opts?.full ? SUMMARY_TASKS_FULL_SQL : SUMMARY_TASKS_LIMIT_SQL).all() as SwarmTaskView[];
+			let aggregateRows: SwarmTaskView[] = primaryRows;
+			if (!opts?.full && total > primaryRows.length && primaryRows.length > 0) {
+				const lastId = primaryRows[primaryRows.length - 1]!.id;
+				const tailRows = db.query(SUMMARY_TASKS_TAIL_SQL).all(lastId) as Array<{
+					id: number;
+					title: string;
+					status: string;
+					result: string | null;
+				}>;
+				if (tailRows.length > 0) {
+					aggregateRows = [
+						...primaryRows,
+						...tailRows.map((row) => ({ ...row, error: null })),
+					];
+				}
+			}
+
+			aggregates = swarmRunAggregates(aggregateRows);
+			tasks = primaryRows.map((t) => ({
+				...t,
+				result: t.result !== null && t.result.length > 2000 ? t.result.slice(0, 2000) : t.result,
+			}));
+			omittedTasks = opts?.full ? 0 : Math.max(0, total - tasks.length);
+		}
+
+		const snapshot: CachedSwarmRunSnapshot = {
+			sig: sig ?? { db: { mtimeMs: 0, ctimeMs: 0, size: 0, ino: 0 }, wal: null },
+			...(isolation ? { isolation } : {}),
+			...(executionCwd ? { executionCwd } : {}),
+			...(persistedPlan ? { persistedPlan } : {}),
+			...(createdAt !== undefined ? { createdAt } : {}),
+			...(completedAt !== undefined ? { completedAt } : {}),
+			byStatus,
+			total,
+			aggregates,
+			tasks,
+			omittedTasks,
+		};
+		if (sig) {
+			const afterSig = readDbSignature(path);
+			if (afterSig && sameFileSignature(sig.db, afterSig.db) && sameFileSignature(sig.wal, afterSig.wal)) {
+				setCachedSwarmSnapshot(cacheKey, snapshot);
+			}
+		}
+		return materializeSwarmRunSummary(id, path, snapshot);
+	} catch (error) {
+		if (shouldFallbackToSwarmQueue(error)) {
+			db.close();
+			return readSwarmRunViaQueue(id, path, opts);
+		}
+		return null;
+	} finally {
+		try { db.close(); } catch { /* already closed before fallback */ }
+	}
 }
 
 export interface SwarmTaskView { id: number; title: string; status: string; result: string | null; error: string | null }
@@ -895,7 +1220,17 @@ function summarizeRun(
  * inspector. Read-only: opens each run store, summarizes, closes. A store
  * that fails to open (partial write, lock) is skipped, never fatal.
  */
-export function listSwarmRuns(cwd: string, sessionId: string, opts?: { full?: boolean }): Array<ReturnType<typeof summarizeRun> & { tasks: SwarmTaskView[] }> {
+export function listSwarmRuns(cwd: string, sessionId: string, opts?: ListSwarmRunsOptions): Array<ReturnType<typeof summarizeRun> & { tasks: SwarmTaskView[] }> {
+	if (opts?.runId !== undefined) {
+		try {
+			const path = location(cwd, sessionId, opts.runId);
+			if (!existsSync(path)) return [];
+			const run = readSwarmRunSummary(opts.runId, path, opts);
+			return run ? [run] : [];
+		} catch {
+			return [];
+		}
+	}
 	let dir: string;
 	try { dir = owner(cwd, sessionId); } catch { return []; }
 	let files: string[];
@@ -906,31 +1241,22 @@ export function listSwarmRuns(cwd: string, sessionId: string, opts?: { full?: bo
 		const id = f.slice(0, -3);
 		try {
 			const path = location(cwd, sessionId, id);
-			const queue = new SwarmQueue(path);
-			try {
-				const full = queue.results();
-				const summary = summarizeRun(
-					id,
-					path,
-					full,
-					parseSwarmIntelligencePlan(queue.getMeta("intelligence")),
-					timing(queue),
-					{ isolation: queue.getMeta("isolation") ?? undefined, executionCwd: queue.getMeta("execution-cwd") ?? undefined },
-				);
-				runs.push({ ...summary, tasks: opts?.full ? full.map(t => ({ ...t, result: t.result?.slice(0, 2000) ?? null })) : summary.tasks });
-			} finally { queue.close(); }
+			const summary = readSwarmRunSummary(id, path, opts);
+			if (summary) runs.push(summary);
 		} catch { /* skip unreadable store */ }
 	}
 	return runs;
 }
 export async function cancelSwarm(cwd: string, sessionId: string, id: string) {
 	const path = location(cwd, sessionId, id);
+	invalidateSwarmSummaryCache(path);
 	const run = active.get(path);
 	if (run) { run.controller.abort(); await run.finished; }
 	else {
 		if (!existsSync(path)) throw new Error("Run not found in this session");
 		const queue = new SwarmQueue(path); try { queue.cancel(); } finally { queue.close(); }
 	}
+	invalidateSwarmSummaryCache(path);
 	return swarmStatus(cwd, sessionId, id);
 }
 

@@ -68,6 +68,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
 // ensureColumn(). Apply this AFTER that column has been migrated.
 const COMPOSITE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_sessions_cwd_archived ON sessions(cwd, archived_at, updated_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_cwd_active_recency ON sessions(cwd, archived_at, COALESCE(closed_at, updated_at) DESC, created_at DESC) WHERE archived_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_cwd_recency ON sessions(cwd, COALESCE(closed_at, updated_at) DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session_id_id ON messages(session_id, id);
 `;
 
@@ -124,6 +126,36 @@ function makeStatements(db: Database) {
     setClosedAt: db.prepare("UPDATE sessions SET closed_at = ? WHERE id = ? AND cwd = ?"),
     setArchivedAt: db.prepare("UPDATE sessions SET archived_at = ? WHERE id = ? AND cwd = ?"),
     clearArchivedAt: db.prepare("UPDATE sessions SET archived_at = NULL WHERE id = ? AND cwd = ?"),
+    listRecentProjects: db.prepare(
+      `WITH RECURSIVE distinct_cwds(cwd) AS (
+         SELECT (
+           SELECT cwd FROM sessions
+           WHERE archived_at IS NULL
+           ORDER BY cwd ASC
+           LIMIT 1
+         )
+         UNION ALL
+         SELECT (
+           SELECT cwd FROM sessions
+           WHERE archived_at IS NULL AND cwd > distinct_cwds.cwd
+           ORDER BY cwd ASC
+           LIMIT 1
+         )
+         FROM distinct_cwds
+         WHERE distinct_cwds.cwd IS NOT NULL
+       )
+       SELECT d.cwd,
+         (
+           SELECT COALESCE(closed_at, updated_at)
+           FROM sessions
+           WHERE cwd = d.cwd AND archived_at IS NULL
+           ORDER BY COALESCE(closed_at, updated_at) DESC
+           LIMIT 1
+         ) AS last_at
+       FROM distinct_cwds d
+       WHERE d.cwd IS NOT NULL
+       ORDER BY last_at DESC`,
+    ),
     listSessions: new Map<string, ReturnType<Database["prepare"]>>(),
   };
 }
@@ -618,16 +650,9 @@ export function listRecentProjects(
   limit = 5,
   options: { excludeCwd?: string } = {},
 ): Array<{ cwd: string; mtimeMs: number }> {
+  if (limit <= 0) return [];
   const db = getDb(home);
-  const rows = db
-    .prepare(
-      `SELECT cwd, MAX(COALESCE(closed_at, updated_at)) AS last_at
-       FROM sessions
-       WHERE archived_at IS NULL
-       GROUP BY cwd
-       ORDER BY last_at DESC`,
-    )
-    .all() as Array<{ cwd: string; last_at: string }>;
+  const rows = statements(db).listRecentProjects.all() as Array<{ cwd: string; last_at: string }>;
   const out: Array<{ cwd: string; mtimeMs: number }> = [];
   for (const row of rows) {
     if (!row.cwd || isTempProjectPath(row.cwd)) continue;

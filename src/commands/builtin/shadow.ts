@@ -1,9 +1,9 @@
 import type { LocalCommand } from "../types.ts";
 import {
+	listRegretSessionMeta,
 	listRegretSessions,
 	queryRegretsByDomain,
 	readRegrets,
-	totalRegrets,
 } from "../../shadow/regret-ledger.ts";
 import type { RegretEntry, ShadowDomain } from "../../shadow/types.ts";
 
@@ -73,7 +73,8 @@ export const shadowCommand: LocalCommand = {
 			const enabled = settings.enabled !== false;
 			const autoCapture = settings.autoCapture === true;
 			const current = readRegrets(ctx.sessionId).length;
-			const sessions = listRegretSessions().length;
+			const sessions = listRegretSessions();
+			const total = sessions.reduce((sum, s) => sum + s.count, 0);
 			return {
 				content: [
 					"Shadow Decision Intelligence",
@@ -81,7 +82,7 @@ export const shadowCommand: LocalCommand = {
 					`  auto-capture: ${autoCapture ? "on" : "off"}`,
 					`  model:        ${typeof settings.model === "string" ? settings.model : "provider's cheapest tier"}`,
 					`  budget:       ${typeof settings.maxTotalShadows === "number" ? settings.maxTotalShadows : 50} shadows/session`,
-					`  ledger:       ${totalRegrets()} findings across ${sessions} sessions (${current} current)`,
+					`  ledger:       ${total} findings across ${sessions.length} sessions (${current} current)`,
 					"",
 					enabled
 						? "Use the Shadow tool for explicit what-if analysis, or /shadow report to inspect learned edges."
@@ -107,7 +108,7 @@ export const shadowCommand: LocalCommand = {
 			}
 			const entries = domain
 				? queryRegretsByDomain(domain, 100)
-				: listRegretSessions().flatMap(({ sessionId }) =>
+				: listRegretSessionMeta().flatMap(({ sessionId }) =>
 						readRegrets(sessionId),
 					);
 			const killed = entries.filter((entry) => entry.killed).length;
@@ -123,7 +124,7 @@ export const shadowCommand: LocalCommand = {
 		}
 
 		if (action === "history") {
-			const sessions = listRegretSessions().slice(0, 10);
+			const sessions = listRegretSessions(undefined, { limit: 10 });
 			return {
 				content:
 					sessions.length === 0
