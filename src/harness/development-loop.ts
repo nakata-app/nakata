@@ -1,4 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -85,6 +86,8 @@ export const runDevelopmentProcess: ProcessRunner = ({ argv, cwd, signal, env })
 		if (signal.aborted) kill("SIGKILL");
 		clearTimeout(killTimer); clearTimeout(drainTimer);
 		signal.removeEventListener("abort", abort);
+		stdout = (stdout + outDec.end()).slice(-128_000);
+		stderr = (stderr + errDec.end()).slice(-128_000);
 		child.stdout.destroy(); child.stderr.destroy();
 		resolve({ exitCode, stdout, stderr, aborted: signal.aborted });
 	};
@@ -95,8 +98,10 @@ export const runDevelopmentProcess: ProcessRunner = ({ argv, cwd, signal, env })
 		kill("SIGTERM");
 		killTimer = setTimeout(() => { kill("SIGKILL"); drainTimer = setTimeout(() => finish(null), 200); }, 1000);
 	};
-	child.stdout.on("data", chunk => { stdout = (stdout + chunk.toString()).slice(-128_000); });
-	child.stderr.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-128_000); });
+	const outDec = new StringDecoder("utf8");
+	const errDec = new StringDecoder("utf8");
+	child.stdout.on("data", chunk => { stdout = (stdout + outDec.write(chunk)).slice(-128_000); });
+	child.stderr.on("data", chunk => { stderr = (stderr + errDec.write(chunk)).slice(-128_000); });
 	child.on("error", error => { stderr = String(error); finish(null); });
 	child.on("close", code => finish(code));
 	signal.addEventListener("abort", abort, { once: true });

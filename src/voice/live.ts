@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import type { VoiceConfig } from "./config.ts";
 import { resolveVoiceLiveScript } from "./live-script.ts";
 
@@ -23,9 +24,11 @@ export async function startLiveDictation(
 			if (ready && child.exitCode === null) child.kill("SIGUSR1");
 		};
 		stopSignal?.addEventListener("abort", stop, { once: true });
-		child.stdout.on("data", (data: Buffer) => { stdout += data.toString(); });
+		const outDec = new StringDecoder("utf8");
+		const errDec = new StringDecoder("utf8");
+		child.stdout.on("data", (data: Buffer) => { stdout += outDec.write(data); });
 		child.stderr.on("data", (data: Buffer) => {
-			stderr += data.toString();
+			stderr += errDec.write(data);
 			if (!ready && stderr.includes("svelka-live-ready\n")) {
 				ready = true;
 				if (stopSignal?.aborted) stop();
@@ -34,6 +37,8 @@ export async function startLiveDictation(
 		child.on("error", reject);
 		child.on("close", (code) => {
 			stopSignal?.removeEventListener("abort", stop);
+			stdout += outDec.end();
+			stderr += errDec.end();
 			if (cancelSignal?.aborted) {
 				reject(cancelSignal.reason);
 			} else if (code === 0) {

@@ -347,3 +347,15 @@ describe("bounded development loop", () => {
 		}
 	});
 });
+
+describe("runDevelopmentProcess — UTF-8 stdout decoding", () => {
+	test("keeps a multibyte char split across stdout chunks intact", async () => {
+		const ac = new AbortController();
+		const script =
+			'const b=Buffer.from("ağb","utf8");process.stdout.write(b.subarray(0,2));setTimeout(()=>process.stdout.write(b.subarray(2)),40)';
+		const res = await runDevelopmentProcess({ argv: [process.execPath, "-e", script], cwd: tmpdir(), signal: ac.signal });
+		expect(res.exitCode).toBe(0);
+		expect(res.stdout).toBe("ağb");
+		expect(res.stdout).not.toContain("\uFFFD");
+	});
+});
