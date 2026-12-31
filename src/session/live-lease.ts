@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { runtimeHome } from "../profile/runtime.ts";
+import { canonicalSessionCwd } from "./jsonl-store.ts";
 import { isValidSessionId } from "./store.ts";
 
 export interface SessionLiveLease {
@@ -48,8 +49,11 @@ function leasesDir(home: string): string {
 
 function leasePath(cwd: string, sessionId: string, home: string): string {
 	if (!isValidSessionId(sessionId)) throw new Error("invalid session id");
+	// Hash the canonical cwd, matching projectDir's session identity: a symlinked
+	// path alias (/var vs /private/var) of the same workspace must map to one
+	// lease, otherwise two processes silently collide on the same transcript.
 	const key = createHash("sha256")
-		.update(`${resolve(cwd)}\0${sessionId}`)
+		.update(`${canonicalSessionCwd(cwd)}\0${sessionId}`)
 		.digest("hex")
 		.slice(0, 32);
 	return join(leasesDir(home), `${key}.json`);

@@ -1553,6 +1553,9 @@ function scanTranscriptIndexFrom(
 				checkpoints.push(lineStartByte);
 			}
 			count++;
+			// Advance the resume point past this line so an incremental scan after
+			// the newline (or a later append) does not count it a second time.
+			lastCompleteOffset = lineStartByte + remainder.length;
 		}
 	} finally {
 		closeSync(fd);
