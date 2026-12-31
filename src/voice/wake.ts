@@ -13,6 +13,7 @@
 //   - Manual cancel via AbortSignal
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { rmSync } from "node:fs";
 import {
 	canRecord,
@@ -103,11 +104,13 @@ export function startWakeListener(
 		});
 
 		let stderr = "";
+		const errDec = new StringDecoder("utf8");
 		child.stderr?.on("data", (d: Buffer) => {
-			stderr += d.toString();
+			stderr += errDec.write(d);
 		});
 
 		child.on("exit", (code) => {
+			stderr += errDec.end();
 			if (stopped) return;
 			if (code === 0) {
 				// Wake word detected, run the voice loop

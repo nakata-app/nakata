@@ -4,6 +4,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export interface DevServerInfo {
 	url: string;
@@ -19,6 +20,7 @@ export interface DevProfile {
 }
 
 const MAX_PACKAGE_JSON_BYTES = 1024 * 1024;
+const MAX_READY_TAIL_CHARS = 64 * 1024;
 const FORCE_KILL_ESCALATION_MS = 1_500;
 
 const SAFE_ENV_KEYS = [
@@ -292,13 +294,34 @@ export async function startDevServer(
 
 		// Always attach data listeners so a verbose child cannot block on a full
 		// pipe before opening its port. Stop matching once settled while keeping
-		// streams drained cheaply.
-		const onData = (chunk: Buffer): void => {
-			if (resolved || !profile.readyPattern) return;
-			if (profile.readyPattern.test(chunk.toString("utf8"))) finish(true);
+		// streams drained cheaply. Each stream decodes through its own
+		// StringDecoder and matches against a bounded tail so a ready line split
+		// across data chunks (or mid-UTF-8 character) is still recognized.
+		const outDec = new StringDecoder("utf8");
+		const errDec = new StringDecoder("utf8");
+		const readyPattern = profile.readyPattern;
+		const makeOnData = (decoder: StringDecoder): { onData: (chunk: Buffer) => void; flush: () => void } => {
+			let tail = "";
+			const match = (text: string): void => {
+				if (!text || resolved || !readyPattern) return;
+				tail = (tail + text).slice(-MAX_READY_TAIL_CHARS);
+				const code = tail.charCodeAt(0);
+				if (code >= 0xdc00 && code <= 0xdfff) tail = tail.slice(1);
+				if (readyPattern.test(tail)) finish(true);
+			};
+			return {
+				onData: (chunk: Buffer) => match(decoder.write(chunk)),
+				flush: () => match(decoder.end()),
+			};
 		};
-		child.stdout?.on("data", onData);
-		child.stderr?.on("data", onData);
+		const outStream = makeOnData(outDec);
+		const errStream = makeOnData(errDec);
+		child.stdout?.on("data", outStream.onData);
+		child.stderr?.on("data", errStream.onData);
+		child.on("close", () => {
+			outStream.flush();
+			errStream.flush();
+		});
 
 		void waitForPort(profile.port, 28_000, waitController.signal).then(finish);
 	});
