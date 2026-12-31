@@ -28,7 +28,8 @@ import {
 	applyRollingMessageCacheBreakpoints,
 	capAnthropicCacheBreakpoints,
 } from "./anthropic-cache-breakpoints.ts";
-import { readChunkWithIdleTimeout } from "./stream-idle-timeout.ts";
+import { createIdleTimedReader } from "./stream-idle-timeout.ts";
+import { StreamEventCoalescer } from "./openai-stream.ts";
 
 const ANTHROPIC_VERSION = "2023-06-01";
 
@@ -157,15 +158,18 @@ export function toAnthropicMessages(
 
 // ── SSE line buffering ──
 // fetch chunks split mid-line, so accumulate and only hand back complete lines;
-// the trailing partial stays in `buffer` until its rest arrives.
+// the trailing partial stays in `buffer` until its rest arrives. Uses a cursor
+// index instead of repeatedly slicing `buffer.value` to stay O(N) on large chunks.
 function* drainLines(buffer: { value: string }, chunk: string): Generator<string> {
-	buffer.value += chunk;
-	let nl = buffer.value.indexOf("\n");
+	const text = buffer.value ? buffer.value + chunk : chunk;
+	let start = 0;
+	let nl = text.indexOf("\n", start);
 	while (nl !== -1) {
-		yield buffer.value.slice(0, nl);
-		buffer.value = buffer.value.slice(nl + 1);
-		nl = buffer.value.indexOf("\n");
+		yield text.slice(start, nl);
+		start = nl + 1;
+		nl = text.indexOf("\n", start);
 	}
+	buffer.value = start < text.length ? text.slice(start) : "";
 }
 
 interface BlockState {
@@ -420,8 +424,10 @@ export class AnthropicProvider implements LLMProvider {
 			}
 
 			const reader = res.body.getReader();
+			const timedReader = createIdleTimedReader(reader, undefined, request.signal);
 			const decoder = new TextDecoder();
 			const buffer = { value: "" };
+			const coalescer = new StreamEventCoalescer();
 			const blocks = new Map<number, BlockState>();
 			const toolArgumentLimit = maxToolArgumentChars();
 			let lastToolProgressAt = 0;
@@ -432,27 +438,57 @@ export class AnthropicProvider implements LLMProvider {
 			let usageCacheCreate = 0;
 			let uncachedInput: number | undefined;
 			let sawDone = false;
+			let pendingRead: ReturnType<typeof timedReader.read> | null = null;
+			let streamStopped = false;
 
 			try {
-				// Stream lines, then flush at EOF: the decoder may hold a partial
-				// multi-byte sequence and `buffer` a trailing line without "\n"
-				// (e.g. a final message_stop/error frame). Without this flush the
-				// last event and its usage are silently dropped.
-				const lines = (async function* () {
-					while (true) {
-						const { done, value } = await readChunkWithIdleTimeout(reader, undefined, request.signal);
-						if (done) break;
-						yield* drainLines(buffer, decoder.decode(value, { stream: true }));
+				while (!streamStopped) {
+					if (!pendingRead) {
+						pendingRead = timedReader.read();
 					}
-					const tail = decoder.decode();
-					if (tail) buffer.value += tail;
-					if (buffer.value) {
-						const rest = buffer.value.split("\n");
+					let chunkResult: Awaited<typeof pendingRead> | null = null;
+					if (coalescer.hasPending()) {
+						const waitMs = coalescer.flushRemainingWaitMs();
+						if (waitMs <= 0) {
+							const pending = coalescer.takePending();
+							if (pending) yield pending;
+							continue;
+						}
+						let flushTimer: ReturnType<typeof setTimeout> | undefined;
+						try {
+							const raceResult = await Promise.race([
+								pendingRead.then((value) => ({ kind: "chunk" as const, value })),
+								new Promise<{ kind: "flush" }>((resolve) => {
+									flushTimer = setTimeout(() => resolve({ kind: "flush" }), Math.max(1, waitMs));
+								}),
+							]);
+							if (raceResult.kind === "flush") {
+								const pending = coalescer.takePending();
+								if (pending) yield pending;
+								continue;
+							}
+							chunkResult = raceResult.value;
+						} finally {
+							if (flushTimer !== undefined) clearTimeout(flushTimer);
+						}
+					} else {
+						chunkResult = await pendingRead;
+					}
+					pendingRead = null;
+
+					let lineIter: Iterable<string>;
+					if (chunkResult.done) {
+						const tail = decoder.decode();
+						if (tail) buffer.value += tail;
+						if (!buffer.value) break;
+						lineIter = buffer.value.split("\n");
 						buffer.value = "";
-						for (const line of rest) yield line;
+						streamStopped = true;
+					} else {
+						lineIter = drainLines(buffer, decoder.decode(chunkResult.value, { stream: true }));
 					}
-				})();
-				for await (const line of lines) {
+
+					for (const line of lineIter) {
 						const trimmed = line.trim();
 						if (!trimmed.startsWith("data:")) continue;
 						const payload = trimmed.slice(5).trim();
@@ -475,14 +511,6 @@ export class AnthropicProvider implements LLMProvider {
 										};
 									}
 								)?.usage;
-								// Anthropic reports input_tokens EXCLUDING cached blocks. svelka caches
-								// the system prompt + tool definitions (cache_control above), so on a
-								// cache hit input_tokens is only the uncached delta, far below the real
-								// prompt size. The true context occupancy (what compaction gates on via
-								// the `context` field) is input + cache_read + cache_creation; fold them
-								// so `input` means the same full-prompt size that OpenAI's prompt_tokens
-								// already carries. Missing cache fields (non-caching wire like MiniMax)
-								// read 0, so behaviour is unchanged there.
 								const base = typeof u?.input_tokens === "number" ? u.input_tokens : 0;
 								usageCacheRead =
 									typeof u?.cache_read_input_tokens === "number"
@@ -497,9 +525,6 @@ export class AnthropicProvider implements LLMProvider {
 									typeof u?.cache_creation_input_tokens === "number") {
 									uncachedInput = base;
 								}
-								// Cache-guard phase 2: a >5% and >2k drop in cache reads vs the
-								// previous call of this conversation is a confirmed cache break;
-								// logged to the ledger with its cause.
 								checkCacheBreak(
 									cacheGuardKey, usageCacheRead, usageCacheCreate,
 									request.isKeepalive, requestId, usageCacheCreate + (uncachedInput ?? 0),
@@ -513,7 +538,11 @@ export class AnthropicProvider implements LLMProvider {
 									id?: string;
 									name?: string;
 								};
-								if (cb?.type === "tool_use") timing.content();
+								if (cb?.type === "tool_use") {
+									timing.content();
+									const pending = coalescer.takePending();
+									if (pending) yield pending;
+								}
 								blocks.set(idx, {
 									type:
 										cb?.type === "tool_use"
@@ -540,10 +569,14 @@ export class AnthropicProvider implements LLMProvider {
 								};
 								if (delta?.type === "text_delta" && delta.text) {
 									timing.content();
-									yield { type: "text", content: delta.text };
+									for (const outEv of coalescer.queue({ type: "text", content: delta.text })) {
+										yield outEv;
+									}
 								} else if (delta?.type === "thinking_delta" && delta.thinking) {
 									timing.content();
-									yield { type: "thinking", content: delta.thinking };
+									for (const outEv of coalescer.queue({ type: "thinking", content: delta.thinking })) {
+										yield outEv;
+									}
 								} else if (delta?.type === "signature_delta" && delta.signature) {
 									const b = blocks.get(idx);
 									if (b) b.signature = (b.signature ?? "") + delta.signature;
@@ -558,9 +591,6 @@ export class AnthropicProvider implements LLMProvider {
 											);
 										}
 										b.json += fragment;
-										// Throttled args-growth ping (same contract as the
-										// OpenAI path) so a big Edit/Write shows progress
-										// instead of dead air until the block seals.
 										const now = performance.now();
 										if (b.type === "tool_use" && b.json.length > 0 && now - lastToolProgressAt >= 150) {
 											lastToolProgressAt = now;
@@ -577,10 +607,12 @@ export class AnthropicProvider implements LLMProvider {
 								const idx = ev.index as number;
 								const b = blocks.get(idx);
 								if (b && b.type === "thinking" && b.signature) {
-									// Seal signal: engine stores this on the assistant message
-									// so the thinking block round-trips on the next call.
+									const pending = coalescer.takePending();
+									if (pending) yield pending;
 									yield { type: "thinking", thinkingSignature: b.signature };
 								} else if (b && b.type === "tool_use") {
+									const pending = coalescer.takePending();
+									if (pending) yield pending;
 									yield {
 										type: "tool_call",
 										toolCall: finalizeToolCall(b),
@@ -589,16 +621,23 @@ export class AnthropicProvider implements LLMProvider {
 								break;
 							}
 							case "message_delta": {
+								const pending = coalescer.takePending();
+								if (pending) yield pending;
 								const d = ev.delta as { stop_reason?: string };
 								if (d?.stop_reason) stopReason = normalizeStopReason(d.stop_reason);
 								const u = ev.usage as { output_tokens?: number };
 								if (typeof u?.output_tokens === "number") usageOut = u.output_tokens;
 								break;
 							}
-							case "message_stop":
+							case "message_stop": {
+								const pending = coalescer.takePending();
+								if (pending) yield pending;
 								sawDone = true;
 								break;
+							}
 							case "error": {
+								const pending = coalescer.takePending();
+								if (pending) yield pending;
 								const e = ev.error as { message?: string; type?: string };
 								timing.finish(request.signal?.aborted ? "cancelled" : "error");
 								yield {
@@ -610,7 +649,12 @@ export class AnthropicProvider implements LLMProvider {
 							}
 						}
 					}
+				}
+				const trailing = coalescer.takePending();
+				if (trailing) yield trailing;
 			} catch (err: unknown) {
+				const trailing = coalescer.takePending();
+				if (trailing) yield trailing;
 				timing.finish(request.signal?.aborted ? "cancelled" : "error");
 				yield {
 					type: "error",
@@ -619,6 +663,8 @@ export class AnthropicProvider implements LLMProvider {
 				};
 				return;
 			} finally {
+				timedReader.dispose();
+				if (pendingRead) void pendingRead.catch(() => {});
 				// Cancel the body reader so an abandoned generator (consumer breaks early,
 				// or completeSync throws on an SSE error while the socket is still live)
 				// releases the HTTP connection instead of leaking it until GC. Guard the

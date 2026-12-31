@@ -15,13 +15,15 @@ import {
 	createSessionSchedule,
 	setScheduleFireListener,
 } from "./session-scheduler.ts";
+import { warmupScheduleSummaryCache } from "./schedule-summary.ts";
 import { clearWakeup, scheduleWakeup } from "./wakeup-store.ts";
 
-test("badge reflects session schedules and pending loop wakeups, then clears", () => {
+test("badge reflects session schedules and pending loop wakeups, then clears", async () => {
 	setScheduleFireListener(() => {});
 	clearAllSchedules();
 	clearWakeup();
 	invalidatePersistentCronCache();
+	await warmupScheduleSummaryCache();
 
 	// Only persistent crons (if any exist on this host) can show without session state.
 	const cronCount = countPersistentCrons();

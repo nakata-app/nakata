@@ -11,6 +11,7 @@ import { parseIngestReceipt, sanitizeEphemeralLeakage } from "./mnemonics-writeb
 const MAX_USER_CHARS = 2_000;
 const MAX_ASSISTANT_CHARS = 4_000;
 const MAX_FACTS = 3;
+const POST_FACT_CONCURRENCY = 3;
 const MIN_CONFIDENCE = 0.75;
 const DEFAULT_MODEL_TIMEOUT_MS = 30_000;
 const DEFAULT_STORE_TIMEOUT_MS = 5_000;
@@ -594,9 +595,16 @@ export async function writeSemanticFacts(
 		});
 		if (facts.length === 0) return { extracted: 0, stored: 0, failed: false };
 		let stored = 0;
-		for (const fact of facts) {
-			if (await postFact(root, fact, options, fetchImpl)) stored++;
-		}
+		let nextIndex = 0;
+		const workerCount = Math.min(POST_FACT_CONCURRENCY, facts.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (nextIndex < facts.length) {
+					const fact = facts[nextIndex++]!;
+					if (await postFact(root, fact, options, fetchImpl)) stored++;
+				}
+			}),
+		);
 		return { extracted: facts.length, stored, failed: stored !== facts.length };
 	} catch {
 		return { extracted: 0, stored: 0, failed: true };

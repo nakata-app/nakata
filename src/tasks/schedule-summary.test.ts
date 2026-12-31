@@ -7,19 +7,24 @@ import {
 	formatCountdown,
 	formatScheduleCadence,
 	IMMINENT_OS_SCHEDULE_MS,
+	invalidateScheduleSummaryCache,
 	isForegroundSchedule,
 	listAllScheduledItems,
+	listForegroundScheduledItems,
 	nextPlistRunDate,
 	plistEnvString,
 	renderUnifiedScheduleList,
 	type ScheduledItemSnapshot,
 	setActiveLoopSnapshot,
+	warmupScheduleSummaryCache,
 } from "./schedule-summary.ts";
 import {
+	buildScheduleBadge,
 	computeScheduleRefreshIntervalMs,
 	formatScheduleBadge,
 	scheduleRefreshIntervalMs,
 } from "./schedule-badge.ts";
+import { listOneShotsFromFiles } from "./one-shot.ts";
 import {
 	clearAllSchedules,
 	createSessionSchedule,
@@ -204,5 +209,57 @@ describe("schedule-summary timing and plist inspection", () => {
 		expect(computeScheduleRefreshIntervalMs([sessionDistant, distantOsCron], true)).toBe(300);
 		expect(formatScheduleBadge([])).toBeUndefined();
 		expect(computeScheduleRefreshIntervalMs([], false)).toBeNull();
+	});
+
+	test("SWR UI render path stays non-blocking, shares per-frame snapshot, and survives invalidation", async () => {
+		invalidateScheduleSummaryCache();
+		setScheduleFireListener(() => {});
+		createSessionSchedule({ id: "frame-cache", durationSeconds: 180, prompt: "check frame" });
+
+		// Repeated UI calls within one frame share the merged snapshot and stay coherent across mutations.
+		const badge1 = buildScheduleBadge();
+		const fg1 = listForegroundScheduledItems();
+		const interval1 = scheduleRefreshIntervalMs();
+		expect(badge1).toContain("check frame");
+		expect(fg1).toHaveLength(1);
+		expect(interval1).toBe(300);
+
+		// Mutate session schedule -> next call must immediately reflect the change.
+		expect(cancelScheduledItem("session:frame-cache").ok).toBe(true);
+		expect(listForegroundScheduledItems()).toHaveLength(0);
+
+		// Concurrent warmup + invalidation must not resurrect pre-invalidation state.
+		const p = warmupScheduleSummaryCache();
+		invalidateScheduleSummaryCache();
+		await p;
+		expect(listForegroundScheduledItems()).toHaveLength(0);
+	});
+
+	test("listOneShotsFromFiles parses valid plists from a shared listing and skips corrupt files", async () => {
+		const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const dir = mkdtempSync(join(tmpdir(), "oneshot-files-"));
+		try {
+			const label = "com.nakata.oneshot.1800000000-1";
+			writeFileSync(
+				join(dir, `${label}.plist`),
+				`<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>'/bin/nakata' -p 'run check' >> '/tmp/x.log' 2>&1; rm -f '/tmp/x.plist'; launchctl remove '${label}'</string></array><key>StartCalendarInterval</key><dict><key>Month</key><integer>12</integer><key>Day</key><integer>31</integer><key>Hour</key><integer>23</integer><key>Minute</key><integer>59</integer></dict></dict></plist>`,
+			);
+			writeFileSync(join(dir, "com.nakata.oneshot.bad.plist"), "corrupt xml");
+			writeFileSync(join(dir, "com.nakata.cron.other.plist"), "<plist/>");
+			const jobs = listOneShotsFromFiles(
+				[`${label}.plist`, "com.nakata.oneshot.bad.plist", "com.nakata.cron.other.plist", "missing.plist"],
+				dir,
+			);
+			if (process.platform === "darwin") {
+				expect(jobs).toHaveLength(1);
+				expect(jobs[0]?.task).toBe("run check");
+			} else {
+				expect(jobs).toEqual([]);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

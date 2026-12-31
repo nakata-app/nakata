@@ -1,6 +1,6 @@
 // Personal iMessage daemon. Polls the local Messages chat.db for new inbound
 // messages and routes allow-listed senders through GatewayCore.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -50,50 +50,152 @@ const POLL_SQL = `
 	LIMIT 50
 `;
 
+function spawnBounded(
+	command: string,
+	args: string[],
+	maxBuffer: number,
+	timeoutMs: number,
+	errorPrefix: string,
+): Promise<{ stdout: string; stderr: string }> {
+	return new Promise((resolve, reject) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		} catch (err) {
+			reject(err instanceof Error ? err : new Error(errorPrefix));
+			return;
+		}
+		const stdoutChunks: Buffer[] = [];
+		const stderrChunks: Buffer[] = [];
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
+		let settled = false;
+
+		const finishErr = (err: Error): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			reject(err);
+		};
+
+		const timer = setTimeout(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// ignore kill failure if already exited
+			}
+			finishErr(new Error(`${errorPrefix}: timeout`));
+		}, timeoutMs);
+		(timer as unknown as { unref?: () => void }).unref?.();
+
+		child.stdout?.on("data", (chunk: Buffer) => {
+			stdoutBytes += chunk.length;
+			if (stdoutBytes > maxBuffer) {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// ignore
+				}
+				finishErr(new Error(`${errorPrefix}: maxBuffer exceeded`));
+				return;
+			}
+			stdoutChunks.push(chunk);
+		});
+
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderrBytes += chunk.length;
+			if (stderrBytes > maxBuffer) {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// ignore
+				}
+				finishErr(new Error(`${errorPrefix}: stderr maxBuffer exceeded`));
+				return;
+			}
+			stderrChunks.push(chunk);
+		});
+
+		child.once("error", (err) => {
+			finishErr(err instanceof Error ? err : new Error(errorPrefix));
+		});
+
+		child.once("close", (code, signal) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+			const stderr = Buffer.concat(stderrChunks).toString("utf8");
+			if (code !== 0 || signal !== null) {
+				reject(
+					new Error(
+						`${errorPrefix} (${code}): ${stderr.trim() || stdout.trim() || "unknown"}`,
+					),
+				);
+				return;
+			}
+			resolve({ stdout, stderr });
+		});
+	});
+}
+
 async function defaultSend(to: string, text: string): Promise<void> {
 	if (!exactHandle(to) || !boundedText(text)) throw new Error("invalid iMessage payload");
 	const script = `tell application "Messages"\n  send ${JSON.stringify(text)} to buddy ${JSON.stringify(to)}\nend tell`;
-	const res = spawnSync("osascript", ["-e", script], { encoding: "utf8", timeout: 10000, maxBuffer: 65536, killSignal: "SIGKILL" });
-	if (res.error || res.status !== 0) {
-		throw new Error(
-			`osascript send failed (${res.status}): ${res.stderr?.trim() || res.stdout?.trim() || "unknown"}`,
-		);
-	}
+	await spawnBounded("osascript", ["-e", script], 65_536, 10_000, "osascript send failed");
 }
 
-// Run the native read-only SQLite CLI in a bounded child. A busy_timeout
-// alone cannot bound execution of an expensive/corrupt database query.
-function queryReadonlyDb(dbPath: string, sql: string): unknown[] {
- if (!dbPath || !boundedText(dbPath, 4096)) throw new Error("invalid iMessage database path");
- const target = gatewayPath(dbPath);
- if (!lstatSync(target).isFile()) throw new Error("invalid iMessage database file");
- const result = spawnSync("/usr/bin/sqlite3", [
-  "-batch", "-readonly", "-json", "-init", "/dev/null", "-cmd", ".timeout 5000", target, sql,
- ], { encoding: "utf8", timeout: 10000, maxBuffer: 8_000_000, killSignal: "SIGKILL" });
- if (result.error || result.status !== 0) throw new Error("iMessage database query failed");
- const parsed: unknown = result.stdout.trim() ? JSON.parse(result.stdout) : [];
- if (!Array.isArray(parsed) || parsed.length > 50) throw new Error("invalid iMessage database result");
- return parsed;
+// Run the native read-only SQLite CLI in a bounded async child. A busy_timeout
+// alone cannot bound execution of an expensive/corrupt database query, and
+// async spawn keeps the event loop completely unblocked.
+async function queryReadonlyDb(dbPath: string, sql: string): Promise<unknown[]> {
+	if (!dbPath || !boundedText(dbPath, 4096)) throw new Error("invalid iMessage database path");
+	const target = gatewayPath(dbPath);
+	if (!lstatSync(target).isFile()) throw new Error("invalid iMessage database file");
+	let stdout: string;
+	try {
+		const res = await spawnBounded(
+			"/usr/bin/sqlite3",
+			["-batch", "-readonly", "-json", "-init", "/dev/null", "-cmd", ".timeout 5000", target, sql],
+			8_000_000,
+			10_000,
+			"iMessage database query failed",
+		);
+		stdout = res.stdout;
+	} catch {
+		throw new Error("iMessage database query failed");
+	}
+	const parsed: unknown = stdout.trim() ? JSON.parse(stdout) : [];
+	if (!Array.isArray(parsed) || parsed.length > 50) throw new Error("invalid iMessage database result");
+	return parsed;
 }
 
 async function defaultInitialCursor(dbPath: string): Promise<number> {
- const rows = queryReadonlyDb(dbPath, "SELECT MAX(ROWID) AS m FROM message");
- if (rows.length !== 1 || !rows[0] || typeof rows[0] !== "object" || !("m" in rows[0])) throw new Error("invalid iMessage initial result");
- const value = rows[0].m === null ? 0 : rows[0].m;
- if (!nonNegativeInteger(value)) throw new Error("chat.db returned an invalid initial ROWID");
- return value;
+	const rows = await queryReadonlyDb(dbPath, "SELECT MAX(ROWID) AS m FROM message");
+	if (rows.length !== 1 || !rows[0] || typeof rows[0] !== "object" || !("m" in rows[0])) {
+		throw new Error("invalid iMessage initial result");
+	}
+	const value = rows[0].m === null ? 0 : rows[0].m;
+	if (!nonNegativeInteger(value)) throw new Error("chat.db returned an invalid initial ROWID");
+	return value;
 }
 
 async function defaultPoll(dbPath: string, sinceRowid: number): Promise<InboundIMessage[]> {
- if (!nonNegativeInteger(sinceRowid)) throw new Error("invalid iMessage cursor");
- const rows = queryReadonlyDb(dbPath, POLL_SQL.replace("?", String(sinceRowid)));
- return rows.flatMap((raw) => {
-  if (!raw || typeof raw !== "object") return [];
-  const row = raw as Record<string, unknown>;
-  if (!nonNegativeInteger(row.rowid) || typeof row.text !== "string" || typeof row.handle !== "string" ||
-      (row.isFromMe !== 0 && row.isFromMe !== 1)) return [];
-  return [{ rowid: row.rowid, text: row.text, handle: row.handle, isFromMe: row.isFromMe === 1 }];
- });
+	if (!nonNegativeInteger(sinceRowid)) throw new Error("invalid iMessage cursor");
+	const rows = await queryReadonlyDb(dbPath, POLL_SQL.replace("?", String(sinceRowid)));
+	return rows.flatMap((raw) => {
+		if (!raw || typeof raw !== "object") return [];
+		const row = raw as Record<string, unknown>;
+		if (
+			!nonNegativeInteger(row.rowid) ||
+			typeof row.text !== "string" ||
+			typeof row.handle !== "string" ||
+			(row.isFromMe !== 0 && row.isFromMe !== 1)
+		) {
+			return [];
+		}
+		return [{ rowid: row.rowid, text: row.text, handle: row.handle, isFromMe: row.isFromMe === 1 }];
+	});
 }
 
 async function boundedPoll<T>(run: () => Promise<T>): Promise<T> {

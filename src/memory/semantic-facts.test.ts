@@ -440,4 +440,38 @@ describe("semantic fact writeback", () => {
 		});
 		expect(result).toEqual({ extracted: 0, stored: 0, failed: true });
 	});
+
+	it("posts multiple extracted facts concurrently and tracks partial failure accurately", async () => {
+		process.env.NAKATA_MEMORY_SEMANTIC_FACTS = "1";
+		let inFlight = 0;
+		let maxInFlight = 0;
+		let ingestCount = 0;
+		const result = await writeSemanticFacts({
+			provider: fakeProvider(JSON.stringify([
+				{ slot_key: null, entity: "e1", attribute: "attr_a", value: "1", statement: "fact 1", scope: "personal", confidence: 0.9, evidence: ["user"] },
+				{ slot_key: null, entity: "e2", attribute: "attr_b", value: "2", statement: "fact 2", scope: "personal", confidence: 0.9, evidence: ["user"] },
+				{ slot_key: null, entity: "e3", attribute: "attr_c", value: "3", statement: "fact 3", scope: "personal", confidence: 0.9, evidence: ["user"] },
+			])),
+			userText: "Remember three facts for future runs.",
+			assistantText: "Confirmed all three.",
+			cwd: "/repo",
+			sessionId: "s-conc",
+			outcome: "VERIFIED",
+			url: "http://memory",
+			fetchImpl: async (input) => {
+				if (String(input).endsWith("/retrieve")) {
+					return new Response(JSON.stringify({ results: [] }), { status: 200 });
+				}
+				inFlight++;
+				if (inFlight > maxInFlight) maxInFlight = inFlight;
+				const idx = ++ingestCount;
+				await Bun.sleep(20);
+				inFlight--;
+				if (idx === 2) return new Response("fail", { status: 500 });
+				return new Response(JSON.stringify({ ids: [idx] }), { status: 200 });
+			},
+		});
+		expect(maxInFlight).toBeGreaterThanOrEqual(2);
+		expect(result).toEqual({ extracted: 3, stored: 2, failed: true });
+	});
 });
