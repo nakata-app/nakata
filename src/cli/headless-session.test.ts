@@ -78,4 +78,24 @@ describe("resolveSessionStart", () => {
 		).toThrow("exit:2");
 		expect(errors.join("")).toContain("invalid --resume session id");
 	});
+
+	test("--resume without an id errors instead of silently continuing the most recent session", () => {
+		const home = tempHome();
+		const cwd = "/workspace/resume-no-id-demo";
+		const s1 = createSession(cwd, home);
+		appendMessage(s1, { type: "user", content: "first" });
+		const errors: string[] = [];
+		expect(() =>
+			resolveSessionStart(cwd, {
+				args: ["--resume"],
+				env: {},
+				home,
+				writeStderr: (t) => errors.push(t),
+				exit: (code) => {
+					throw new ExitSignal(code);
+				},
+			}),
+		).toThrow("exit:2");
+		expect(errors.join("")).toContain("--resume requires a session id");
+	});
 });

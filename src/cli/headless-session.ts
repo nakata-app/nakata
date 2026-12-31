@@ -88,7 +88,12 @@ export function resolveSessionStart(
 				};
 			}
 			if (next && !next.startsWith("-")) resume = next;
-			else cont = true; // --resume with no id → fall back to most recent.
+			else {
+				// Explicit --resume without an id must not silently fall back to
+				// the most recent session: the operator asked for a specific id.
+				writeStderr("error: --resume requires a session id.\n");
+				exit(2);
+			}
 		}
 	}
 	// SVELKA_AUTO_MODE env var also triggers auto-resume.
