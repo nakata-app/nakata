@@ -209,3 +209,78 @@ describe("SSE EOF flush", () => {
 		expect(events.some((e) => e.type === "done")).toBe(true);
 	});
 });
+
+describe("AnthropicProvider stream coalescing and O(N) drainLines", () => {
+	test("coalesces rapid 1-char text and thinking deltas while flushing on kind switch, tool_call, and done", async () => {
+		const deltas = [
+			{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+			...Array.from({ length: 120 }, () => ({
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "thinking_delta", thinking: "r" },
+			})),
+			{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig-1" } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+			...Array.from({ length: 200 }, () => ({
+				type: "content_block_delta",
+				index: 1,
+				delta: { type: "text_delta", text: "a" },
+			})),
+			{ type: "content_block_stop", index: 1 },
+			{ type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "tc1", name: "Read" } },
+			{ type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '{"path":"a.ts"}' } },
+			{ type: "content_block_stop", index: 2 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 42 } },
+			{ type: "message_stop" },
+		];
+		const { events } = await run("medium", 8192, sse(...deltas));
+		const thinkingText = events.filter((e) => e.type === "thinking" && e.content).map((e) => e.content).join("");
+		const bodyText = events.filter((e) => e.type === "text").map((e) => e.content).join("");
+		expect(thinkingText).toBe("r".repeat(120));
+		expect(bodyText).toBe("a".repeat(200));
+		// Coalesced far fewer than 320 raw delta events, yet first token of each kind emitted immediately.
+		expect(events.filter((e) => e.type === "text").length).toBeLessThanOrEqual(2);
+		expect(events.filter((e) => e.type === "thinking" && e.content).length).toBeLessThanOrEqual(2);
+		// Signature seal arrives right after thinking text and before tool_call.
+		const sigIdx = events.findIndex((e) => e.type === "thinking" && e.thinkingSignature === "sig-1");
+		const toolIdx = events.findIndex((e) => e.type === "tool_call");
+		expect(sigIdx).toBeGreaterThan(-1);
+		expect(toolIdx).toBeGreaterThan(sigIdx);
+		expect(events[toolIdx]?.toolCall).toMatchObject({ id: "tc1", name: "Read", input: { path: "a.ts" } });
+	});
+
+	test("flushes buffered delta after 50ms interval when stream stalls between chunks", async () => {
+		const encoder = new TextEncoder();
+		let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				ctrl = controller;
+			},
+		});
+		globalThis.fetch = (async () => new Response(stream, { status: 200 })) as unknown as typeof fetch;
+		const provider = new AnthropicProvider({
+			type: "anthropic", model: LEGACY_MODEL, apiKey: "test-placeholder-not-real",
+			baseUrl: "https://api.anthropic.com", reasoningEffort: "medium",
+		});
+		const iter = provider.complete({
+			model: LEGACY_MODEL, systemPrompt: "s", messages: [{ type: "user", content: "hi" }], tools: [], maxTokens: 8192,
+		})[Symbol.asyncIterator]();
+
+		// First text token flushes immediately for TTFT; second stays buffered until 50ms flush timer.
+		ctrl.enqueue(encoder.encode(sse(
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "first " } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "buffered" } },
+		)));
+		const first = await iter.next();
+		expect(first.value).toEqual({ type: "text", content: "first " });
+
+		const second = await iter.next();
+		expect(second.value).toEqual({ type: "text", content: "buffered" });
+
+		ctrl.enqueue(encoder.encode(sse({ type: "message_stop" })));
+		ctrl.close();
+		const done = await iter.next();
+		expect(done.value?.type).toBe("done");
+	});
+});

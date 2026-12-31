@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { ensureMnemonicsDaemon } from "./mnemonics-daemon.ts";
+import { ensureMnemonicsDaemon, resetMnemonicsDaemonCacheForTests } from "./mnemonics-daemon.ts";
 import type { FetchLike } from "./mnemonics-turn.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +12,7 @@ const PREV_PATH = process.env.MNEMONICS_PATH;
 let startupHome: string;
 
 beforeEach(() => {
+	resetMnemonicsDaemonCacheForTests();
 	startupHome = mkdtempSync(join(tmpdir(), "mnemonics-startup-"));
 	process.env.MNEMONICS_PATH = join(startupHome, "memory");
 	delete process.env.SVELKA_MNEMONICS_URL;
@@ -295,5 +296,53 @@ describe("implicit daemon URL publication", () => {
 		expect(urlDuringFirstHealth).toBeUndefined();
 		expect(process.env.SVELKA_MNEMONICS_URL).toBe("http://127.0.0.1:7810");
 		expect(result?.started).toBe(true);
+	});
+
+	it("caches positive /health and deduplicates /warmup per running PID/endpoint", async () => {
+		const dir = join(startupHome, ".svelka", "locks");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, "mnemonics-startup-7810.json"),
+			JSON.stringify({ pid: process.pid, dataPath: process.env.MNEMONICS_PATH }),
+		);
+		let healthCalls = 0;
+		let warmupCalls = 0;
+		const fetchImpl: FetchLike = async (input) => {
+			const u = String(input);
+			if (u.endsWith("/health")) healthCalls++;
+			if (u.endsWith("/warmup")) warmupCalls++;
+			return new Response("{}", { status: 200 });
+		};
+		for (let i = 0; i < 10; i++) {
+			const res = await ensureMnemonicsDaemon({
+				startupHome,
+				fetchImpl,
+				findExecutableImpl: () => "/fixture/mnemonics",
+			});
+			expect(res?.ready).toBe(true);
+		}
+		expect(healthCalls).toBe(1);
+		expect(warmupCalls).toBe(1);
+	});
+
+	it("applies negative backoff on hung explicit URL without repeated 200ms stalls", async () => {
+		process.env.SVELKA_MNEMONICS_URL = "http://127.0.0.1:7899";
+		let healthCalls = 0;
+		const fetchImpl: FetchLike = async (_input, init) => {
+			healthCalls++;
+			return new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+			});
+		};
+		const first = await ensureMnemonicsDaemon({ startupHome, fetchImpl });
+		expect(first).toEqual({ url: "http://127.0.0.1:7899", started: false, ready: false });
+		const t0 = performance.now();
+		for (let i = 0; i < 5; i++) {
+			const next = await ensureMnemonicsDaemon({ startupHome, fetchImpl });
+			expect(next).toEqual({ url: "http://127.0.0.1:7899", started: false, ready: false });
+		}
+		const fastMs = performance.now() - t0;
+		expect(healthCalls).toBe(1);
+		expect(fastMs).toBeLessThan(20);
 	});
 });

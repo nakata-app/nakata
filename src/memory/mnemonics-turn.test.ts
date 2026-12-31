@@ -450,4 +450,65 @@ describe("mnemonics circuit breaker backoff", () => {
 			rmSync(repo, { recursive: true, force: true });
 		}
 	});
+
+	it("parallelizes episodic and semantic retrieval and keeps episodic results if semantic fails", async () => {
+		process.env.NAKATA_MEMORY_SEMANTIC_FACTS = "1";
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const fakeFetch: FetchLike = (async (_input, init) => {
+			inFlight++;
+			if (inFlight > maxInFlight) maxInFlight = inFlight;
+			const body = JSON.parse(String(init?.body)) as { ns: string };
+			await Bun.sleep(25);
+			inFlight--;
+			if (body.ns === "facts") {
+				return new Response("boom", { status: 500 });
+			}
+			return new Response(
+				JSON.stringify({
+					results: [{ id: 1, text: "episodic survives semantic failure", meta: { kind: "episode", verified: true } }],
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		}) as FetchLike;
+
+		const res = await retrieveTurnMemory({
+			query: "check concurrent retrieval",
+			cwd: "/repo",
+			fetchImpl: fakeFetch,
+		});
+		expect(maxInFlight).toBe(2);
+		expect(res?.entries[0]?.id).toBe(1);
+	});
+
+	it("invalidates cached graph node labels when a new node is added", async () => {
+		const home = mkdtempSync(join(tmpdir(), "mnemon-turn-graph-cache-"));
+		try {
+			process.env.NAKATA_RUNTIME_HOME = home;
+			delete process.env.PROFILE;
+			rememberGraph(
+				[
+					{ id: "n1", label: "First Node", kind: "component" },
+					{ id: "n2", label: "Second Node", kind: "component" },
+				],
+				[{ from: "n1", to: "n2", relation: "causes", at: 1_700_000_000_000, context: "cache probe" }],
+				{ homeDir: home, namespace: "default" },
+			);
+			const fakeFetch: FetchLike = (async () =>
+				new Response(JSON.stringify({ results: [] }), { status: 200 })) as FetchLike;
+
+			const r1 = await retrieveTurnMemory({ query: "cache probe", cwd: "/repo", fetchImpl: fakeFetch });
+			expect(r1?.promptSection).toContain("First Node causes Second Node");
+
+			rememberGraph(
+				[{ id: "n3", label: "Third Node", kind: "component" }],
+				[{ from: "n1", to: "n3", relation: "mitigates", at: 1_700_000_001_000, context: "fresh update" }],
+				{ homeDir: home, namespace: "default" },
+			);
+			const r2 = await retrieveTurnMemory({ query: "fresh update", cwd: "/repo", fetchImpl: fakeFetch });
+			expect(r2?.promptSection).toContain("First Node mitigates Third Node");
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
 });

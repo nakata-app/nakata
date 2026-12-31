@@ -14,10 +14,45 @@ import { closeSync } from "node:fs";
 
 const DEFAULT_URL = "http://127.0.0.1:7810";
 const HEALTH_TIMEOUT_MS = 200;
+const HEALTH_POSITIVE_TTL_MS = 10_000;
+const HEALTH_NEGATIVE_BASE_MS = 5_000;
+const HEALTH_NEGATIVE_MAX_MS = 30_000;
 const STARTUP_BUDGET_MS = 800;
 const BACKGROUND_READY_BUDGET_MS = 15_000;
 const WARMUP_TIMEOUT_MS = 60_000;
 let implicitPublishedUrl: string | undefined;
+
+interface HealthCacheEntry {
+	healthy: boolean;
+	expiresAt: number;
+	failures: number;
+}
+
+let healthCacheByFetch = new WeakMap<FetchLike, Map<string, HealthCacheEntry>>();
+let warmedByFetch = new WeakMap<FetchLike, Set<string>>();
+
+export function resetMnemonicsDaemonCacheForTests(): void {
+	healthCacheByFetch = new WeakMap();
+	warmedByFetch = new WeakMap();
+}
+
+function getHealthMap(fetchImpl: FetchLike): Map<string, HealthCacheEntry> {
+	let map = healthCacheByFetch.get(fetchImpl);
+	if (!map) {
+		map = new Map();
+		healthCacheByFetch.set(fetchImpl, map);
+	}
+	return map;
+}
+
+function getWarmedSet(fetchImpl: FetchLike): Set<string> {
+	let set = warmedByFetch.get(fetchImpl);
+	if (!set) {
+		set = new Set();
+		warmedByFetch.set(fetchImpl, set);
+	}
+	return set;
+}
 
 export interface MnemonicsDaemonResult {
 	url: string;
@@ -100,6 +135,19 @@ function spawnOnce(
 		child.unref();
 		return true;
 	}, 0);
+}
+
+function readOwnerPid(port: number, home = homedir()): number | null {
+	const state = join(home, ".svelka", "locks", `mnemonics-startup-${port}.json`);
+	try {
+		assertNoSymlinkAncestors(state, "mnemonics startup");
+		const stat = lstatSync(state);
+		if (!stat.isFile() || stat.size > 4096) return null;
+		const owner = JSON.parse(readFileSync(state, "utf8")) as { pid?: number };
+		return Number.isSafeInteger(owner.pid) && owner.pid! > 0 ? owner.pid! : null;
+	} catch {
+		return null;
+	}
 }
 
 function ownsDataPath(port: number, dataPath: string, home = homedir()): boolean {
@@ -195,8 +243,13 @@ async function waitUntilHealthy(
 async function warmup(
 	url: string,
 	fetchImpl: FetchLike,
+	warmupKey: string,
 	signal?: AbortSignal,
 ): Promise<void> {
+	const warmed = getWarmedSet(fetchImpl);
+	if (warmed.has(warmupKey)) return;
+	warmed.add(warmupKey);
+
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), WARMUP_TIMEOUT_MS);
 	const onAbort = (): void => controller.abort(signal?.reason);
@@ -214,6 +267,18 @@ async function warmup(
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onAbort);
 	}
+}
+
+function warmupKeyFor(
+	url: string,
+	explicitUrl: string | undefined,
+	port: number | null,
+	dataPath: string,
+	home?: string,
+): string {
+	if (explicitUrl) return `${url}\0explicit`;
+	const pid = port ? (readOwnerPid(port, home) ?? 0) : 0;
+	return `${url}\0pid:${pid}\0${dataPath}`;
 }
 
 export async function ensureMnemonicsDaemon(
@@ -235,6 +300,11 @@ export async function ensureMnemonicsDaemon(
 	const implicitCommand = explicitUrl
 		? null
 		: (process.env.SVELKA_MNEMONICS_COMMAND?.trim() || lookup("mnemonics"));
+	const port = portFromUrl(url);
+	const cacheKey = `${url}\0${dataPath}\0${options.startupHome ?? ""}\0${explicitUrl ? "explicit" : "implicit"}`;
+	const healthMap = getHealthMap(fetchImpl);
+	const now = Date.now();
+	const cached = healthMap.get(cacheKey);
 
 	// An executable and HTTP 200 do not attest the store behind a shared port.
 	// Never publish an implicit URL until its launch ownership matches our path.
@@ -242,28 +312,76 @@ export async function ensureMnemonicsDaemon(
 		process.env.SVELKA_MNEMONICS_URL = url;
 	}
 
+	if (cached && now < cached.expiresAt) {
+		if (cached.healthy) {
+			if (!explicitUrl && (!port || !ownsDataPath(port, dataPath, options.startupHome))) {
+				healthMap.delete(cacheKey);
+				if (implicitPublishedUrl === url) implicitPublishedUrl = undefined;
+				delete process.env.SVELKA_MNEMONICS_URL;
+				options.log?.("[memory] Mnemonics endpoint has no matching data-path ownership; implicit memory disabled");
+				return { url, started: false, ready: false };
+			}
+			process.env.SVELKA_MNEMONICS_URL = url;
+			if (!explicitUrl) implicitPublishedUrl = url;
+			void warmup(url, fetchImpl, warmupKeyFor(url, explicitUrl, port, dataPath, options.startupHome), options.signal);
+			return { url, started: false, ready: true };
+		}
+		if (explicitUrl) {
+			return { url, started: false, ready: false };
+		}
+		if (!port || !implicitCommand) {
+			delete process.env.SVELKA_MNEMONICS_URL;
+			return null;
+		}
+		return { url, started: false, ready: false };
+	}
+
+	const recordFailure = (): void => {
+		if (options.signal?.aborted) return;
+		const prevFailures = cached && !cached.healthy ? cached.failures : 0;
+		const failures = prevFailures + 1;
+		const backoffMs = Math.min(
+			HEALTH_NEGATIVE_MAX_MS,
+			HEALTH_NEGATIVE_BASE_MS * Math.pow(2, Math.min(failures - 1, 4)),
+		);
+		healthMap.set(cacheKey, {
+			healthy: false,
+			expiresAt: Date.now() + backoffMs,
+			failures,
+		});
+	};
+
+	const recordHealthy = (): void => {
+		healthMap.set(cacheKey, {
+			healthy: true,
+			expiresAt: Date.now() + HEALTH_POSITIVE_TTL_MS,
+			failures: 0,
+		});
+	};
+
 	if (await healthy(url, fetchImpl, options.signal)) {
-		const port = portFromUrl(url);
 		if (!explicitUrl && (!port || !ownsDataPath(port, dataPath, options.startupHome))) {
 			options.log?.("[memory] Mnemonics endpoint has no matching data-path ownership; implicit memory disabled");
 			return { url, started: false, ready: false };
 		}
+		recordHealthy();
 		process.env.SVELKA_MNEMONICS_URL = url;
 		if (!explicitUrl) implicitPublishedUrl = url;
-		void warmup(url, fetchImpl, options.signal);
+		void warmup(url, fetchImpl, warmupKeyFor(url, explicitUrl, port, dataPath, options.startupHome), options.signal);
 		return { url, started: false, ready: true };
 	}
 
 	// An operator-supplied URL is authoritative. Never spawn a local process to
 	// "replace" a remote/unhealthy endpoint.
 	if (explicitUrl) {
+		recordFailure();
 		return { url, started: false, ready: false };
 	}
 
-	const port = portFromUrl(url);
 	const command = implicitCommand;
 	if (!port || !command) {
 		delete process.env.SVELKA_MNEMONICS_URL;
+		recordFailure();
 		options.log?.("[memory] Mnemonics unavailable; per-turn memory disabled");
 		return null;
 	}
@@ -290,6 +408,7 @@ export async function ensureMnemonicsDaemon(
 		), options.startupHome);
 	} catch {
 		stopTail?.();
+		recordFailure();
 		options.log?.("[memory] Mnemonics startup ownership unavailable; no daemon started");
 		return { url, started: false, ready: false };
 	}
@@ -299,6 +418,9 @@ export async function ensureMnemonicsDaemon(
 		stopTail?.();
 		options.log?.("[memory] Mnemonics startup belongs to another data path; implicit memory disabled");
 		return { url, started: false, ready: false };
+	}
+	if (started) {
+		healthMap.delete(cacheKey);
 	}
 	process.env.SVELKA_MNEMONICS_URL = url;
 	implicitPublishedUrl = url;
@@ -316,9 +438,11 @@ export async function ensureMnemonicsDaemon(
 	);
 
 	if (ready) {
+		recordHealthy();
 		options.log?.("[memory] Mnemonics daemon ready; warming retrieval");
-		void warmup(url, fetchImpl, options.signal);
+		void warmup(url, fetchImpl, warmupKeyFor(url, explicitUrl, port, dataPath, options.startupHome), options.signal);
 	} else {
+		recordFailure();
 		// Do not hold first render hostage to model/index startup. Keep polling in
 		// the background; once the HTTP server is alive, prewarm its encoder.
 		void waitUntilHealthy(
@@ -329,8 +453,9 @@ export async function ensureMnemonicsDaemon(
 			options.signal,
 		).then((laterReady) => {
 			if (laterReady) {
+				recordHealthy();
 				options.log?.("[memory] Mnemonics daemon became ready");
-				void warmup(url, fetchImpl, options.signal);
+				void warmup(url, fetchImpl, warmupKeyFor(url, explicitUrl, port, dataPath, options.startupHome), options.signal);
 			}
 		});
 	}

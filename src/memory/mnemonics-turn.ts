@@ -3,7 +3,13 @@ import { basename, join } from "node:path";
 import { nakataEnv } from "../compat/nakata-env.ts";
 import { redactSecrets } from "../agent/secret-guard.ts";
 import { profileMemoryNamespace } from "../profile/runtime.ts";
-import { causalTrace, graphDefaultNamespace, graphNodes, recallGraph } from "./mnemon-graph.ts";
+import {
+	causalTrace,
+	graphDefaultNamespace,
+	graphNodes,
+	recallGraph,
+	type GraphNode,
+} from "./mnemon-graph.ts";
 
 const DEFAULT_TIMEOUT_MS = 900;
 const TIMEOUT_BACKOFF_MS = 1_000;
@@ -70,6 +76,39 @@ export interface TurnMemoryOptions {
 }
 
 let unavailableUntil = 0;
+const graphNodeIndexCache = new WeakMap<
+	readonly GraphNode[],
+	{ map: Map<string, GraphNode>; indexedLen: number }
+>();
+
+function getGraphNodeLabels(namespace: string): Map<string, GraphNode> {
+	const nodes = graphNodes(namespace);
+	let cached = graphNodeIndexCache.get(nodes);
+	if (!cached) {
+		const map = new Map<string, GraphNode>();
+		for (let i = 0; i < nodes.length; i++) {
+			const node = nodes[i]!;
+			map.set(node.id, node);
+		}
+		cached = { map, indexedLen: nodes.length };
+		graphNodeIndexCache.set(nodes, cached);
+	} else if (cached.indexedLen < nodes.length) {
+		// rememberGraph() fast-append mutates nodesList in place via push().
+		for (let i = cached.indexedLen; i < nodes.length; i++) {
+			const node = nodes[i]!;
+			cached.map.set(node.id, node);
+		}
+		cached.indexedLen = nodes.length;
+	} else if (cached.indexedLen > nodes.length) {
+		cached.map.clear();
+		for (let i = 0; i < nodes.length; i++) {
+			const node = nodes[i]!;
+			cached.map.set(node.id, node);
+		}
+		cached.indexedLen = nodes.length;
+	}
+	return cached.map;
+}
 
 function enabled(url?: string): boolean {
 	if (process.env.SVELKA_MEMORY_PER_TURN === "0") return false;
@@ -396,12 +435,15 @@ export async function retrieveTurnMemory(
 	};
 	const fetchImpl = options.fetchImpl ?? fetch;
 
-	try {
-		let source = retrievalEndpoint();
+	const initialSource = retrievalEndpoint();
+	const postWithPlanFallback = async (
+		requestBody: Record<string, unknown>,
+	): Promise<{ response: Response; source: TurnMemoryResult["source"] }> => {
+		let source = initialSource;
 		let response = await postJson(
 			fetchImpl,
 			`${root}/${source}`,
-			body,
+			requestBody,
 			controller.signal,
 		);
 		if (
@@ -411,40 +453,41 @@ export async function retrieveTurnMemory(
 			response = await postJson(
 				fetchImpl,
 				`${root}/retrieve`,
-				body,
+				requestBody,
 				controller.signal,
 			);
 			source = "retrieve";
 		}
+		return { response, source };
+	};
+
+	const wantSemanticFacts =
+		options.namespace === undefined && semanticFactsRetrievalEnabled();
+	const episodicPromise = postWithPlanFallback(body);
+	const semanticPromise: Promise<RetrievedMemoryEntry[] | null> = wantSemanticFacts
+		? postWithPlanFallback({ ...body, ns: semanticFactsNamespace() })
+				.then(async ({ response: factsResponse }) => {
+					if (!factsResponse.ok) return null;
+					const factsPayload = (await factsResponse.json()) as RetrieveResponse;
+					return parseEntries(factsPayload.results);
+				})
+				.catch(() => null)
+		: Promise.resolve(null);
+
+	try {
+		const [{ response, source }, semanticEntries] = await Promise.all([
+			episodicPromise,
+			semanticPromise,
+		]);
 		if (!response.ok) {
 			if (response.status >= 500) unavailableUntil = Date.now() + 5_000;
 			return null;
 		}
 		const payload = (await response.json()) as RetrieveResponse;
 		const episodicEntries = parseEntries(payload.results);
-		let entries = selectUsableEntries(episodicEntries, options.cwd);
-
-		// Semantic facts live in a separate namespace so they can be updated and
-		// deduplicated independently from episodic turns. Read them only when the
-		// semantic-memory feature is explicitly enabled, and fail open to the
-		// measured episodic baseline if that second lookup is unavailable.
-		if (options.namespace === undefined && semanticFactsRetrievalEnabled()) {
-			try {
-				const factsResponse = await postJson(
-					fetchImpl,
-					`${root}/${source}`,
-					{ ...body, ns: semanticFactsNamespace() },
-					controller.signal,
-				);
-				if (factsResponse.ok) {
-					const factsPayload = (await factsResponse.json()) as RetrieveResponse;
-					entries = mergeMemoryEntries(episodicEntries, parseEntries(factsPayload.results), options.cwd);
-				}
-			} catch {
-				// Semantic retrieval is additive. Never discard a healthy episodic
-				// result because the experimental facts namespace is unavailable.
-			}
-		}
+		let entries = semanticEntries
+			? mergeMemoryEntries(episodicEntries, semanticEntries, options.cwd)
+			: selectUsableEntries(episodicEntries, options.cwd);
 
 		// Mnemon graph layer: additive, local, fail-open. Typed triples answer
 		// cause/effect, dependency and timeline questions that episodic text
@@ -459,7 +502,7 @@ export async function retrieveTurnMemory(
 				{ namespace: graphNamespace },
 			);
 			if (graphHits.length > 0) {
-				const labels = new Map(graphNodes(graphNamespace).map((node) => [node.id, node]));
+				const labels = getGraphNodeLabels(graphNamespace);
 				const chosen = new Map<string, (typeof graphHits)[number]>();
 				const add = (hit: (typeof graphHits)[number]): void => {
 					if (chosen.size < 4 && !chosen.has(hit.edge.id)) chosen.set(hit.edge.id, hit);

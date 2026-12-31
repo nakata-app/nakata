@@ -13,13 +13,19 @@
 // invalidated whenever a tool or command mutates scheduled jobs; in-session
 // state and remaining countdowns recompute in O(1) memory on every render frame.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { listBots, removeBot } from "../bots/bot.ts";
 import { describeCron } from "../bots/cron.ts";
-import { listOneShots, removeOneShot } from "./one-shot.ts";
+import {
+	listOneShots,
+	listOneShotsFromFiles,
+	listOneShotsFromFilesAsync,
+	removeOneShot,
+} from "./one-shot.ts";
 import {
 	cancelSessionSchedule,
 	formatLocalClock,
@@ -80,7 +86,9 @@ interface CachedOsItem {
 	title: string;
 	cadence: string;
 	cronExpression?: string;
+	parsedCron?: ReturnType<typeof parseCronExpression> | null;
 	nextFireAt: number | null;
+	clockText?: string;
 	prompt: string;
 	status: string;
 	logPath?: string;
@@ -89,6 +97,21 @@ interface CachedOsItem {
 let activeLoop: ActiveLoopSnapshot | null = null;
 let loopStopCallback: (() => boolean) | null = null;
 let cachedOsScan: { at: number; items: CachedOsItem[]; cronCount: number } | null = null;
+let osScanGeneration = 0;
+let osScanInFlight: Promise<void> | null = null;
+
+interface MergedFrameCache {
+	nowMs: number;
+	osGeneration: number;
+	osScanAt: number;
+	allowSync: boolean;
+	sessionKey: string;
+	wakeupKey: string;
+	loopRef: ActiveLoopSnapshot | null;
+	items: ScheduledItemSnapshot[];
+}
+
+let mergedFrameCache: MergedFrameCache | null = null;
 
 /** Decode XML entities written by CronCreate/buildPlist. */
 export function unescapeXml(value: string): string {
@@ -205,7 +228,9 @@ export function peekActiveLoop(): ActiveLoopSnapshot | null {
 
 /** Drop cached OS schedule/cron scans (call after create/delete/refresh). */
 export function invalidateScheduleSummaryCache(): void {
+	osScanGeneration++;
 	cachedOsScan = null;
+	mergedFrameCache = null;
 }
 
 /** Extract the first <integer> value for a plist key. */
@@ -410,13 +435,7 @@ export function describePlistScheduleSummary(xml: string): string {
 	return expr ? describeCron(expr) : "(schedule unparsed)";
 }
 
-function launchctlStateFor(output: string, label: string): string {
-	const row = output
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.find((line) => line.endsWith(`\t${label}`));
-	if (!row) return "not loaded";
-	const [pid = "-", rawStatus = ""] = row.split(/\t+/);
+function formatLaunchctlStatus(pid: string, rawStatus: string): string {
 	const status = Number.parseInt(rawStatus, 10);
 	if (pid !== "-") {
 		return Number.isFinite(status) && status !== 0
@@ -426,6 +445,57 @@ function launchctlStateFor(output: string, label: string): string {
 	if (!Number.isFinite(status)) return "loaded";
 	if (status < 0) return `loaded · last signal ${Math.abs(status)}`;
 	return `loaded · last exit ${status}`;
+}
+
+/** Build a label -> status lookup Map from `launchctl list` output in a single pass. */
+function parseLaunchctlStatusMap(output: string): Map<string, string> {
+	const map = new Map<string, string>();
+	if (!output) return map;
+	for (const line of output.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const parts = trimmed.split(/\t+/);
+		if (parts.length < 3) continue;
+		const label = parts[parts.length - 1]!;
+		map.set(label, formatLaunchctlStatus(parts[0] ?? "-", parts[1] ?? ""));
+	}
+	return map;
+}
+
+function spawnTextAsync(command: string, args: string[], timeoutMs: number): Promise<string> {
+	return new Promise((resolve) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] });
+		} catch {
+			resolve("");
+			return;
+		}
+		const chunks: Buffer[] = [];
+		let settled = false;
+		const finish = (text: string): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve(text);
+		};
+		const timer = setTimeout(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// ignore
+			}
+			finish("");
+		}, timeoutMs);
+		(timer as unknown as { unref?: () => void }).unref?.();
+		child.stdout?.on("data", (chunk: Buffer) => {
+			chunks.push(chunk);
+		});
+		child.once("error", () => finish(""));
+		child.once("close", (code) => {
+			finish(code === 0 ? Buffer.concat(chunks).toString("utf8") : "");
+		});
+	});
 }
 
 function parseCrontabNakataLine(
@@ -447,6 +517,7 @@ function parseCrontabNakataLine(
 		: cmd;
 	const parsed = parseCronExpression(expr);
 	const nextDate = parsed ? nextCronDate(parsed, afterDate) : null;
+	const nextFireAt = nextDate ? nextDate.getTime() : null;
 	return {
 		uid: `cron:${id}`,
 		id,
@@ -454,51 +525,138 @@ function parseCrontabNakataLine(
 		title: id,
 		cadence: describeCron(expr),
 		cronExpression: expr,
-		nextFireAt: nextDate ? nextDate.getTime() : null,
+		parsedCron: parsed,
+		nextFireAt,
+		clockText: nextFireAt !== null ? formatLocalClock(nextFireAt) : undefined,
 		prompt,
 		status: "crontab",
 		logPath: logMatch ? join(homedir(), logMatch[1]!) : undefined,
 	};
 }
 
-function scanOsSchedules(nowMs: number): { items: CachedOsItem[]; cronCount: number } {
+function isCronPlistFile(file: string): boolean {
+	return (
+		(file.startsWith(CRON_PREFIX) || file.startsWith(LEGACY_CRON_PREFIX)) &&
+		file.endsWith(".plist")
+	);
+}
+
+function buildCronItemFromXml(
+	f: string,
+	xml: string,
+	anchorMs: number | undefined,
+	nowDate: Date,
+	statusMap: Map<string, string>,
+): CachedOsItem {
+	const fullLabel = f.slice(0, -".plist".length);
+	const prefix = fullLabel.startsWith(CRON_PREFIX) ? CRON_PREFIX : LEGACY_CRON_PREFIX;
+	const shortLabel = fullLabel.slice(prefix.length);
+	const logPath = extractPlistString(xml, "StandardOutPath") ?? undefined;
+	const storedExpr = plistEnvString(xml, "NAKATA_CRON_EXPR") ?? undefined;
+	const parsedCron = storedExpr ? parseCronExpression(storedExpr) : null;
+	const cadence = describePlistScheduleSummary(xml);
+	const prompt = extractPlistPrompt(xml) ?? "(prompt unknown)";
+	const nextDate = nextPlistRunDate(xml, nowDate, anchorMs);
+	const nextFireAt = nextDate ? nextDate.getTime() : null;
+	return {
+		uid: `cron:${shortLabel}`,
+		id: shortLabel,
+		source: "cron",
+		title: shortLabel,
+		cadence,
+		cronExpression: storedExpr,
+		parsedCron,
+		nextFireAt,
+		clockText: nextFireAt !== null ? formatLocalClock(nextFireAt) : undefined,
+		prompt,
+		status: statusMap.get(fullLabel) ?? "not loaded",
+		logPath,
+	};
+}
+
+function collectBotTasks(nowMs: number, nowDate: Date, items: CachedOsItem[]): void {
+	try {
+		const bots = listBots().filter((b) => b.name.startsWith(TASK_PREFIX) && (b.schedule || b.at));
+		for (const bot of bots) {
+			const shortId = bot.name.slice(TASK_PREFIX.length);
+			let nextFireAt: number | null = null;
+			let cadence = "scheduled";
+			let parsedCron: ReturnType<typeof parseCronExpression> | null = null;
+			if (bot.at) {
+				const ts = Date.parse(bot.at);
+				// Skip historical one-shot tasks whose fire time already passed.
+				if (!Number.isFinite(ts) || ts <= nowMs) continue;
+				nextFireAt = ts;
+				cadence = `once ${bot.at.slice(0, 16).replace("T", " ")}`;
+			} else if (bot.schedule) {
+				cadence = describeCron(bot.schedule);
+				parsedCron = parseCronExpression(bot.schedule);
+				const next = parsedCron ? nextCronDate(parsedCron, nowDate) : null;
+				nextFireAt = next ? next.getTime() : null;
+			}
+			items.push({
+				uid: `task:${shortId}`,
+				id: shortId,
+				source: "task",
+				title: shortId,
+				cadence,
+				cronExpression: bot.schedule,
+				parsedCron,
+				nextFireAt,
+				clockText: nextFireAt !== null ? formatLocalClock(nextFireAt) : undefined,
+				prompt: bot.task ?? "(no instructions)",
+				status: "scheduled task",
+			});
+		}
+	} catch {
+		// ignore bots read failure
+	}
+}
+
+function sortCachedOsItems(items: CachedOsItem[]): void {
+	items.sort((a, b) => {
+		const aTime = a.nextFireAt ?? Number.POSITIVE_INFINITY;
+		const bTime = b.nextFireAt ?? Number.POSITIVE_INFINITY;
+		if (aTime !== bTime) return aTime - bTime;
+		return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
+	});
+}
+
+function scanOsSchedulesSync(nowMs: number): { items: CachedOsItem[]; cronCount: number } {
 	const items: CachedOsItem[] = [];
 	let cronCount = 0;
 	const nowDate = new Date(nowMs);
+	let oneshots: ReturnType<typeof listOneShots> = [];
 
-	// 1. Persistent CronCreate jobs
+	// 1. Persistent CronCreate jobs + 2. One-shot /schedule jobs (single LaunchAgents readdir)
 	if (platform() === "darwin") {
 		const dir = join(homedir(), "Library", "LaunchAgents");
 		try {
-			const files = readdirSync(dir).filter(
-				(f) =>
-					(f.startsWith(CRON_PREFIX) || f.startsWith(LEGACY_CRON_PREFIX)) &&
-					f.endsWith(".plist"),
-			);
-			cronCount = files.length;
-			let loadedText = "";
-			if (files.length > 0) {
+			const allFiles = readdirSync(dir);
+			const cronFiles = allFiles.filter(isCronPlistFile);
+			cronCount = cronFiles.length;
+			let statusMap = new Map<string, string>();
+			if (cronFiles.length > 0) {
 				const loaded = spawnSync("launchctl", ["list"], {
 					encoding: "utf8",
 					timeout: 2_000,
 				});
-				loadedText = loaded.status === 0 ? (loaded.stdout ?? "") : "";
+				statusMap = parseLaunchctlStatusMap(loaded.status === 0 ? (loaded.stdout ?? "") : "");
 			}
-			for (const f of files) {
-				const fullLabel = f.replace(/\.plist$/, "");
+			for (const f of cronFiles) {
+				const fullLabel = f.slice(0, -".plist".length);
 				const prefix = fullLabel.startsWith(CRON_PREFIX) ? CRON_PREFIX : LEGACY_CRON_PREFIX;
 				const shortLabel = fullLabel.slice(prefix.length);
 				const fullPath = join(dir, f);
 				try {
 					const xml = readFileSync(fullPath, "utf8");
-					let mtimeMs: number | undefined;
+					let anchorMs: number | undefined;
 					try {
-						mtimeMs = statSync(fullPath).mtimeMs;
+						anchorMs = statSync(fullPath).mtimeMs;
 					} catch {
-						mtimeMs = undefined;
+						anchorMs = undefined;
 					}
 					const logPath = extractPlistString(xml, "StandardOutPath") ?? undefined;
-					let anchorMs = mtimeMs;
 					if (logPath && existsSync(logPath)) {
 						try {
 							const logMtime = statSync(logPath).mtimeMs;
@@ -507,23 +665,7 @@ function scanOsSchedules(nowMs: number): { items: CachedOsItem[]; cronCount: num
 							// ignore log stat error
 						}
 					}
-					const storedExpr = plistEnvString(xml, "NAKATA_CRON_EXPR") ?? undefined;
-					const cadence = describePlistScheduleSummary(xml);
-					const prompt = extractPlistPrompt(xml) ?? "(prompt unknown)";
-					const nextDate = nextPlistRunDate(xml, nowDate, anchorMs);
-					const status = launchctlStateFor(loadedText, fullLabel);
-					items.push({
-						uid: `cron:${shortLabel}`,
-						id: shortLabel,
-						source: "cron",
-						title: shortLabel,
-						cadence,
-						cronExpression: storedExpr,
-						nextFireAt: nextDate ? nextDate.getTime() : null,
-						prompt,
-						status,
-						logPath,
-					});
+					items.push(buildCronItemFromXml(f, xml, anchorMs, nowDate, statusMap));
 				} catch {
 					items.push({
 						uid: `cron:${shortLabel}`,
@@ -537,6 +679,7 @@ function scanOsSchedules(nowMs: number): { items: CachedOsItem[]; cronCount: num
 					});
 				}
 			}
+			oneshots = listOneShotsFromFiles(allFiles, dir);
 		} catch {
 			// LaunchAgents missing or unreadable
 		}
@@ -556,17 +699,19 @@ function scanOsSchedules(nowMs: number): { items: CachedOsItem[]; cronCount: num
 		} catch {
 			// crontab unavailable
 		}
+		oneshots = listOneShots();
 	}
 
-	// 2. One-shot /schedule jobs
-	for (const job of listOneShots()) {
+	for (const job of oneshots) {
+		const nextFireAt = job.fireAt.getTime();
 		items.push({
 			uid: `oneshot:${job.label}`,
 			id: job.label,
 			source: "oneshot",
 			title: job.label.replace(/^com\.nakata\.oneshot\./, "once-"),
 			cadence: "one-shot",
-			nextFireAt: job.fireAt.getTime(),
+			nextFireAt,
+			clockText: formatLocalClock(nextFireAt),
 			prompt: job.task,
 			status: "launchd one-shot",
 			logPath: join(homedir(), ".nakata", `oneshot-${job.label}.log`),
@@ -574,68 +719,225 @@ function scanOsSchedules(nowMs: number): { items: CachedOsItem[]; cronCount: num
 	}
 
 	// 3. ScheduleTask bot routines (task-*)
-	try {
-		const bots = listBots().filter((b) => b.name.startsWith(TASK_PREFIX) && (b.schedule || b.at));
-		for (const bot of bots) {
-			const shortId = bot.name.slice(TASK_PREFIX.length);
-			let nextFireAt: number | null = null;
-			let cadence = "scheduled";
-			if (bot.at) {
-				const ts = Date.parse(bot.at);
-				// Skip historical one-shot tasks whose fire time already passed.
-				if (!Number.isFinite(ts) || ts <= nowMs) continue;
-				nextFireAt = ts;
-				cadence = `once ${bot.at.slice(0, 16).replace("T", " ")}`;
-			} else if (bot.schedule) {
-				cadence = describeCron(bot.schedule);
-				const parsed = parseCronExpression(bot.schedule);
-				const next = parsed ? nextCronDate(parsed, nowDate) : null;
-				nextFireAt = next ? next.getTime() : null;
-			}
-			items.push({
-				uid: `task:${shortId}`,
-				id: shortId,
-				source: "task",
-				title: shortId,
-				cadence,
-				cronExpression: bot.schedule,
-				nextFireAt,
-				prompt: bot.task ?? "(no instructions)",
-				status: "scheduled task",
-			});
-		}
-	} catch {
-		// ignore bots read failure
-	}
+	collectBotTasks(nowMs, nowDate, items);
+	sortCachedOsItems(items);
 
 	return { items, cronCount };
 }
 
-function getCachedOsScan(nowMs: number): { items: CachedOsItem[]; cronCount: number } {
-	if (cachedOsScan && nowMs >= cachedOsScan.at && nowMs - cachedOsScan.at < OS_SCAN_TTL_MS) {
-		return { items: cachedOsScan.items, cronCount: cachedOsScan.cronCount };
+async function scanOsSchedulesAsync(nowMs: number): Promise<{ items: CachedOsItem[]; cronCount: number }> {
+	const items: CachedOsItem[] = [];
+	let cronCount = 0;
+	const nowDate = new Date(nowMs);
+	let oneshots: ReturnType<typeof listOneShots> = [];
+
+	if (platform() === "darwin") {
+		const dir = join(homedir(), "Library", "LaunchAgents");
+		try {
+			const allFiles = await readdir(dir);
+			const cronFiles = allFiles.filter(isCronPlistFile);
+			cronCount = cronFiles.length;
+			const [launchctlText, oneshotJobs, cronItems] = await Promise.all([
+				cronFiles.length > 0 ? spawnTextAsync("launchctl", ["list"], 2_000) : Promise.resolve(""),
+				listOneShotsFromFilesAsync(allFiles, dir),
+				Promise.all(
+					cronFiles.map(async (f) => {
+						const fullLabel = f.slice(0, -".plist".length);
+						const prefix = fullLabel.startsWith(CRON_PREFIX) ? CRON_PREFIX : LEGACY_CRON_PREFIX;
+						const shortLabel = fullLabel.slice(prefix.length);
+						const fullPath = join(dir, f);
+						try {
+							const [xml, st] = await Promise.all([
+								readFile(fullPath, "utf8"),
+								stat(fullPath).catch(() => null),
+							]);
+							let anchorMs = st?.mtimeMs;
+							const logPath = extractPlistString(xml, "StandardOutPath") ?? undefined;
+							if (logPath) {
+								const logSt = await stat(logPath).catch(() => null);
+								if (logSt && logSt.mtimeMs > (anchorMs ?? 0)) anchorMs = logSt.mtimeMs;
+							}
+							return { f, xml, anchorMs, ok: true as const, shortLabel };
+						} catch {
+							return { f, xml: "", anchorMs: undefined, ok: false as const, shortLabel };
+						}
+					}),
+				),
+			]);
+			const statusMap = parseLaunchctlStatusMap(launchctlText);
+			for (const entry of cronItems) {
+				if (entry.ok) {
+					items.push(buildCronItemFromXml(entry.f, entry.xml, entry.anchorMs, nowDate, statusMap));
+				} else {
+					items.push({
+						uid: `cron:${entry.shortLabel}`,
+						id: entry.shortLabel,
+						source: "cron",
+						title: entry.shortLabel,
+						cadence: "(unreadable plist)",
+						nextFireAt: null,
+						prompt: "(prompt unknown)",
+						status: "unreadable",
+					});
+				}
+			}
+			oneshots = oneshotJobs;
+		} catch {
+			// LaunchAgents missing or unreadable
+		}
+	} else {
+		const out = await spawnTextAsync("crontab", ["-l"], 2_000);
+		if (out) {
+			const lines = out
+				.split("\n")
+				.filter((l) => l.includes(".nakata/cron-") || l.includes(".svelka/cron-"));
+			cronCount = lines.length;
+			lines.forEach((line, idx) => {
+				const parsed = parseCrontabNakataLine(line, nowDate, idx);
+				if (parsed) items.push(parsed);
+			});
+		}
+		oneshots = listOneShots();
 	}
-	const scanned = scanOsSchedules(nowMs);
-	cachedOsScan = { at: nowMs, items: scanned.items, cronCount: scanned.cronCount };
-	return scanned;
+
+	for (const job of oneshots) {
+		const nextFireAt = job.fireAt.getTime();
+		items.push({
+			uid: `oneshot:${job.label}`,
+			id: job.label,
+			source: "oneshot",
+			title: job.label.replace(/^com\.nakata\.oneshot\./, "once-"),
+			cadence: "one-shot",
+			nextFireAt,
+			clockText: formatLocalClock(nextFireAt),
+			prompt: job.task,
+			status: "launchd one-shot",
+			logPath: join(homedir(), ".nakata", `oneshot-${job.label}.log`),
+		});
+	}
+
+	collectBotTasks(nowMs, nowDate, items);
+	sortCachedOsItems(items);
+	return { items, cronCount };
 }
 
-/** Fast cached count of persistent CronCreate jobs. */
+function triggerAsyncOsScan(nowMs: number = Date.now()): Promise<void> {
+	if (osScanInFlight) return osScanInFlight;
+	const genAtStart = osScanGeneration;
+	osScanInFlight = scanOsSchedulesAsync(nowMs)
+		.then((scanned) => {
+			if (osScanGeneration === genAtStart) {
+				cachedOsScan = {
+					at: Date.now(),
+					items: scanned.items,
+					cronCount: scanned.cronCount,
+				};
+				mergedFrameCache = null;
+			}
+		})
+		.catch(() => {
+			// Fail-open: leave existing cache untouched
+		})
+		.finally(() => {
+			osScanInFlight = null;
+		});
+	return osScanInFlight;
+}
+
+/** Explicitly warm up the OS schedule cache asynchronously (for startup or tests). */
+export async function warmupScheduleSummaryCache(nowMs: number = Date.now()): Promise<void> {
+	await triggerAsyncOsScan(nowMs);
+}
+
+const EMPTY_OS_SCAN: { items: CachedOsItem[]; cronCount: number } = { items: [], cronCount: 0 };
+
+function getCachedOsScan(
+	nowMs: number,
+	allowSyncWhenCold: boolean,
+): { items: CachedOsItem[]; cronCount: number } {
+	if (cachedOsScan) {
+		if (nowMs >= cachedOsScan.at && nowMs - cachedOsScan.at < OS_SCAN_TTL_MS) {
+			return cachedOsScan;
+		}
+		// SWR: return stale snapshot immediately on UI/steady-state paths and refresh in background.
+		void triggerAsyncOsScan(nowMs);
+		return cachedOsScan;
+	}
+	if (allowSyncWhenCold) {
+		const scanned = scanOsSchedulesSync(nowMs);
+		cachedOsScan = { at: nowMs, items: scanned.items, cronCount: scanned.cronCount };
+		return cachedOsScan;
+	}
+	void triggerAsyncOsScan(nowMs);
+	return EMPTY_OS_SCAN;
+}
+
+/** Fast cached count of persistent CronCreate jobs (never blocks UI on spawnSync). */
 export function countPersistentCronJobs(nowMs: number = Date.now()): number {
-	return getCachedOsScan(nowMs).cronCount;
+	if (cachedOsScan) {
+		return getCachedOsScan(nowMs, false).cronCount;
+	}
+	void triggerAsyncOsScan(nowMs);
+	if (platform() === "darwin") {
+		try {
+			return readdirSync(join(homedir(), "Library", "LaunchAgents")).filter(isCronPlistFile).length;
+		} catch {
+			return 0;
+		}
+	}
+	return 0;
+}
+
+function buildSessionFingerprint(
+	sessions: ReturnType<typeof listSessionSchedules>,
+	wakeup: ReturnType<typeof peekWakeup>,
+): { sessionKey: string; wakeupKey: string } {
+	let sessionKey = "";
+	for (let i = 0; i < sessions.length; i++) {
+		const s = sessions[i]!;
+		sessionKey += `${s.id}:${s.nextFireAt}:${s.fireCount};`;
+	}
+	const wakeupKey = wakeup ? `${wakeup.scheduledAt}:${wakeup.delayMs}:${wakeup.reason}` : "";
+	return { sessionKey, wakeupKey };
 }
 
 /**
- * Collect every active scheduled job (in-session Schedule, /loop, ScheduleWakeup,
- * persistent CronCreate, one-shot /schedule, ScheduleTask), sorted by soonest
- * nextFireAt with live countdown strings computed for `nowMs`.
+ * Internal collector supporting UI non-blocking SWR (`allowSyncWhenCold = false`)
+ * vs explicit sync inspection (`allowSyncWhenCold = true`), plus per-frame merged caching.
  */
-export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItemSnapshot[] {
+export function listAllScheduledItemsInternal(
+	nowMs?: number,
+	allowSyncWhenCold = true,
+): ScheduledItemSnapshot[] {
+	const implicitNow = nowMs === undefined;
+	const resolvedNow = nowMs ?? Date.now();
+	const os = getCachedOsScan(resolvedNow, allowSyncWhenCold);
+	const osScanAt = cachedOsScan?.at ?? -1;
+	const sessions = listSessionSchedules();
+	const wakeup = peekWakeup();
+	const { sessionKey, wakeupKey } = buildSessionFingerprint(sessions, wakeup);
+
+	const cacheHit =
+		mergedFrameCache !== null &&
+		mergedFrameCache.osGeneration === osScanGeneration &&
+		mergedFrameCache.osScanAt === osScanAt &&
+		mergedFrameCache.allowSync === allowSyncWhenCold &&
+		mergedFrameCache.sessionKey === sessionKey &&
+		mergedFrameCache.wakeupKey === wakeupKey &&
+		mergedFrameCache.loopRef === activeLoop &&
+		(resolvedNow === mergedFrameCache.nowMs ||
+			(implicitNow &&
+				resolvedNow >= mergedFrameCache.nowMs &&
+				resolvedNow - mergedFrameCache.nowMs < 16));
+	if (cacheHit && mergedFrameCache) {
+		return mergedFrameCache.items;
+	}
+
 	const out: ScheduledItemSnapshot[] = [];
 
 	// 1. In-session Schedule timers & 5-field crons
-	for (const s of listSessionSchedules()) {
-		const remainingMs = Math.max(0, s.nextFireAt - nowMs);
+	for (const s of sessions) {
+		const remainingMs = Math.max(0, s.nextFireAt - resolvedNow);
 		const cadence = shortScheduleCadence({
 			cronExpression: s.cronExpression,
 			durationSeconds: s.durationSeconds,
@@ -671,10 +973,9 @@ export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItem
 	}
 
 	// 2. Pending ScheduleWakeup (/loop self-paced delay)
-	const wakeup = peekWakeup();
 	if (wakeup) {
 		const nextFireAt = wakeup.scheduledAt + wakeup.delayMs;
-		const remainingMs = Math.max(0, nextFireAt - nowMs);
+		const remainingMs = Math.max(0, nextFireAt - resolvedNow);
 		out.push({
 			uid: "wakeup:pending",
 			id: "wakeup",
@@ -695,7 +996,7 @@ export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItem
 	// 3. Active /loop (fixed-interval or when-idle, excluding autonomous goal loop which has its own rail)
 	if (activeLoop && !activeLoop.autonomous) {
 		const nextFireAt = activeLoop.nextFireAt;
-		const remainingMs = nextFireAt !== null ? Math.max(0, nextFireAt - nowMs) : null;
+		const remainingMs = nextFireAt !== null ? Math.max(0, nextFireAt - resolvedNow) : null;
 		const cadence =
 			activeLoop.intervalMs !== null
 				? `every ${formatCountdown(activeLoop.intervalMs)}`
@@ -719,16 +1020,18 @@ export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItem
 	}
 
 	// 4. Cached OS schedules (CronCreate, /schedule one-shot, ScheduleTask)
-	const os = getCachedOsScan(nowMs);
 	for (const item of os.items) {
 		let nextFireAt = item.nextFireAt;
+		let clockText = item.clockText;
 		// If a cached nextFireAt just elapsed while cached, advance cron cleanly in memory.
-		if (nextFireAt !== null && nextFireAt <= nowMs && item.cronExpression) {
-			const parsed = parseCronExpression(item.cronExpression);
-			const advanced = parsed ? nextCronDate(parsed, new Date(nowMs)) : null;
-			if (advanced) nextFireAt = advanced.getTime();
+		if (nextFireAt !== null && nextFireAt <= resolvedNow && item.parsedCron) {
+			const advanced = nextCronDate(item.parsedCron, new Date(resolvedNow));
+			if (advanced) {
+				nextFireAt = advanced.getTime();
+				clockText = formatLocalClock(nextFireAt);
+			}
 		}
-		const remainingMs = nextFireAt !== null ? Math.max(0, nextFireAt - nowMs) : null;
+		const remainingMs = nextFireAt !== null ? Math.max(0, nextFireAt - resolvedNow) : null;
 		out.push({
 			uid: item.uid,
 			id: item.id,
@@ -739,7 +1042,7 @@ export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItem
 			nextFireAt,
 			remainingMs,
 			remainingText: remainingMs !== null ? formatCountdown(remainingMs) : "scheduled",
-			clockText: nextFireAt !== null ? formatLocalClock(nextFireAt) : undefined,
+			clockText,
 			urgent: remainingMs !== null && remainingMs <= 60_000,
 			prompt: item.prompt,
 			status: item.status,
@@ -753,10 +1056,30 @@ export function listAllScheduledItems(nowMs: number = Date.now()): ScheduledItem
 		const bTime = b.nextFireAt ?? Number.POSITIVE_INFINITY;
 		if (aTime !== bTime) return aTime - bTime;
 		if (a.liveInSession !== b.liveInSession) return a.liveInSession ? -1 : 1;
-		return a.title.localeCompare(b.title);
+		return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
 	});
 
+	mergedFrameCache = {
+		nowMs: resolvedNow,
+		osGeneration: osScanGeneration,
+		osScanAt,
+		allowSync: allowSyncWhenCold,
+		sessionKey,
+		wakeupKey,
+		loopRef: activeLoop,
+		items: out,
+	};
+
 	return out;
+}
+
+/**
+ * Collect every active scheduled job (in-session Schedule, /loop, ScheduleWakeup,
+ * persistent CronCreate, one-shot /schedule, ScheduleTask), sorted by soonest
+ * nextFireAt with live countdown strings computed for `nowMs`.
+ */
+export function listAllScheduledItems(nowMs?: number): ScheduledItemSnapshot[] {
+	return listAllScheduledItemsInternal(nowMs, true);
 }
 
 /**
@@ -771,8 +1094,8 @@ export function isForegroundSchedule(item: ScheduledItemSnapshot): boolean {
 }
 
 /** Return only active in-session schedules/loops and imminent (< 1h) OS schedules. */
-export function listForegroundScheduledItems(nowMs: number = Date.now()): ScheduledItemSnapshot[] {
-	return listAllScheduledItems(nowMs).filter(isForegroundSchedule);
+export function listForegroundScheduledItems(nowMs?: number): ScheduledItemSnapshot[] {
+	return listAllScheduledItemsInternal(nowMs, false).filter(isForegroundSchedule);
 }
 
 /** Remove a persistent CronCreate job directly by short or prefixed label. */

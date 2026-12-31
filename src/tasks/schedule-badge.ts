@@ -16,6 +16,7 @@ import {
 	invalidateScheduleSummaryCache,
 	isForegroundSchedule,
 	listAllScheduledItems,
+	listAllScheduledItemsInternal,
 	peekActiveLoop,
 	type ScheduledItemSnapshot,
 } from "./schedule-summary.ts";
@@ -117,10 +118,7 @@ export function scheduleBadgeParts(now: number = Date.now()): ScheduleBadgeParts
 	return parts;
 }
 
-function formatDistantCount(items: readonly ScheduledItemSnapshot[]): string {
-	const crons = items.filter((i) => i.source === "cron").length;
-	const oneshots = items.filter((i) => i.source === "oneshot").length;
-	const tasks = items.filter((i) => i.source === "task").length;
+function formatDistantCounts(crons: number, oneshots: number, tasks: number): string {
 	const parts: string[] = [];
 	if (crons > 0) parts.push(crons === 1 ? "1 cron" : `${crons} crons`);
 	if (oneshots > 0) parts.push(`${oneshots} once`);
@@ -132,33 +130,50 @@ function formatDistantCount(items: readonly ScheduledItemSnapshot[]): string {
 export function formatScheduleBadge(items: readonly ScheduledItemSnapshot[]): string | undefined {
 	if (items.length === 0) return undefined;
 
-	const foreground = items.filter(isForegroundSchedule);
-	const distant = items.filter((item) => !isForegroundSchedule(item));
-	const distantBadge = formatDistantCount(distant);
+	let fgCount = 0;
+	let firstFg: ScheduledItemSnapshot | undefined;
+	let distantCrons = 0;
+	let distantOneshots = 0;
+	let distantTasks = 0;
+	for (let i = 0; i < items.length; i++) {
+		const item = items[i]!;
+		if (isForegroundSchedule(item)) {
+			if (fgCount === 0) firstFg = item;
+			fgCount++;
+		} else if (item.source === "cron") {
+			distantCrons++;
+		} else if (item.source === "oneshot") {
+			distantOneshots++;
+		} else if (item.source === "task") {
+			distantTasks++;
+		}
+	}
+	const distantBadge = formatDistantCounts(distantCrons, distantOneshots, distantTasks);
 
-	if (foreground.length === 0) {
+	if (fgCount === 0 || !firstFg) {
 		return distantBadge || undefined;
 	}
 
 	const primary =
-		foreground.length === 1
-			? formatSingleItemBadge(foreground[0]!)
+		fgCount === 1
+			? formatSingleItemBadge(firstFg)
 			: (() => {
-					const next = foreground[0]!;
-					const rem = formatInCountdown(next.remainingMs, next.remainingText);
+					const rem = formatInCountdown(firstFg.remainingMs, firstFg.remainingText);
 					const label = compactPromptText(
-						/^(?:sched-\d+|loop|wakeup|once-\d+)$/.test(next.title) ? next.prompt : next.title,
+						/^(?:sched-\d+|loop|wakeup|once-\d+)$/.test(firstFg.title)
+							? firstFg.prompt
+							: firstFg.title,
 						18,
 					);
-					return `${foreground.length} scheds · ${rem} (${label})`;
+					return `${fgCount} scheds · ${rem} (${label})`;
 				})();
 
 	return distantBadge ? `${primary} · ${distantBadge}` : primary;
 }
 
 /** One compact footer badge string, or undefined when nothing is scheduled. */
-export function buildScheduleBadge(now: number = Date.now()): string | undefined {
-	return formatScheduleBadge(listAllScheduledItems(now));
+export function buildScheduleBadge(now?: number): string | undefined {
+	return formatScheduleBadge(listAllScheduledItemsInternal(now, false));
 }
 
 /**
@@ -193,8 +208,8 @@ export function computeScheduleRefreshIntervalMs(
  *   - 1000ms when an imminent persistent cron/one-shot/task fires within 60 minutes
  *   - null when nothing is scheduled or only distant (>60m) persistent crons exist
  */
-export function scheduleRefreshIntervalMs(now: number = Date.now()): number | null {
-	return computeScheduleRefreshIntervalMs(listAllScheduledItems(now), hasLiveSchedule());
+export function scheduleRefreshIntervalMs(now?: number): number | null {
+	return computeScheduleRefreshIntervalMs(listAllScheduledItemsInternal(now, false), hasLiveSchedule());
 }
 
 /** Re-export countdown helper for callers formatting live timers. */

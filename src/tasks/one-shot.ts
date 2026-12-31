@@ -16,6 +16,7 @@
 //     runs the job once on wake (cron would silently skip it).
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir, platform } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -179,21 +180,18 @@ export function parseOneShotPlist(label: string, xml: string): OneShotJob | null
 	return { label, plistPath, fireAt, task };
 }
 
-/** List installed one-shot jobs (macOS). */
-export function listOneShots(): OneShotJob[] {
+/** List one-shot jobs from a pre-read LaunchAgents directory listing (avoids duplicate readdirSync). */
+export function listOneShotsFromFiles(
+	files: readonly string[],
+	dir: string = launchAgentsDir(),
+): OneShotJob[] {
 	if (platform() !== "darwin") return [];
-	let files: string[];
-	try {
-		files = readdirSync(launchAgentsDir());
-	} catch {
-		return [];
-	}
 	const jobs: OneShotJob[] = [];
 	for (const f of files) {
 		if (!f.startsWith(ONESHOT_PREFIX) || !f.endsWith(".plist")) continue;
 		const label = f.slice(0, -".plist".length);
 		try {
-			const job = parseOneShotPlist(label, readFileSync(join(launchAgentsDir(), f), "utf8"));
+			const job = parseOneShotPlist(label, readFileSync(join(dir, f), "utf8"));
 			if (job) jobs.push(job);
 		} catch {
 			/* skip unreadable */
@@ -201,6 +199,43 @@ export function listOneShots(): OneShotJob[] {
 	}
 	jobs.sort((a, b) => a.fireAt.getTime() - b.fireAt.getTime());
 	return jobs;
+}
+
+/** Async variant of listOneShotsFromFiles for background SWR scans. */
+export async function listOneShotsFromFilesAsync(
+	files: readonly string[],
+	dir: string = launchAgentsDir(),
+): Promise<OneShotJob[]> {
+	if (platform() !== "darwin") return [];
+	const matching = files.filter((f) => f.startsWith(ONESHOT_PREFIX) && f.endsWith(".plist"));
+	if (matching.length === 0) return [];
+	const jobs = await Promise.all(
+		matching.map(async (f) => {
+			const label = f.slice(0, -".plist".length);
+			try {
+				const xml = await readFile(join(dir, f), "utf8");
+				return parseOneShotPlist(label, xml);
+			} catch {
+				return null;
+			}
+		}),
+	);
+	const out = jobs.filter((job): job is OneShotJob => job !== null);
+	out.sort((a, b) => a.fireAt.getTime() - b.fireAt.getTime());
+	return out;
+}
+
+/** List installed one-shot jobs (macOS). */
+export function listOneShots(): OneShotJob[] {
+	if (platform() !== "darwin") return [];
+	const dir = launchAgentsDir();
+	let files: string[];
+	try {
+		files = readdirSync(dir);
+	} catch {
+		return [];
+	}
+	return listOneShotsFromFiles(files, dir);
 }
 
 /** Cancel a one-shot job by label. */
