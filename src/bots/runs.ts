@@ -4,7 +4,20 @@
 // (<id>.events.jsonl). The record is rewritten as events arrive, so the
 // desktop can follow a run live by re-reading it.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { redactSecrets } from "../agent/secret-guard.ts";
@@ -138,25 +151,280 @@ export function pruneRuns(bot: string, home = homedir(), keep = MAX_RUNS_PER_BOT
 	return removed;
 }
 
+const RUN_EVENTS_CACHE_LIMIT = 64;
+const RUN_EVENTS_CHECKPOINT_STRIDE = 256;
+const RUN_EVENTS_CHUNK_BYTES = 256 * 1024;
+const EMPTY_BUFFER = Buffer.alloc(0);
+
+interface RunEventCheckpoint {
+	line: number;
+	byteOffset: number;
+}
+
+interface RunEventTailCache {
+	dev: bigint;
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	/** Byte offset right after the last complete `\n`-terminated line indexed. */
+	tailByteOffset: number;
+	/** Number of non-empty lines in `[0, tailByteOffset)`. */
+	tailLineCount: number;
+	/** Sorted checkpoints every `RUN_EVENTS_CHECKPOINT_STRIDE` non-empty lines. */
+	checkpoints: RunEventCheckpoint[];
+}
+
+const runEventsCache = new Map<string, RunEventTailCache>();
+
+function getRunEventsCache(filePath: string): RunEventTailCache | undefined {
+	const entry = runEventsCache.get(filePath);
+	if (!entry) return undefined;
+	runEventsCache.delete(filePath);
+	runEventsCache.set(filePath, entry);
+	return entry;
+}
+
+function setRunEventsCache(filePath: string, entry: RunEventTailCache): void {
+	runEventsCache.delete(filePath);
+	runEventsCache.set(filePath, entry);
+	if (runEventsCache.size > RUN_EVENTS_CACHE_LIMIT) {
+		const oldest = runEventsCache.keys().next().value;
+		if (oldest !== undefined) runEventsCache.delete(oldest);
+	}
+}
+
+function findCheckpoint(checkpoints: readonly RunEventCheckpoint[], targetLine: number): RunEventCheckpoint {
+	let lo = 0;
+	let hi = checkpoints.length - 1;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >>> 1;
+		if (checkpoints[mid]!.line <= targetLine) lo = mid;
+		else hi = mid - 1;
+	}
+	return checkpoints[lo] ?? { line: 0, byteOffset: 0 };
+}
+
+function readAllFromFd(fd: number, fileSize: number): string {
+	if (fileSize === 0) return "";
+	const buf = Buffer.allocUnsafe(fileSize);
+	let offset = 0;
+	while (offset < fileSize) {
+		const n = readSync(fd, buf, offset, fileSize - offset, offset);
+		if (n <= 0) break;
+		offset += n;
+	}
+	return buf.subarray(0, offset).toString("utf8");
+}
+
+function scanRunEventsFromOffset(
+	fd: number,
+	fileSize: number,
+	from: number,
+	startByteOffset: number,
+	startLineCount: number,
+	checkpoints: RunEventCheckpoint[],
+): {
+	lines: unknown[];
+	tailByteOffset: number;
+	tailLineCount: number;
+	checkpoints: RunEventCheckpoint[];
+	boundaryOk: boolean;
+	completed: boolean;
+} {
+	const lines: unknown[] = [];
+	let readPos = startByteOffset;
+	let currentLineCount = startLineCount;
+	let lastCompleteByteOffset = startByteOffset;
+	let lastCompleteLineCount = startLineCount;
+	let pendingBytes: Buffer = EMPTY_BUFFER;
+	const chunkBuf = Buffer.allocUnsafe(Math.min(RUN_EVENTS_CHUNK_BYTES, Math.max(1, fileSize - startByteOffset + 1)));
+	let verifyBoundary = startByteOffset > 0;
+	let completed = true;
+
+	while (readPos < fileSize) {
+		const chunkFileOffset = readPos;
+		let slice: Buffer;
+		if (verifyBoundary) {
+			verifyBoundary = false;
+			const toRead = Math.min(chunkBuf.length, fileSize - readPos + 1);
+			const n = readSync(fd, chunkBuf, 0, toRead, readPos - 1);
+			if (n <= 0 || chunkBuf[0] !== 0x0a) {
+				return {
+					lines: [],
+					tailByteOffset: 0,
+					tailLineCount: 0,
+					checkpoints: [{ line: 0, byteOffset: 0 }],
+					boundaryOk: false,
+					completed: false,
+				};
+			}
+			slice = chunkBuf.subarray(1, n);
+			readPos += slice.length;
+		} else {
+			const toRead = Math.min(chunkBuf.length, fileSize - readPos);
+			const n = readSync(fd, chunkBuf, 0, toRead, readPos);
+			if (n <= 0) {
+				completed = false;
+				break;
+			}
+			slice = chunkBuf.subarray(0, n);
+			readPos += n;
+		}
+
+		let pos = 0;
+		while (pos < slice.length) {
+			const nl = slice.indexOf(0x0a, pos);
+			if (nl < 0) {
+				const tail = slice.subarray(pos);
+				pendingBytes = pendingBytes.length > 0 ? Buffer.concat([pendingBytes, tail]) : Buffer.from(tail);
+				break;
+			}
+			const lineEndFileByte = chunkFileOffset + nl + 1;
+			const segLen = nl - pos;
+			const hadPending = pendingBytes.length > 0;
+			const lineLen = (hadPending ? pendingBytes.length : 0) + segLen;
+
+			if (lineLen > 0) {
+				const lineIdx = currentLineCount++;
+				if (
+					currentLineCount % RUN_EVENTS_CHECKPOINT_STRIDE === 0 &&
+					currentLineCount > checkpoints[checkpoints.length - 1]!.line
+				) {
+					checkpoints.push({ line: currentLineCount, byteOffset: lineEndFileByte });
+				}
+				if (lineIdx >= from) {
+					try {
+						const text = hadPending
+							? (segLen > 0 ? Buffer.concat([pendingBytes, slice.subarray(pos, nl)]) : pendingBytes).toString("utf8")
+							: slice.toString("utf8", pos, nl);
+						lines.push(JSON.parse(text));
+					} catch {
+						/* partial or corrupt line */
+					}
+				}
+			}
+			if (hadPending) pendingBytes = EMPTY_BUFFER;
+
+			lastCompleteByteOffset = lineEndFileByte;
+			lastCompleteLineCount = currentLineCount;
+			pos = nl + 1;
+		}
+	}
+
+	if (pendingBytes.length > 0 && currentLineCount >= from) {
+		try {
+			lines.push(JSON.parse(pendingBytes.toString("utf8")));
+		} catch {
+			/* partial last line without trailing newline: picked up next time */
+		}
+	}
+
+	return {
+		lines,
+		tailByteOffset: lastCompleteByteOffset,
+		tailLineCount: lastCompleteLineCount,
+		checkpoints,
+		boundaryOk: true,
+		completed,
+	};
+}
+
 /** Raw events after line `from` (0-based), for live tails. */
 export function readRunEvents(bot: string, id: string, from = 0, home = homedir()): { lines: unknown[]; next: number } {
 	if (!isRunId(id)) return { lines: [], next: from };
-	let text = "";
+	const filePath = join(runsDir(bot, home), `${id}.events.jsonl`);
+	const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+	let fd: number;
 	try {
-		text = readFileSync(join(runsDir(bot, home), `${id}.events.jsonl`), "utf8");
+		fd = openSync(filePath, flags);
 	} catch {
+		runEventsCache.delete(filePath);
 		return { lines: [], next: from };
 	}
-	const all = text.split("\n").filter(Boolean);
-	const lines: unknown[] = [];
-	for (const line of all.slice(from)) {
-		try {
-			lines.push(JSON.parse(line));
-		} catch {
-			/* partial last line: picked up next time */
+
+	try {
+		const st = fstatSync(fd, { bigint: true });
+		if (!st.isFile()) {
+			runEventsCache.delete(filePath);
+			return { lines: [], next: from };
 		}
+		const fileSize = Number(st.size);
+		if (!Number.isSafeInteger(fileSize) || fileSize < 0) {
+			runEventsCache.delete(filePath);
+			return { lines: [], next: from };
+		}
+
+		if (!Number.isInteger(from) || from < 0) {
+			const all = readAllFromFd(fd, fileSize).split("\n").filter(Boolean);
+			const lines: unknown[] = [];
+			for (const line of all.slice(from)) {
+				try {
+					lines.push(JSON.parse(line));
+				} catch {
+					/* partial last line: picked up next time */
+				}
+			}
+			return { lines, next: from + lines.length };
+		}
+
+		const cached = getRunEventsCache(filePath);
+		const sameFile = cached !== undefined && cached.dev === st.dev && cached.ino === st.ino;
+		const appendedOrUnchanged =
+			sameFile &&
+			st.size >= cached.size &&
+			(st.size > cached.size || (st.mtimeNs === cached.mtimeNs && st.ctimeNs === cached.ctimeNs));
+
+		if (appendedOrUnchanged && from >= cached.tailLineCount && fileSize === cached.tailByteOffset) {
+			return { lines: [], next: from };
+		}
+
+		let startByteOffset = 0;
+		let startLineCount = 0;
+		let checkpoints: RunEventCheckpoint[] = [{ line: 0, byteOffset: 0 }];
+
+		if (appendedOrUnchanged) {
+			if (from >= cached.tailLineCount) {
+				startByteOffset = cached.tailByteOffset;
+				startLineCount = cached.tailLineCount;
+				checkpoints = cached.checkpoints.slice();
+			} else {
+				const cp = findCheckpoint(cached.checkpoints, from);
+				startByteOffset = cp.byteOffset;
+				startLineCount = cp.line;
+				const cpIdx = cached.checkpoints.indexOf(cp);
+				checkpoints = cpIdx >= 0 ? cached.checkpoints.slice(0, cpIdx + 1) : [{ line: 0, byteOffset: 0 }];
+			}
+		}
+
+		let scan = scanRunEventsFromOffset(fd, fileSize, from, startByteOffset, startLineCount, checkpoints);
+		if (!scan.boundaryOk) {
+			runEventsCache.delete(filePath);
+			scan = scanRunEventsFromOffset(fd, fileSize, from, 0, 0, [{ line: 0, byteOffset: 0 }]);
+		}
+
+		if (scan.completed) {
+			setRunEventsCache(filePath, {
+				dev: st.dev,
+				ino: st.ino,
+				size: st.size,
+				mtimeNs: st.mtimeNs,
+				ctimeNs: st.ctimeNs,
+				tailByteOffset: scan.tailByteOffset,
+				tailLineCount: scan.tailLineCount,
+				checkpoints: scan.checkpoints,
+			});
+		} else {
+			runEventsCache.delete(filePath);
+		}
+
+		return { lines: scan.lines, next: from + scan.lines.length };
+	} catch {
+		runEventsCache.delete(filePath);
+		return { lines: [], next: from };
+	} finally {
+		closeSync(fd);
 	}
-	return { lines, next: from + lines.length };
 }
 
 const READ_TOOLS = new Set(["Read"]);

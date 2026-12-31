@@ -340,4 +340,64 @@ describe("engine-working-set", () => {
 			rmSync(tempHome, { recursive: true, force: true });
 		}
 	});
+
+	test("prepareProviderWorkingSet fits repeated-Read history without dangling dedup references and updates messageListChars on mutation", async () => {
+		const { messageListChars } = await import("./engine-working-set.ts");
+		const repeatedBody = "line-data-for-dedup\n".repeat(120); // > 1024 chars
+		const messages: ConversationMessage[] = [{ type: "user", content: "inspect repeated reads" }];
+		for (let i = 0; i < 12; i++) {
+			messages.push({
+				type: "assistant",
+				content: `read step ${i}`,
+				toolCalls: [
+					{ id: `r-${i}`, name: "Read", input: { file_path: "same.ts", offset: 1, limit: 100 } },
+					{ id: `w-${i}`, name: "Write", input: { file_path: `out-${i}.ts`, content: "z".repeat(15_000) } },
+				],
+			});
+			messages.push({ type: "tool_result", toolCallId: `r-${i}`, toolName: "Read", content: repeatedBody });
+			messages.push({ type: "tool_result", toolCallId: `w-${i}`, toolName: "Write", content: "ok" });
+		}
+
+		// Force budget pressure even after Read deduplication, using a tight maxContextTokens.
+		const prepared = await prepareProviderWorkingSet({
+			opts: makeBaseOpts({ maxContextTokens: 18_000, maxTokens: 1_024, messages }),
+			messages: messages.slice(),
+			guard: createTurnGuardState(1_024),
+			operationManager: new LocalToolOperationManager(),
+			deferredSteering: undefined,
+			deferredSystems: undefined,
+			lastInput: 0,
+			inputBudgetFinalizing: false,
+			wallClockFinalizing: false,
+			reconcileOnlyNextAttempt: false,
+			contextOverflowScale: 1,
+			workingSetSummaryPending: false,
+			workingSetSummaryDisabled: false,
+		});
+
+		// Canonical working set retains full outputs (never dedup placeholders), and
+		// providerMessages must never point at an evicted Read anchor ID.
+		const survivingReadIds = new Set(
+			prepared.messages
+				.filter((m): m is Extract<ConversationMessage, { type: "tool_result" }> => m.type === "tool_result" && m.toolName === "Read")
+				.map((m) => m.toolCallId),
+		);
+		for (const m of prepared.messages) {
+			if (m.type === "tool_result" && m.toolName === "Read") {
+				expect(m.content).not.toContain("earlier Read ");
+			}
+		}
+		for (const m of prepared.providerMessages) {
+			if (m.type === "tool_result" && m.toolName === "Read") {
+				const ref = /earlier Read (r-\d+)/.exec(m.content);
+				if (ref) expect(survivingReadIds.has(ref[1]!)).toBe(true);
+			}
+		}
+
+		// Verify messageListChars reacts immediately when toolCalls input is replaced.
+		const beforeChars = messageListChars(messages);
+		const secondAssistant = messages[1] as Extract<ConversationMessage, { type: "assistant" }>;
+		secondAssistant.toolCalls![1]!.input = { file_path: "out-0.ts", content: "short" };
+		expect(messageListChars(messages)).toBeLessThan(beforeChars - 10_000);
+	});
 });

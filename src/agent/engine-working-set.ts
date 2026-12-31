@@ -15,10 +15,12 @@ import { readStoredGatewayBaseUrl } from "../auth/store.ts";
 import { matchCustomProvider } from "../provider/custom-providers.ts";
 import type { ConversationMessage, ToolDefinition } from "../types/core.ts";
 import {
+	contextBudgetFits,
 	fitContextBudget,
 	parseToolResultTrimMode,
 	resolveCompactionThreshold,
 	resolveRecentToolOutputCap,
+	toolCallsJsonLength,
 	trimAgedToolResults,
 	trimAgedToolResultsDependencyAware,
 } from "./compaction.ts";
@@ -81,7 +83,7 @@ export function messageListChars(messages: readonly ConversationMessage[]): numb
 		chars += m.content.length;
 		if (m.type === "assistant") {
 			if (m.thinking) chars += m.thinking.length;
-			if (m.toolCalls) chars += JSON.stringify(m.toolCalls).length;
+			if (m.toolCalls) chars += toolCallsJsonLength(m.toolCalls);
 		}
 	}
 	return chars;
@@ -224,6 +226,7 @@ export async function prepareProviderWorkingSet(deps: {
 	const revisionIndex = latestRevision(messages);
 	const budget = contextWindow - fixedTokens - (revisionIndex >= 0 ? revisionTokens : 0);
 	let outgoing = projectRepeatedReads(messages);
+	const hadRepeatedReads = outgoing !== messages;
 	const outgoingChars = messageListChars(outgoing);
 	const measuredDeltaChars =
 		deps.lastMeasuredChars !== undefined && deps.lastMeasuredChars > 0
@@ -235,15 +238,24 @@ export async function prepareProviderWorkingSet(deps: {
 		measuredDeltaChars !== undefined &&
 		lastInput + Math.ceil(measuredDeltaChars / 2.5) + 512 <=
 			contextWindow - opts.maxTokens - 1024;
-	const fitted = realFitsWindow
-		? { messages: outgoing, changed: false }
-		: fitContextBudget(outgoing, budget);
-	if (fitted.changed) {
-		// Fitting may remove the referenced result. Fit original records and
-		// rebuild references only among the surviving full outputs.
-		messages = outgoing === messages ? fitted.messages : fitContextBudget(messages, budget).messages;
-		outgoing = projectRepeatedReads(messages);
-		notifyCompaction(opts.model);
+	let fittedChanged = false;
+	if (!realFitsWindow) {
+		if (!hadRepeatedReads) {
+			const fitted = fitContextBudget(messages, budget);
+			if (fitted.changed) {
+				messages = fitted.messages;
+				outgoing = messages;
+				fittedChanged = true;
+				notifyCompaction(opts.model);
+			}
+		} else if (!contextBudgetFits(outgoing, budget)) {
+			// Fitting may remove the referenced result. Fit original records and
+			// rebuild references only among the surviving full outputs.
+			messages = fitContextBudget(messages, budget).messages;
+			outgoing = projectRepeatedReads(messages);
+			fittedChanged = true;
+			notifyCompaction(opts.model);
+		}
 	}
 
 	const providerMessageBase: ConversationMessage[] = guard.asyncPending
@@ -285,7 +297,7 @@ export async function prepareProviderWorkingSet(deps: {
 			? projectRevisionsPrefixStable(providerMessages)
 			: projectRevision(
 					providerMessages,
-					!fitted.changed && providerMessages === messages ? revisionIndex : undefined,
+					!fittedChanged && providerMessages === messages ? revisionIndex : undefined,
 				),
 		workingSetSummaryPending,
 		workingSetSummaryDisabled,
