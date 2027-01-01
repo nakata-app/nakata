@@ -715,6 +715,8 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		return `Preview opened: ${opened} (${req.mode ?? "preview"})`;
 	};
 	const frameCtl = createFrameController({
+		panelOverlay: reportPanel.overlay,
+		clearPanelImage: reportPanel.clearImage,
 		activeRenderView: (state, view) => reportPanel.draw(
 			state, view, activeRenderView, overlays.hasAnyOpen(), runtime.session.id,
 		),

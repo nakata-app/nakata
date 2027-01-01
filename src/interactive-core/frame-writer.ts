@@ -18,7 +18,8 @@ export interface TerminalFrame {
 	 * user-controlled bytes. Written outside the synchronized-update block so
 	 * native image escapes are not nested in DEC sync mode.
 	 */
-	rawOverlay?: string;
+	// Evaluate stateful placements only after backpressure has coalesced frames.
+	rawOverlay?: string | (() => string);
 }
 
 export interface OutputPort {
@@ -29,6 +30,7 @@ export interface OutputPort {
 
 export interface FrameWriter {
 	writeFrame(frame: TerminalFrame): void;
+	cancelPendingOverlay(): void;
 	dispose(): void;
 }
 
@@ -227,7 +229,7 @@ export function createFrameWriter(options: {
 		// targets what the user actually sees. Reported even when chunks is empty
 		// (an identical frame) since the on-screen content is still these lines.
 		options.onFrameCommitted?.(safeLines);
-		const overlay = frame.rawOverlay ?? "";
+		const overlay = typeof frame.rawOverlay === "function" ? frame.rawOverlay() : frame.rawOverlay ?? "";
 		if (chunks.length === 0 && overlay === "") return;
 		const body = chunks.join("");
 		if (chunks.length > 0) {
@@ -249,6 +251,10 @@ export function createFrameWriter(options: {
 
 	return {
 		writeFrame,
+		cancelPendingOverlay() {
+			pendingRawOverlay = null;
+			if (pendingFrame) pendingFrame.rawOverlay = undefined;
+		},
 		dispose,
 	};
 }

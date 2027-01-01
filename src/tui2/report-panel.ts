@@ -14,6 +14,9 @@ import { wrapLine } from "./shared/wrap-line.ts";
 import { fitAnsi, truncateAnsi } from "./view-chrome.ts";
 import type { Viewport, ViewState } from "./view-state.ts";
 
+import { detectTerminalImageProtocol } from "./terminal-image.ts";
+import { createImagePlacement, decodePanelImage, type PanelImage } from "./report-image.ts";
+
 const execute = promisify(execFile);
 const allowed = /\.(?:md|markdown|txt|log|json|html?|pdf|png|jpe?g|webp|gif|csv)$/i;
 const image = /\.(?:png|jpe?g|webp|gif)$/i;
@@ -62,6 +65,12 @@ async function readDocument(path: string) {
 		let text: string;
 		if (binary) {
 			const picture = image.test(path);
+			if (picture && detectTerminalImageProtocol() === "kitty") {
+				try {
+					const bitmap = await decodePanelImage(await file.readFile());
+					return { text: "", stamp, bitmap };
+				} catch { /* Keep the symbol renderer for unsupported images or missing converters. */ }
+			}
 			const cmd = picture ? "chafa" : "pdftotext";
 			const args = picture ? ["-f", "symbols", "-c", "256", "--animate", "off", "-s", "44x30", path] :
 				["-layout", "-f", "1", "-l", "30", path, "-"];
@@ -71,7 +80,7 @@ async function readDocument(path: string) {
 		} else {
 			text = clean(await file.readFile("utf8"));
 		}
-		return { text, stamp };
+		return { text, stamp, bitmap: undefined };
 	} finally { await file.close(); }
 }
 
@@ -89,7 +98,7 @@ export function chartTable(text: string) {
 }
 
 type Tab = {
-	path: string; text: string; stamp: string; offset: number;
+	path: string; text: string; stamp: string; offset: number; bitmap?: PanelImage;
 	mode: "preview" | "source" | "chart"; column: number;
 	cache?: { width: number; theme: Theme; lines: string[] };
 };
@@ -128,6 +137,8 @@ function rowsFor(tab: Tab, width: number, theme: Theme) {
 
 export function createReportPanel(cwd: () => string, refresh: () => void, notice: (text: string) => void) {
 	const tabs: Tab[] = [];
+	const placement = createImagePlacement();
+	let overlayForFrame = placement.clear;
 	let panelWidth = 0;
 	let narrowHidden = false;
 	const controls: { first: number; last: number; action: string }[] = [];
@@ -172,6 +183,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		} catch (err) {
 			if (tab === current() && tab.stamp !== "missing") {
 				tab.stamp = "missing";
+				tab.bitmap = undefined;
 				fail(err);
 				refresh();
 			}
@@ -297,6 +309,7 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		if (session !== undefined && id !== session) dispose();
 		session = id;
 		assistantLines.clear();
+		overlayForFrame = placement.clear;
 		view = { ...view, onAssistantLine: (row, content, rendered) => { assistantLines.set(row, { content, rendered }); } };
 		const { width, height, theme } = view;
 		const tab = current();
@@ -312,6 +325,8 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		const w = width - left - 3;
 		const body = rowsFor(tab, w, theme);
 		page = height - 4;
+		const bitmap = tab.bitmap;
+		if (bitmap) overlayForFrame = () => placement.place(bitmap, left, w, height - 4);
 		max = Math.max(0, body.length - page);
 		tab.offset = Math.max(0, Math.min(tab.offset, max));
 		const badge = tab.stamp === "missing" ? "ESKİ" : tab.mode === "chart" ? "GRAFİK" : tab.mode === "source" ? "KAYNAK" : "ÖNİZLEME";
@@ -410,5 +425,5 @@ export function createReportPanel(cwd: () => string, refresh: () => void, notice
 		}
 		return false;
 	}
-	return { draw, key, mouse, command, show, dispose, update };
+	return { draw, key, mouse, command, show, dispose, update, overlay: () => overlayForFrame, clearImage: placement.clear };
 }

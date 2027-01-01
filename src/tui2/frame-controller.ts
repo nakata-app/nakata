@@ -37,6 +37,8 @@ import { loadRecentWelcomeSessions, syncSessionTabs } from "./welcome-sessions.t
 
 export interface FrameControllerDeps {
 	activeRenderView: typeof renderView;
+	panelOverlay?: () => () => string;
+	clearPanelImage?: () => string;
 	turnState: TurnState;
 	overlays: TuiOverlayStore;
 	input: InputState;
@@ -146,6 +148,7 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 	});
 
 	const render = (): void => {
+		if (terminalSuspended) return;
 		const { width, height } = getDimensions();
 		const snapshot = deps.turnState.snapshot();
 		const transcriptScroll = deps.getTranscriptScroll();
@@ -252,6 +255,7 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 		});
 
 		writer.writeFrame({
+			rawOverlay: deps.panelOverlay?.(),
 			version: uiVersion,
 			lines,
 			cursor: { row: height, col: 0, visible: false },
@@ -312,6 +316,10 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 		scheduler.requestRender(uiVersion, inputFrame);
 	};
 
+	const clearImage = () => {
+		const erase = deps.clearPanelImage?.();
+		if (erase) (deps.output ?? process.stdout).write(erase);
+	};
 	const dispose = (): void => {
 		if (animTickTimer) {
 			clearInterval(animTickTimer);
@@ -319,6 +327,7 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 		}
 		scheduler.dispose();
 		writer.dispose();
+		clearImage();
 	};
 
 	return {
@@ -326,6 +335,7 @@ export function createFrameController(deps: FrameControllerDeps): FrameControlle
 		renderNow: render,
 		setTerminalSuspended: (suspended) => {
 			terminalSuspended = suspended;
+			if (suspended) { writer.cancelPendingOverlay(); clearImage(); }
 		},
 		setInputFrame: (active) => {
 			inputFrame = active;
