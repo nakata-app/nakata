@@ -2529,6 +2529,14 @@ export async function coreMain(hooks?: CoreMainOptions): Promise<void> {
 		runtime.shutdown();
 		process.exit(0);
 	});
+	// The terminal window/connection died (ssh drop, Terminal.app close):
+	// without this handler the process dies without writing closedAt, so the
+	// session sinks in the resume list below stale-but-tidy sessions.
+	process.once("SIGHUP", () => {
+		cleanup();
+		runtime.shutdown();
+		process.exit(0);
+	});
 	// The controlling terminal closed (stdin EOF): without a handler the TUI
 	// stays alive in raw mode forever as a detached orphan, keeping its wire
 	// listener (and the wrapper's restart loop) alive and accumulating stale

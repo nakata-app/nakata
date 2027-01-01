@@ -1242,8 +1242,12 @@ export function listSessions(
 				const seqDiff = (b.seq ?? 0) - (a.seq ?? 0);
 				if (seqDiff !== 0) return seqDiff;
 			}
-			const aKey = a.closedAt ?? a.mtimeMs;
-			const bKey = b.closedAt ?? b.mtimeMs;
+			// closedAt is authoritative when written; otherwise fall back to the
+			// last write time so sessions that died without a close record (crash,
+			// SIGKILL, terminal close) still rank by recency instead of sinking
+			// below stale-but-tidy sessions.
+			const aKey = a.closedAt ?? a.mtimeMs ?? 0;
+			const bKey = b.closedAt ?? b.mtimeMs ?? 0;
 			if (bKey !== aKey) return bKey - aKey;
 			return (b.seq ?? 0) - (a.seq ?? 0);
 		});
