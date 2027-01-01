@@ -1785,7 +1785,7 @@ function isTemporaryProjectCwd(cwd: string): boolean {
 		cwd.includes("-svelka-best-of-n-") ||
 		cwd.includes("/.nakata/worktrees/") ||
 		cwd.includes("/.nakata/peer-worktrees/")
-	);
+	) && !cwd.includes("/.nakata/rsi-worktrees/");
 }
 
 export interface ListRecentProjectsOptions {
