@@ -8,14 +8,13 @@ import { promisify } from "node:util";
 import stripAnsi from "strip-ansi";
 import type { ParsedKey, ParsedMouse } from "../termio/parse-keypress.ts";
 import { ansiVisibleWidth, renderMarkdown } from "./markdown.ts";
+import { createImagePlacement, decodePanelImage, type PanelImage } from "./report-image.ts";
 import { paint, paintBold, RESET } from "./shared/paint.ts";
 import type { Theme } from "./shared/theme.ts";
 import { wrapLine } from "./shared/wrap-line.ts";
+import { detectTerminalImageProtocol } from "./terminal-image.ts";
 import { fitAnsi, truncateAnsi } from "./view-chrome.ts";
 import type { Viewport, ViewState } from "./view-state.ts";
-
-import { detectTerminalImageProtocol } from "./terminal-image.ts";
-import { createImagePlacement, decodePanelImage, type PanelImage } from "./report-image.ts";
 
 const execute = promisify(execFile);
 const allowed = /\.(?:md|markdown|txt|log|json|html?|pdf|png|jpe?g|webp|gif|csv)$/i;

@@ -209,15 +209,17 @@ func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []strin
 	isHomeRoot := homeDir != "" && filepath.Clean(workspaceRoot) == filepath.Clean(homeDir)
 
 	type snapItem struct {
-		absPath   string
-		relPath   string
-		size      int64
-		mtimeNs   int64
-		ctimeNs   int64
-		ino       uint64
-		mode      fs.FileMode
-		execBit   bool
-		isTest    bool
+		absPath string
+		relPath string
+		size    int64
+		mtimeNs int64
+		ctimeNs int64
+		ino     uint64
+		dev     uint64
+		mode    fs.FileMode
+		stamp   string
+		execBit bool
+		isTest  bool
 	}
 	var items []snapItem
 
@@ -254,6 +256,9 @@ func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []strin
 			mtimeNs := finfo.ModTime().UnixNano()
 			mode := finfo.Mode()
 			ino, ctimeNs := fileStatMeta(finfo)
+			dev := fileStatDevice(finfo)
+			isTest := IsTestPath(relSlash)
+			stamp := fileStamp(size, mtimeNs, ctimeNs, ino, dev, mode)
 
 			if cacheMap != nil {
 				if cached, ok := cacheMap[relSlash]; ok &&
@@ -272,6 +277,24 @@ func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []strin
 					return nil
 				}
 			}
+			// Cross-process digest memo: reuse only on an exact stat stamp match.
+			if cached, ok := lookupCachedDigest(p, isTest, stamp); ok {
+				manifest[relSlash] = FileDigest{SHA256: cached.Digest, Size: size, Executable: cached.Executable}
+				if isTest {
+					baseline.TestFileHashes[relSlash] = cached.Digest
+					baseline.TestCaseCounts[relSlash] = cached.Cases
+					baseline.AssertionCounts[relSlash] = cached.Asserts
+					baseline.SkipMarkerCounts[relSlash] = cached.Skips
+				}
+				if cacheMap != nil {
+					cacheMap[relSlash] = CachedFileEntry{
+						Size: size, ModTimeNs: mtimeNs, CTimeNs: ctimeNs, Inode: ino, Mode: mode,
+						Digest: FileDigest{SHA256: cached.Digest, Size: size, Executable: cached.Executable},
+						IsTest: isTest, Cases: cached.Cases, Asserts: cached.Asserts, Skips: cached.Skips,
+					}
+				}
+				return nil
+			}
 
 			items = append(items, snapItem{
 				absPath: p,
@@ -280,9 +303,11 @@ func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []strin
 				mtimeNs: mtimeNs,
 				ctimeNs: ctimeNs,
 				ino:     ino,
+				dev:     dev,
 				mode:    mode,
+				stamp:   stamp,
 				execBit: mode&0o111 != 0,
-				isTest:  IsTestPath(relSlash),
+				isTest:  isTest,
 			})
 			return nil
 		})
@@ -346,6 +371,10 @@ func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []strin
 				baseline.AssertionCounts[it.relPath] = res.asserts
 				baseline.SkipMarkerCounts[it.relPath] = res.skips
 			}
+			rememberDigest(it.absPath, it.isTest, digestCacheEntry{
+				Stamp: it.stamp, Digest: res.digest.SHA256, Executable: res.digest.Executable,
+				Cases: res.cases, Asserts: res.asserts, Skips: res.skips,
+			})
 			if cacheMap != nil {
 				cacheMap[it.relPath] = CachedFileEntry{
 					Size:      it.size,
@@ -405,6 +434,7 @@ func CaptureWorkspaceSnapshotCached(workspaceRoot string, protectedPaths []strin
 			wg.Wait()
 		}
 	}
+	flushDigestCache()
 
 	if cacheMap != nil {
 		for k := range cacheMap {

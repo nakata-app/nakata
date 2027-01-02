@@ -175,6 +175,14 @@ func CheckToolTargetSafety(toolName string, input any, guardStateDir string, pro
 			return &v
 		}
 	}
+	if cachePath := snapshotDigestCachePath(); cachePath != "" && strings.Contains(serialized, cachePath) {
+		v := newViolation(
+			"guard_store_write_attempt",
+			fmt.Sprintf("tool `%s` attempted to reference guard digest cache `%s`", toolName, cachePath),
+			true,
+		)
+		return &v
+	}
 	if (lowerTool == "bash" || lowerTool == "shell") && tamperTargetRe.MatchString(serialized) {
 		if strings.Contains(serialized, ">") ||
 			strings.Contains(serialized, "rm ") ||
