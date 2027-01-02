@@ -14,7 +14,7 @@
 // The caller (TUI) accumulates them into UserMessage.images.
 
 import { spawnSync } from "node:child_process";
-import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, resolve } from "node:path";
 import type { ImageContent, UserMessage } from "../types/core.ts";
@@ -243,6 +243,33 @@ export function buildUserMessage(
  * left untouched. `firstIndex` seeds the placeholder numbering so a second
  * paste continues from the images already attached ([Image #2], ...).
  */
+function readFileUpToBytes(
+	abs: string,
+	maxBytes: number,
+): { buf: Buffer; tooLarge: boolean; bytesRead: number } {
+	const fd = openSync(abs, "r");
+	try {
+		const want = maxBytes + 1;
+		const tmp = Buffer.allocUnsafe(want);
+		let size = 0;
+		while (size < want) {
+			const n = readSync(fd, tmp, size, want - size, null);
+			if (n === 0) break;
+			size += n;
+		}
+		if (size > maxBytes) {
+			return { buf: Buffer.alloc(0), tooLarge: true, bytesRead: size };
+		}
+		return { buf: tmp.subarray(0, size), tooLarge: false, bytesRead: size };
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			/* already closed */
+		}
+	}
+}
+
 export function extractDroppedImages(
 	prompt: string,
 	cwd: string,
@@ -316,12 +343,17 @@ export function extractDroppedImages(
 				continue;
 			}
 			const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+			if (st.size > MAX_IMAGE_BYTES) {
+				errors.push(`${candidate}: image too large (${st.size} bytes, max 5MB)`);
+				continue;
+			}
 			try {
-				const buf = readFileSync(abs);
-				if (buf.length > MAX_IMAGE_BYTES) {
-					errors.push(`${candidate}: image too large (${buf.length} bytes, max 5MB)`);
+				const res = readFileUpToBytes(abs, MAX_IMAGE_BYTES);
+				if (res.tooLarge) {
+					errors.push(`${candidate}: image too large (${res.bytesRead}+ bytes, max 5MB)`);
 					continue;
 				}
+				const buf = res.buf;
 				images.push(
 					buildAttachedImage(
 						mimeType,
@@ -500,16 +532,21 @@ export function expandAtMentions(prompt: string, cwd: string): AtMentionResult {
 		const ext = extname(abs).toLowerCase();
 		const mimeType = IMAGE_MIME[ext];
 		if (mimeType) {
-			// Image file: read whole (capped at a sane size), base64-encode, return separately.
+			// Image file: reject oversized files before reading, and bound the fd read
+			// so a file growing between statSync and openSync cannot blow memory.
 			const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5MB cap per image
+			if (st.size > MAX_IMAGE_BYTES) {
+				errors.push(`${raw}: image too large (${st.size} bytes, max 5MB)`);
+				continue;
+			}
 			try {
-				const buf = readFileSync(abs);
-				if (buf.length > MAX_IMAGE_BYTES) {
-					errors.push(`${raw}: image too large (${buf.length} bytes, max 5MB)`);
+				const res = readFileUpToBytes(abs, MAX_IMAGE_BYTES);
+				if (res.tooLarge) {
+					errors.push(`${raw}: image too large (${res.bytesRead}+ bytes, max 5MB)`);
 					continue;
 				}
 				const name = raw.split("/").pop() ?? raw;
-				images.push(buildAttachedImage(mimeType, buf, name, abs));
+				images.push(buildAttachedImage(mimeType, res.buf, name, abs));
 			} catch {
 				errors.push(`${raw}: unreadable`);
 			}

@@ -11,6 +11,7 @@ import {
 	readSync,
 	renameSync,
 	rmSync,
+	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -114,6 +115,12 @@ function processAlive(pid: number): boolean {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
 	}
 }
+const PEER_DIR_CACHE_TTL_MS = 2_000;
+const peerDirCache = new Map<
+	string,
+	{ dirMtimeMs: number; checkedAt: number; records: Array<{ file: string; path: string; peer: PeerChannelPeer }> }
+>();
+
 function readJson<T>(path: string): T | null {
 	try {
 		assertSafePath(path);
@@ -121,7 +128,8 @@ function readJson<T>(path: string): T | null {
 		try {
 			const stats = fstatSync(fd);
 			if (!stats.isFile() || stats.size > MAX_RECORD_BYTES || (stats.mode & 0o077) !== 0) return null;
-			const bytes = Buffer.alloc(MAX_RECORD_BYTES + 1);
+			const want = Math.min(stats.size + 1, MAX_RECORD_BYTES + 1);
+			const bytes = Buffer.allocUnsafe(want);
 			let size = 0;
 			while (size < bytes.length) {
 				const count = readSync(fd, bytes, size, bytes.length - size, null);
@@ -244,31 +252,63 @@ export function listPeerChannels(
 ): PeerChannelPeer[] {
 	const root = channelRoot(cwd, channelHome);
 	const dir = peerDir(root);
-	if (!existsSync(dir)) return [];
-	const now = Date.now();
-	const peers: PeerChannelPeer[] = [];
-	let files: string[] = [];
+	let dirMtimeMs: number;
 	try {
 		assertSafePath(dir);
-		files = readdirSync(dir).filter((name) => SAFE_ID.test(name.replace(/\.json$/, "")));
+		dirMtimeMs = statSync(dir).mtimeMs;
 	} catch {
+		peerDirCache.delete(dir);
 		return [];
 	}
-	for (const file of files.slice(0, 128)) {
-		if (!file.endsWith(".json")) continue;
-		const path = join(dir, file);
-		const raw = readJson<unknown>(path);
-		if (!validPeer(raw)) continue;
+	const now = Date.now();
+	let cached = peerDirCache.get(dir);
+	if (!cached || cached.dirMtimeMs !== dirMtimeMs || now - cached.checkedAt >= PEER_DIR_CACHE_TTL_MS) {
+		let files: string[] = [];
+		try {
+			files = readdirSync(dir).filter((name) => SAFE_ID.test(name.replace(/\.json$/, "")));
+		} catch {
+			peerDirCache.delete(dir);
+			return [];
+		}
+		const records: Array<{ file: string; path: string; peer: PeerChannelPeer }> = [];
+		for (const file of files.slice(0, 128)) {
+			if (!file.endsWith(".json")) continue;
+			const path = join(dir, file);
+			const raw = readJson<unknown>(path);
+			if (!validPeer(raw)) continue;
+			records.push({ file, path, peer: raw });
+		}
+		cached = { dirMtimeMs, checkedAt: now, records };
+		if (peerDirCache.size >= 128 && !peerDirCache.has(dir)) {
+			const oldest = peerDirCache.keys().next().value;
+			if (oldest !== undefined) peerDirCache.delete(oldest);
+		}
+		peerDirCache.set(dir, cached);
+	}
+	const peers: PeerChannelPeer[] = [];
+	let removed = false;
+	for (let i = cached.records.length - 1; i >= 0; i--) {
+		const entry = cached.records[i]!;
+		const raw = entry.peer;
 		const live = now - raw.updatedAt <= PEER_LIVE_MS && processAlive(raw.pid);
 		if (!live) {
 			try {
-				unlinkSync(path);
+				unlinkSync(entry.path);
 			} catch {
 				// best effort stale-registry cleanup
 			}
+			cached.records.splice(i, 1);
+			removed = true;
 			continue;
 		}
 		peers.push(raw);
+	}
+	if (removed) {
+		try {
+			cached.dirMtimeMs = statSync(dir).mtimeMs;
+		} catch {
+			peerDirCache.delete(dir);
+		}
 	}
 	return peers.sort((a, b) => a.actor.localeCompare(b.actor));
 }
