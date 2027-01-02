@@ -94,24 +94,69 @@ export interface GoalVerdict {
 }
 
 /**
- * Lenient parse of the judge's reply: take the first {...} block and read
- * ok/reason/impossible with safe fallbacks. Returns null when no usable JSON
- * is present (the caller treats that as a judge error, never as "met").
+ * Lenient parse of the judge's reply: read ok/reason/impossible with safe
+ * fallbacks. Returns null when no usable JSON object is present (the caller
+ * treats that as a judge error, never as "met").
+ *
+ * The judge is instructed to reply with a bare JSON object, but real replies
+ * vary: prose around the JSON, a fenced ```json block, nested braces inside
+ * the reason string (the first {...} match then cuts the object short and
+ * JSON.parse fails), reasoning preambles, or several objects where only the
+ * one carrying "ok" is the verdict. Scan candidates from the end backwards
+ * (the verdict object, when present, is the reply's point) and take the last
+ * parseable object that actually has a boolean "ok".
  */
 export function parseGoalVerdict(text: string): GoalVerdict | null {
-	const match = text.match(/\{[\s\S]*?\}/);
-	if (!match) return null;
-	try {
-		const obj = JSON.parse(match[0]) as Record<string, unknown>;
-		if (typeof obj.ok !== "boolean") return null;
-		return {
-			ok: obj.ok,
-			reason: typeof obj.reason === "string" ? obj.reason : "",
-			impossible: obj.impossible === true,
-		};
-	} catch {
-		return null;
+	// Strip fenced blocks: prefer fenced JSON (explicit intent), then the
+	// whole text. Deduplicate identical candidates.
+	const stripped = text.replace(/```(?:json)?\s*([\s\S]*?)```/gi, "\n$1\n");
+	const candidates: string[] = [];
+	for (const source of new Set([stripped, text])) {
+		// Balanced-brace scan: only well-formed object spans become candidates,
+		// so braces inside string values cannot truncate an object.
+		const stack: Array<{ start: number; inString: boolean }> = [];
+		let inString = false;
+		let escaped = false;
+		for (let i = 0; i < source.length; i++) {
+			const ch = source[i]!;
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === "\\") {
+				escaped = inString;
+				continue;
+			}
+			if (ch === '"') {
+				inString = !inString;
+				continue;
+			}
+			if (inString) continue;
+			if (ch === "{") {
+				stack.push({ start: i, inString: false });
+			} else if (ch === "}" && stack.length > 0) {
+				const open = stack.pop()!;
+				candidates.push(source.slice(open.start, i + 1));
+			}
+		}
 	}
+	// Last-closed objects first: the verdict is the reply's conclusion, and a
+	// leading object (e.g. a quoted example) must never shadow it.
+	for (let i = candidates.length - 1; i >= 0; i--) {
+		try {
+			const obj = JSON.parse(candidates[i]!) as Record<string, unknown>;
+			if (typeof obj.ok === "boolean") {
+				return {
+					ok: obj.ok,
+					reason: typeof obj.reason === "string" ? obj.reason : "",
+					impossible: obj.impossible === true,
+				};
+			}
+		} catch {
+			/* not JSON; try the next candidate */
+		}
+	}
+	return null;
 }
 
 /**

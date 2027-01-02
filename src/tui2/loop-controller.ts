@@ -530,6 +530,11 @@ export function createLoopController(deps: LoopControllerDeps): LoopController {
 					model: runTurnDeps.modelRef.current,
 					systemPrompt: runTurnDeps.systemPromptRef.current,
 					maxTokens: 512,
+					// The verdict must be a single short JSON object; reasoning
+					// effort only adds thinking tokens that can crowd out the
+					// answer inside the 512-token cap and hide the verdict from
+					// parseGoalVerdict ("no parsable verdict").
+					reasoningEffort: "low",
 					tools: [],
 					executeTool: async () => ({ content: "" }),
 					toolIsConcurrencySafe: () => false,
