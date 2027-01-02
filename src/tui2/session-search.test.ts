@@ -12,6 +12,7 @@ import {
 	filteredSessionPanelItems,
 	filteredSessionPickerItems,
 	handleSessionPickerKey,
+	matchedSessionItems,
 	matchedSessionPickerItems,
 	matchSessionQuery,
 	normalizeSessionSearchText,
@@ -534,5 +535,63 @@ describe("concurrent-session fork conflict prompt & preview cleanup", () => {
 			content: "Fix auth redirect\n\n[dynamic task context]\nmode=auto\n[standing user preferences]\nfoo",
 		});
 		expect(resumePreview(raw)).toBe("Fix auth redirect");
+	});
+});
+
+describe("session search cache invalidation & edge parity", () => {
+	test("invalidates WeakMap cache on in-place searchEntries.push() and workState.push()", () => {
+		const item = {
+			id: "sess-mutate-1",
+			seq: 42,
+			title: "Initial title",
+			workState: ["goal one"],
+			searchEntries: [
+				{ role: "user", display: "hello world", norm: "hello world" },
+			] as Array<{ role: "user" | "assistant"; display: string; norm: string }>,
+		};
+		expect(matchedSessionItems([item], "mutated-token")).toEqual([]);
+		expect(matchedSessionItems([item], "second-goal")).toEqual([]);
+
+		item.searchEntries.push({
+			role: "assistant",
+			display: "found mutated-token here",
+			norm: "found mutated-token here",
+		});
+		const afterPush = matchedSessionItems([item], "mutated-token");
+		expect(afterPush.length).toBe(1);
+		expect(afterPush[0]?.match.tier).toBe(1);
+		expect(afterPush[0]?.match.messageNumber).toBe(2);
+
+		item.workState.push("second-goal");
+		const afterGoalPush = matchedSessionItems([item], "second-goal");
+		expect(afterGoalPush.length).toBe(1);
+		expect(afterGoalPush[0]?.match.tier).toBe(0);
+	});
+
+	test("preserves Turkish folding, punctuation qLoose, and scoped id:/#seq/@source filters", () => {
+		const trItem = {
+			id: "abc-999-xyz",
+			seq: 77,
+			source: "claude" as const,
+			title: "Şirket İstatistikleri (2026)",
+			firstUserLine: "Öğrenci başarısı, %95!",
+		};
+		const localItem = {
+			id: "local-111",
+			seq: 12,
+			source: "local" as const,
+			title: "Şirket İstatistikleri",
+		};
+		// Turkish folding + punctuation loose match
+		const trHits = matchedSessionItems([trItem], "ogrenci basarisi 95");
+		expect(trHits.length).toBe(1);
+		expect(trHits[0]?.match.tier).toBe(0);
+
+		// Scoped @source + id:/#seq
+		expect(matchedSessionItems([trItem, localItem], "@claude istatistikleri").map((m) => m.item.id)).toEqual(["abc-999-xyz"]);
+		expect(matchedSessionItems([trItem, localItem], "id:abc").map((m) => m.item.id)).toEqual(["abc-999-xyz"]);
+		expect(matchedSessionItems([trItem, localItem], "#77").map((m) => m.item.id)).toEqual(["abc-999-xyz"]);
+		// title: scope must not match idNorm
+		expect(matchedSessionItems([trItem], "title:abc-999-xyz")).toEqual([]);
 	});
 });

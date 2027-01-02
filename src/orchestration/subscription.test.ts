@@ -285,3 +285,68 @@ test("searchRecallContext supports metadata matching when includeMetadata is tru
   expect(withMeta.length).toBe(1);
   expect(withMeta[0]?.metadata?.commitSha).toBe("abcde7890");
 });
+
+test("spilled events cache invalidates on external file append, handles corrupt/missing spill files, and deduplicates via Set", async () => {
+  const { appendFileSync, writeFileSync } = await import("node:fs");
+  const { appendMessage, getSessionEntry, resolveSessionPath } = await import("../session/store.ts");
+
+  const manager = createSubscriptionManager(
+    "router-cache",
+    { spillThresholdTokens: 50, recallDepth: 2 },
+    TEST_CWD,
+    TEST_HOME,
+  );
+  const sub = manager.subscribe("task-cache", "worker-1", "ci");
+
+  for (let i = 0; i < 6; i++) {
+    await manager.processEvent({
+      taskId: "task-cache",
+      eventId: `evt-${i}`,
+      triggerType: "ci",
+      content: `Build payload ${i} ${"x".repeat(80)}`,
+    });
+  }
+  expect(sub.spilledContextRefs.length).toBe(1);
+
+  // Warm cache & verify recall
+  const initialRecall = await manager.getQueuedEvents("task-cache");
+  expect(initialRecall.length).toBe(6);
+
+  // Duplicate eventId in spilled events must be deduplicated
+  const dupDecision = await manager.processEvent({
+    taskId: "task-cache",
+    eventId: "evt-0",
+    triggerType: "ci",
+    content: "duplicate",
+  });
+  expect(dupDecision.reason).toBe("Duplicate event already recorded");
+
+  // External append to spill file must invalidate stat guard (size/mtimeMs)
+  const spillId = sub.spilledContextRefs[0]!;
+  const spillPath = getSessionEntry(spillId, TEST_CWD, TEST_HOME)?.path ?? resolveSessionPath(TEST_CWD, spillId, TEST_HOME);
+  const externalEv = {
+    type: "event",
+    taskId: "task-cache",
+    eventId: "evt-external",
+    triggerType: "ci",
+    content: "External appended event",
+    timestamp: Date.now(),
+  };
+  appendMessage(
+    { id: spillId, path: spillPath },
+    { type: "system", content: `SUBSCRIPTION_SPILL:${JSON.stringify([externalEv])}` },
+  );
+  // Corrupt line appended too — should be skipped without throwing
+  appendFileSync(spillPath, `${JSON.stringify({ type: "system", content: "SUBSCRIPTION_SPILL:{broken" })}\n`);
+
+  const afterExternal = await manager.getQueuedEvents("task-cache");
+  expect(afterExternal.some((e) => e.eventId === "evt-external")).toBe(true);
+
+  // Missing spill file must not crash and must not cache stale failure
+  writeFileSync(spillPath, "");
+  const afterTruncate = await manager.getQueuedEvents("task-cache");
+  expect(afterTruncate.length).toBe(sub.contextBuffer.length);
+
+  // Unsubscribe cleans up cache
+  expect(manager.unsubscribe("task-cache")).toBe(true);
+});

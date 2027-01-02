@@ -33,12 +33,12 @@ export function estimateTokensByCategory(
 	};
 }
 import { CACHE_BREAK_LEDGER } from "../../provider/cache-guard.ts";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import {
 	resolveInstructionBudgetChars,
 	getMemoryFiles,
 } from "../../utils/instruction-files.ts";
-import { statSync } from "node:fs";
+import { summarizeCacheBreaks } from "./cache-break-ledger.ts";
 
 /** Health score: 0-100, higher = healthier context. */
 function healthScore(
@@ -77,27 +77,8 @@ function bar(pct: number, width = 20): string {
 }
 
 /** Count cache breaks in last 24h from ledger. */
-function countCacheBreaks(now = Date.now()): { count: number; lost: number } {
-	let lines: string[];
-	try {
-		lines = readFileSync(CACHE_BREAK_LEDGER, "utf8").trim().split("\n");
-	} catch {
-		return { count: 0, lost: 0 };
-	}
-	const dayAgo = now - 24 * 60 * 60 * 1000;
-	let count = 0;
-	let lost = 0;
-	for (const line of lines) {
-		try {
-			const e = JSON.parse(line) as { ts?: string; droppedTokens?: number };
-			const t = e.ts ? Date.parse(e.ts) : Number.NaN;
-			if (!Number.isFinite(t) || t < dayAgo) continue;
-			count++;
-			lost += e.droppedTokens ?? 0;
-		} catch {
-			/* skip corrupt line */
-		}
-	}
+function countCacheBreaks(now = Date.now(), ledgerPath = CACHE_BREAK_LEDGER): { count: number; lost: number } {
+	const { count, lost } = summarizeCacheBreaks(now, ledgerPath);
 	return { count, lost };
 }
 

@@ -337,7 +337,10 @@ export function startBoardTui(options: BoardTuiOptions): void {
 	/** Re-read Svelka sessions for the sessions panel (best-effort; never throws). */
 	function reloadSessions(message?: string): void {
 		try {
-			state.sessions = buildWorkbenchSnapshot({ cwd }).sessions;
+			state.sessions = buildWorkbenchSnapshot({
+				cwd,
+				include: { sessions: true, chat: false, git: false },
+			}).sessions;
 		} catch (err) {
 			state.sessions = [];
 			message = `sessions error: ${(err as Error).message}`;
@@ -381,7 +384,11 @@ export function startBoardTui(options: BoardTuiOptions): void {
 			const files = state.files ?? [];
 			const focus = state.fileFocus ?? 0;
 			const selectedFile = files[focus]?.path;
-			const snap = buildWorkbenchSnapshot({ cwd, selectedFile });
+			const snap = buildWorkbenchSnapshot({
+				cwd,
+				selectedFile,
+				include: { sessions: false, chat: false, git: true },
+			});
 			state.files = snap.changes;
 			state.fileDiff = snap.diff;
 			const n = snap.changes.length;
@@ -398,7 +405,11 @@ export function startBoardTui(options: BoardTuiOptions): void {
 	/** Load a session's conversation into the chat panel (best-effort). */
 	function reloadChat(sessionId: string, title: string, message?: string): void {
 		try {
-			const snap = buildWorkbenchSnapshot({ cwd, selectedSessionId: sessionId });
+			const snap = buildWorkbenchSnapshot({
+				cwd,
+				selectedSessionId: sessionId,
+				include: { sessions: false, chat: true, git: false },
+			});
 			state.chatSessionId = sessionId;
 			state.chatTitle = title;
 			state.chatMessages = snap.chat;

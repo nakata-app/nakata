@@ -93,29 +93,27 @@ export function normalizeSessionSearchText(text: string): string {
 		.trim();
 }
 
+const ASCII_ONLY_RE = /[^\x20-\x7e]/;
+
 /** Punctuation-tolerant view of normalized text so sentences match across punctuation differences. */
 function looseText(norm: string): string {
-	return norm
-		.replace(/[^\p{L}\p{N}#@:/_-]+/gu, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+	const cleaned = ASCII_ONLY_RE.test(norm)
+		? norm.replace(/[^a-zA-Z0-9#@:/_-]+/g, " ")
+		: norm.replace(/[^\p{L}\p{N}#@:/_-]+/gu, " ");
+	return cleaned.replace(/\s+/g, " ").trim();
 }
 
 function tokenizeWords(norm: string): string[] {
-	return norm
-		.replace(/[^\p{L}\p{N}]+/gu, " ")
-		.trim()
-		.split(" ")
-		.filter(Boolean);
+	if (!norm) return [];
+	return (ASCII_ONLY_RE.test(norm)
+		? norm.split(/[^a-zA-Z0-9]+/)
+		: norm.split(/[^\p{L}\p{N}]+/u)
+	).filter(Boolean);
 }
 
 /** Match shortcut/initialism (e.g. "nm" -> "nakata mobile", "cli res" -> "nakata cli resume"). */
-function matchesShortcut(haystackNorm: string, queryNorm: string): boolean {
-	const words = tokenizeWords(haystackNorm);
-	if (words.length === 0) return false;
-
-	const qTerms = tokenizeWords(queryNorm);
-	if (qTerms.length === 0) return false;
+function matchesShortcutWords(words: string[], qTerms: string[]): boolean {
+	if (words.length === 0 || qTerms.length === 0) return false;
 
 	// Multi-token word-prefix shortcut: every query token is a prefix of a distinct word.
 	if (qTerms.length > 1) {
@@ -240,13 +238,53 @@ export interface MatchedSessionItem<T extends SearchableSessionItem> {
 	match: SessionSearchMatch;
 }
 
-function buildHeaderCandidates(item: SearchableSessionItem): Array<{
+interface PreparedHeaderCandidate {
 	source: "title" | "you" | "goal";
 	display: string;
 	norm: string;
 	loose: string;
-}> {
-	const out: Array<{ source: "title" | "you" | "goal"; display: string; norm: string; loose: string }> = [];
+	words?: string[];
+}
+
+interface PreparedTranscriptCandidate {
+	source: "you" | "assistant";
+	display: string;
+	norm: string;
+	loose: string;
+	words?: string[];
+	messageNumber: number;
+	messageTotal: number;
+}
+
+interface PreparedSession {
+	id: string;
+	seq: number | undefined;
+	idNorm: string;
+	seqText: string;
+	seqHash: string;
+	source: SearchableSessionItem["source"];
+	title: string | undefined;
+	firstUserLine: string | undefined;
+	label: string | undefined;
+	workspaceLabel: string | undefined;
+	workState: string[] | undefined;
+	workStateLen: number;
+	lastContent: string | undefined;
+	recap: string | undefined;
+	searchEntries: SearchableSessionEntry[] | undefined;
+	searchEntriesLen: number;
+	headers: PreparedHeaderCandidate[];
+	transcript: PreparedTranscriptCandidate[];
+}
+
+const preparedSessionCache = new WeakMap<SearchableSessionItem, PreparedSession>();
+
+function getCandidateWords(candidate: { norm: string; words?: string[] }): string[] {
+	return (candidate.words ??= tokenizeWords(candidate.norm));
+}
+
+function buildHeaderCandidates(item: SearchableSessionItem): PreparedHeaderCandidate[] {
+	const out: PreparedHeaderCandidate[] = [];
 	const push = (source: "title" | "you" | "goal", text: string | undefined) => {
 		if (!text) return;
 		const display = text.replace(/\s+/g, " ").trim();
@@ -270,14 +308,7 @@ function buildHeaderCandidates(item: SearchableSessionItem): Array<{
 	return out;
 }
 
-function buildTranscriptCandidates(item: SearchableSessionItem): Array<{
-	source: "you" | "assistant";
-	display: string;
-	norm: string;
-	loose: string;
-	messageNumber: number;
-	messageTotal: number;
-}> {
+function buildTranscriptCandidates(item: SearchableSessionItem): PreparedTranscriptCandidate[] {
 	if (item.searchEntries && item.searchEntries.length > 0) {
 		const total = item.searchEntries.length;
 		return item.searchEntries.map((entry, idx) => ({
@@ -289,14 +320,7 @@ function buildTranscriptCandidates(item: SearchableSessionItem): Array<{
 			messageTotal: total,
 		}));
 	}
-	const fallback: Array<{
-		source: "you" | "assistant";
-		display: string;
-		norm: string;
-		loose: string;
-		messageNumber: number;
-		messageTotal: number;
-	}> = [];
+	const fallback: PreparedTranscriptCandidate[] = [];
 	for (const text of [item.lastContent, item.recap]) {
 		if (!text) continue;
 		const display = text.replace(/\s+/g, " ").trim();
@@ -316,7 +340,63 @@ function buildTranscriptCandidates(item: SearchableSessionItem): Array<{
 	return fallback;
 }
 
+function getPreparedSession(item: SearchableSessionItem): PreparedSession {
+	const searchEntriesLen = item.searchEntries?.length ?? 0;
+	const workStateLen = item.workState?.length ?? 0;
+	const cached = preparedSessionCache.get(item);
+	if (
+		cached &&
+		cached.searchEntries === item.searchEntries &&
+		cached.searchEntriesLen === searchEntriesLen &&
+		cached.title === item.title &&
+		cached.firstUserLine === item.firstUserLine &&
+		cached.label === item.label &&
+		cached.workspaceLabel === item.workspaceLabel &&
+		cached.workState === item.workState &&
+		cached.workStateLen === workStateLen &&
+		cached.lastContent === item.lastContent &&
+		cached.recap === item.recap &&
+		cached.id === item.id &&
+		cached.seq === item.seq &&
+		cached.source === item.source
+	) {
+		return cached;
+	}
+	const prepared: PreparedSession = {
+		id: item.id,
+		seq: item.seq,
+		idNorm: item.id.toLowerCase(),
+		seqText: item.seq != null ? `${item.seq}` : "",
+		seqHash: item.seq != null ? `#${item.seq}` : "",
+		source: item.source,
+		title: item.title,
+		firstUserLine: item.firstUserLine,
+		label: item.label,
+		workspaceLabel: item.workspaceLabel,
+		workState: item.workState,
+		workStateLen,
+		lastContent: item.lastContent,
+		recap: item.recap,
+		searchEntries: item.searchEntries,
+		searchEntriesLen,
+		headers: buildHeaderCandidates(item),
+		transcript: buildTranscriptCandidates(item),
+	};
+	preparedSessionCache.set(item, prepared);
+	return prepared;
+}
+
 type QueryScope = "all" | "title" | "you" | "assistant" | "id" | "seq";
+
+interface CompiledQuery {
+	scope: QueryScope;
+	q: string;
+	sourceFilter?: string;
+	qLoose: string;
+	terms: string[];
+	longestTerm: string;
+	qWords: string[];
+}
 
 function parseQueryShortcut(q: string): { scope: QueryScope; body: string; sourceFilter?: string } {
 	if (q.startsWith("@")) {
@@ -342,54 +422,65 @@ function parseQueryShortcut(q: string): { scope: QueryScope; body: string; sourc
 	return { scope: "all", body: q };
 }
 
-/** Match a single session against a query string (sentence, phrase, keywords, shortcut/acronym, id, or #seq). */
-export function matchSessionQuery(
-	item: SearchableSessionItem,
-	rawQuery: string,
-): SessionSearchMatch | null {
-	const normalized = normalizeSessionSearchText(rawQuery);
-	if (!normalized) return { tier: 0, inTranscript: false };
-
+function compileSessionQuery(normalized: string): CompiledQuery {
 	const parsed = parseQueryShortcut(normalized);
-	if (parsed.sourceFilter && (item.source ?? "local") !== parsed.sourceFilter) {
+	const q = parsed.body;
+	const qLoose = q ? looseText(q) : "";
+	const terms = q ? (qLoose || q).split(" ").filter(Boolean) : [];
+	const longestTerm = terms.length > 0
+		? terms.reduce((a, b) => (b.length > a.length ? b : a), terms[0]!)
+		: "";
+	const qWords = q ? tokenizeWords(q) : [];
+	return {
+		scope: parsed.scope,
+		q,
+		sourceFilter: parsed.sourceFilter,
+		qLoose,
+		terms,
+		longestTerm,
+		qWords,
+	};
+}
+
+function matchPreparedSession(
+	prepared: PreparedSession,
+	compiled: CompiledQuery,
+): SessionSearchMatch | null {
+	if (compiled.sourceFilter && (prepared.source ?? "local") !== compiled.sourceFilter) {
 		return null;
 	}
-	const q = parsed.body;
+	const q = compiled.q;
 	if (!q) return { tier: 0, inTranscript: false };
 
-	const idNorm = item.id.toLowerCase();
-	const seqText = item.seq != null ? `${item.seq}` : "";
-	const seqHash = item.seq != null ? `#${item.seq}` : "";
+	const { idNorm, seqText, seqHash } = prepared;
 
-	if (parsed.scope === "seq") {
+	if (compiled.scope === "seq") {
 		if (seqText === q) return { tier: 0, inTranscript: false };
 		if (seqText.startsWith(q) || seqText.includes(q)) return { tier: 3, inTranscript: false };
 		return null;
 	}
-	if (parsed.scope === "id") {
+	if (compiled.scope === "id") {
 		if (idNorm.startsWith(q)) return { tier: 0, inTranscript: false };
 		if (idNorm.includes(q)) return { tier: 3, inTranscript: false };
 		return null;
 	}
 
-	const allHeaders = buildHeaderCandidates(item);
-	const allTranscript = buildTranscriptCandidates(item);
 	const headers =
-		parsed.scope === "you"
-			? allHeaders.filter((h) => h.source === "you")
-			: parsed.scope === "assistant"
+		compiled.scope === "you"
+			? prepared.headers.filter((h) => h.source === "you")
+			: compiled.scope === "assistant"
 				? []
-				: allHeaders;
+				: prepared.headers;
 	const transcript =
-		parsed.scope === "title"
+		compiled.scope === "title"
 			? []
-			: parsed.scope === "you"
-				? allTranscript.filter((t) => t.source === "you")
-				: parsed.scope === "assistant"
-					? allTranscript.filter((t) => t.source === "assistant")
-					: allTranscript;
+			: compiled.scope === "you"
+				? prepared.transcript.filter((t) => t.source === "you")
+				: compiled.scope === "assistant"
+					? prepared.transcript.filter((t) => t.source === "assistant")
+					: prepared.transcript;
 
-	const qLoose = looseText(q);
+	const { qLoose, terms, longestTerm, qWords } = compiled;
 
 	// Tier 0: exact phrase/sentence in header / title / first prompt / goal.
 	for (const h of headers) {
@@ -417,9 +508,7 @@ export function matchSessionQuery(
 		}
 	}
 
-	const terms = (qLoose || q).split(" ").filter(Boolean);
 	if (terms.length > 1) {
-		const longestTerm = terms.reduce((a, b) => (b.length > a.length ? b : a), terms[0]!);
 		// Tier 2: all query words within a single header or single chat message.
 		for (const h of headers) {
 			if (terms.every((term) => h.norm.includes(term) || h.loose.includes(term))) {
@@ -447,7 +536,7 @@ export function matchSessionQuery(
 
 	// Tier 3a: session id or #seq match (only in unscoped queries).
 	if (
-		parsed.scope === "all" &&
+		compiled.scope === "all" &&
 		(idNorm.includes(q) || (seqText && (seqText.includes(q) || seqHash.includes(q))))
 	) {
 		return { tier: 3, inTranscript: false };
@@ -455,55 +544,106 @@ export function matchSessionQuery(
 
 	// Tier 3b: multi-word query spanning multiple turns across the conversation.
 	if (terms.length > 1) {
-		const allHaystacks = [
-			...headers.map((h) => ({ inTranscript: false as const, ...h, messageNumber: undefined, messageTotal: undefined })),
-			...transcript.map((t) => ({ inTranscript: true as const, ...t })),
-		];
-		const everyTermFound = terms.every((term) =>
-			allHaystacks.some((entry) => entry.norm.includes(term) || entry.loose.includes(term)) ||
-			(parsed.scope === "all" && (idNorm.includes(term) || (seqHash && seqHash.includes(term)))),
-		);
-		if (everyTermFound) {
-			const longestTerm = terms.reduce((a, b) => (b.length > a.length ? b : a), terms[0]!);
-			const hit =
-				allHaystacks.find((entry) => entry.norm.includes(longestTerm) || entry.loose.includes(longestTerm)) ??
-				allHaystacks[0];
+		const termMatched = (term: string): boolean => {
+			for (const h of headers) {
+				if (h.norm.includes(term) || h.loose.includes(term)) return true;
+			}
+			for (const t of transcript) {
+				if (t.norm.includes(term) || t.loose.includes(term)) return true;
+			}
+			return compiled.scope === "all" && (idNorm.includes(term) || (Boolean(seqHash) && seqHash.includes(term)));
+		};
+		if (terms.every(termMatched)) {
+			let hitHeader: PreparedHeaderCandidate | undefined;
+			for (const h of headers) {
+				if (h.norm.includes(longestTerm) || h.loose.includes(longestTerm)) {
+					hitHeader = h;
+					break;
+				}
+			}
+			if (hitHeader) {
+				return {
+					tier: 3,
+					inTranscript: false,
+					source: hitHeader.source,
+					snippet: clipSearchSnippet(hitHeader.display, longestTerm),
+				};
+			}
+			let hitTranscript: PreparedTranscriptCandidate | undefined;
+			for (const t of transcript) {
+				if (t.norm.includes(longestTerm) || t.loose.includes(longestTerm)) {
+					hitTranscript = t;
+					break;
+				}
+			}
+			if (hitTranscript) {
+				return {
+					tier: 3,
+					inTranscript: true,
+					source: hitTranscript.source,
+					snippet: clipSearchSnippet(hitTranscript.display, longestTerm),
+					messageNumber: hitTranscript.messageNumber,
+					messageTotal: hitTranscript.messageTotal,
+				};
+			}
+			const firstHeader = headers[0];
+			if (firstHeader) {
+				return {
+					tier: 3,
+					inTranscript: false,
+					source: firstHeader.source,
+					snippet: clipSearchSnippet(firstHeader.display, longestTerm),
+				};
+			}
+			const firstTranscript = transcript[0];
 			return {
 				tier: 3,
-				inTranscript: hit?.inTranscript ?? false,
-				source: hit?.source,
-				snippet: hit ? clipSearchSnippet(hit.display, longestTerm) : undefined,
-				messageNumber: hit?.messageNumber,
-				messageTotal: hit?.messageTotal,
+				inTranscript: Boolean(firstTranscript),
+				source: firstTranscript?.source,
+				snippet: firstTranscript ? clipSearchSnippet(firstTranscript.display, longestTerm) : undefined,
+				messageNumber: firstTranscript?.messageNumber,
+				messageTotal: firstTranscript?.messageTotal,
 			};
 		}
 	}
 
 	// Tier 4: shortcut / acronym / word-prefix / tight fuzzy match (e.g. "nm" -> "nakata mobile").
-	for (const h of headers) {
-		if (matchesShortcut(h.norm, q)) {
-			return {
-				tier: 4,
-				inTranscript: false,
-				source: h.source,
-				snippet: clipSearchSnippet(h.display, q),
-			};
+	if (qWords.length > 0) {
+		for (const h of headers) {
+			if (matchesShortcutWords(getCandidateWords(h), qWords)) {
+				return {
+					tier: 4,
+					inTranscript: false,
+					source: h.source,
+					snippet: clipSearchSnippet(h.display, q),
+				};
+			}
 		}
-	}
-	for (const t of transcript) {
-		if (matchesShortcut(t.norm, q)) {
-			return {
-				tier: 4,
-				inTranscript: true,
-				source: t.source,
-				snippet: clipSearchSnippet(t.display, q),
-				messageNumber: t.messageNumber,
-				messageTotal: t.messageTotal,
-			};
+		for (const t of transcript) {
+			if (matchesShortcutWords(getCandidateWords(t), qWords)) {
+				return {
+					tier: 4,
+					inTranscript: true,
+					source: t.source,
+					snippet: clipSearchSnippet(t.display, q),
+					messageNumber: t.messageNumber,
+					messageTotal: t.messageTotal,
+				};
+			}
 		}
 	}
 
 	return null;
+}
+
+/** Match a single session against a query string (sentence, phrase, keywords, shortcut/acronym, id, or #seq). */
+export function matchSessionQuery(
+	item: SearchableSessionItem,
+	rawQuery: string,
+): SessionSearchMatch | null {
+	const normalized = normalizeSessionSearchText(rawQuery);
+	if (!normalized) return { tier: 0, inTranscript: false };
+	return matchPreparedSession(getPreparedSession(item), compileSessionQuery(normalized));
 }
 
 /** Filter and rank a session list by query, preserving recency order inside each match tier. */
@@ -518,10 +658,11 @@ export function matchedSessionItems<T extends SearchableSessionItem>(
 			match: { tier: 0, inTranscript: false },
 		}));
 	}
+	const compiled = compileSessionQuery(q);
 	const hits: Array<{ matched: MatchedSessionItem<T>; originalIndex: number }> = [];
 	for (let i = 0; i < sessions.length; i++) {
 		const item = sessions[i]!;
-		const match = matchSessionQuery(item, q);
+		const match = matchPreparedSession(getPreparedSession(item), compiled);
 		if (match) hits.push({ matched: { item, match }, originalIndex: i });
 	}
 	hits.sort((a, b) => (a.matched.match.tier - b.matched.match.tier) || (a.originalIndex - b.originalIndex));

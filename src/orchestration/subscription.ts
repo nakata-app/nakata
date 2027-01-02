@@ -6,7 +6,7 @@
 // - Speculative execution
 
 import type { RouterEvent, RouteDecision } from "./router.ts";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { createSession, appendMessage, readSession, getSessionEntry, resolveSessionPath } from "../session/store.ts";
 import type { SessionHandle } from "../session/types.ts";
 import { runtimeHome } from "../profile/runtime.ts";
@@ -106,6 +106,18 @@ export interface SubscriptionDeliveryHealthSnapshot {
 	}>;
 }
 
+interface SpilledEventsCacheEntry {
+	refsKey: string;
+	stats: Array<{ path: string; size: number; mtimeMs: number }>;
+	events: SubscriptionEvent[];
+	eventIds: Set<string>;
+}
+
+const EMPTY_SPILLED_ENTRY: { events: SubscriptionEvent[]; eventIds: Set<string> } = {
+	events: [],
+	eventIds: new Set<string>(),
+};
+
 export class SubscriptionManager {
 	private subscriptions: Map<string, Subscription> = new Map();
 	private config: SubscriptionConfig;
@@ -113,6 +125,8 @@ export class SubscriptionManager {
 	private cwd: string;
 	private home: string;
 	private spillSessions = new Map<string, SessionHandle>();
+	private spilledEventsCache = new Map<string, SpilledEventsCacheEntry>();
+	private deliveredSetCache = new WeakMap<Subscription, { len: number; ref: string[] | undefined; set: Set<string> }>();
 	private routerSession?: SessionHandle;
 	private lastPersistedState = "";
 	private speculativeCache: Map<string, SpeculativeResult> = new Map();
@@ -244,12 +258,16 @@ export class SubscriptionManager {
 	private passThrough(event: RouterEvent, subscription: Subscription): RouteDecision {
 		// Build context from Chain of Recall
 		const context = this.buildRecallContext(subscription);
-		const pending = this.pendingEventsFor(subscription);
-		if (event.eventId && (pending.some((item) => item.eventId === event.eventId) ||
-			subscription.deliveredEventIds?.includes(event.eventId))) {
+		const delivered = this.getDeliveredSet(subscription);
+		const spilled = this.readSpilledEntry(subscription);
+		if (event.eventId && (
+			delivered.has(event.eventId) ||
+			spilled.eventIds.has(event.eventId) ||
+			subscription.contextBuffer.some((item) => item.type === "event" && item.eventId === event.eventId)
+		)) {
 			return { action: "pass_through", reason: "Duplicate event already recorded", contextSummary: context, estimatedTokens: 0 };
 		}
-		if (pending.length >= this.maxPendingEvents()) {
+		if (this.pendingEventCountFor(subscription, delivered, spilled.events) >= this.maxPendingEvents()) {
 			this.recordDroppedEvent(event);
 			return { action: "escalate", reason: "Subscription delivery backpressure: pending queue full", contextSummary: context, estimatedTokens: 0 };
 		}
@@ -289,10 +307,54 @@ export class SubscriptionManager {
 		};
 	}
 
-	private readSpilledEvents(subscription: Subscription): SubscriptionEvent[] {
+	private getDeliveredSet(sub: Subscription): Set<string> {
+		const ref = sub.deliveredEventIds;
+		const len = ref?.length ?? 0;
+		const cached = this.deliveredSetCache.get(sub);
+		if (cached && cached.ref === ref && cached.len === len) {
+			return cached.set;
+		}
+		const set = new Set<string>(ref ?? []);
+		this.deliveredSetCache.set(sub, { len, ref, set });
+		return set;
+	}
+
+	private resolveSpillPath(sessionId: string): string {
+		const entry = getSessionEntry(sessionId, this.cwd, this.home);
+		return entry ? entry.path : resolveSessionPath(this.cwd, sessionId, this.home);
+	}
+
+	private readSpilledEntry(subscription: Subscription): { events: SubscriptionEvent[]; eventIds: Set<string> } {
+		if (subscription.spilledContextRefs.length === 0) {
+			return EMPTY_SPILLED_ENTRY;
+		}
+		const refsKey = subscription.spilledContextRefs.join("\0");
+		const cached = this.spilledEventsCache.get(subscription.taskId);
+		if (cached && cached.refsKey === refsKey) {
+			let valid = true;
+			try {
+				for (const s of cached.stats) {
+					const st = statSync(s.path);
+					if (st.size !== s.size || st.mtimeMs !== s.mtimeMs) {
+						valid = false;
+						break;
+					}
+				}
+			} catch {
+				valid = false;
+			}
+			if (valid) return cached;
+			this.spilledEventsCache.delete(subscription.taskId);
+		}
+
 		const recalled: SubscriptionEvent[] = [];
+		const stats: Array<{ path: string; size: number; mtimeMs: number }> = [];
+		let readFailed = false;
 		for (const sessionId of subscription.spilledContextRefs) {
 			try {
+				const path = this.resolveSpillPath(sessionId);
+				const st = statSync(path);
+				stats.push({ path, size: st.size, mtimeMs: st.mtimeMs });
 				for (const message of readSession(sessionId, this.cwd, this.home)) {
 					if (message.type !== "system" || !message.content.startsWith("SUBSCRIPTION_SPILL:")) continue;
 					try {
@@ -300,9 +362,29 @@ export class SubscriptionManager {
 						if (Array.isArray(events)) recalled.push(...events);
 					} catch {}
 				}
-			} catch {}
+			} catch {
+				readFailed = true;
+			}
 		}
-		return recalled;
+		const eventIds = new Set<string>();
+		for (const ev of recalled) {
+			if (ev.eventId) eventIds.add(ev.eventId);
+		}
+		if (!readFailed) {
+			this.spilledEventsCache.set(subscription.taskId, {
+				refsKey,
+				stats,
+				events: recalled,
+				eventIds,
+			});
+		} else {
+			this.spilledEventsCache.delete(subscription.taskId);
+		}
+		return { events: recalled, eventIds };
+	}
+
+	private readSpilledEvents(subscription: Subscription): SubscriptionEvent[] {
+		return this.readSpilledEntry(subscription).events;
 	}
 
 	private buildRecallContext(subscription: Subscription): string {
@@ -332,6 +414,31 @@ export class SubscriptionManager {
 			});
 			// Only discard events after a durable append has succeeded.
 			subscription.contextBuffer = subscription.contextBuffer.slice(-this.config.recallDepth);
+
+			const cached = this.spilledEventsCache.get(subscription.taskId);
+			if (cached) {
+				const refsKey = subscription.spilledContextRefs.join("\0");
+				if (cached.refsKey === refsKey) {
+					try {
+						const st = statSync(session.path);
+						const statEntry = cached.stats.find((s) => s.path === session.path);
+						if (statEntry) {
+							statEntry.size = st.size;
+							statEntry.mtimeMs = st.mtimeMs;
+							cached.events.push(...toSpill);
+							for (const ev of toSpill) {
+								if (ev.eventId) cached.eventIds.add(ev.eventId);
+							}
+						} else {
+							this.spilledEventsCache.delete(subscription.taskId);
+						}
+					} catch {
+						this.spilledEventsCache.delete(subscription.taskId);
+					}
+				} else {
+					this.spilledEventsCache.delete(subscription.taskId);
+				}
+			}
 		} catch {
 			// Disk pressure must never silently destroy the in-memory context.
 		}
@@ -353,12 +460,12 @@ export class SubscriptionManager {
 		const results: SpeculativeResult[] = [];
 		const startTime = Date.now();
 		this.pruneExpiredSpeculative();
+		// Pre-build context from Chain of Recall once per speculative batch.
+		const context = this.buildRecallContext(subscription);
 
 		for (const predicted of predictedEvents) {
 			if (Date.now() - startTime > this.config.speculativeTimeoutMs) break;
 
-			// Pre-build context from Chain of Recall
-			const context = this.buildRecallContext(subscription);
 			let runResult: Partial<SpeculativeResult> | undefined;
 			if (runner) {
 				try {
@@ -473,6 +580,7 @@ export class SubscriptionManager {
 		if (!current || (expectedWorkerSessionId !== undefined && current.workerSessionId !== expectedWorkerSessionId)) return false;
 		this.subscriptions.delete(taskId);
 		this.spillSessions.delete(taskId);
+		this.spilledEventsCache.delete(taskId);
 		this.clearSpeculativeCache(taskId);
 		this.persistState();
 		return true;
@@ -505,9 +613,24 @@ export class SubscriptionManager {
 	}
 
 	private pendingEventsFor(sub: Subscription): SubscriptionEvent[] {
-		const accepted = new Set(sub.deliveredEventIds ?? []);
+		const accepted = this.getDeliveredSet(sub);
 		return [...this.readSpilledEvents(sub), ...sub.contextBuffer]
 			.filter((event) => event.type === "event" && !accepted.has(event.eventId));
+	}
+
+	private pendingEventCountFor(
+		sub: Subscription,
+		accepted: Set<string> = this.getDeliveredSet(sub),
+		spilledEvents: SubscriptionEvent[] = this.readSpilledEvents(sub),
+	): number {
+		let count = 0;
+		for (const event of spilledEvents) {
+			if (event.type === "event" && !accepted.has(event.eventId)) count++;
+		}
+		for (const event of sub.contextBuffer) {
+			if (event.type === "event" && !accepted.has(event.eventId)) count++;
+		}
+		return count;
 	}
 
 	getDeliveryHealthSnapshot(observedAt: number = Date.now()): SubscriptionDeliveryHealthSnapshot {
@@ -515,7 +638,7 @@ export class SubscriptionManager {
 		const subscriptions = [...this.subscriptions.values()]
 			.map((sub) => ({
 				taskId: sub.taskId, workerSessionId: sub.workerSessionId,
-				status: sub.status, pendingEvents: this.pendingEventsFor(sub).length,
+				status: sub.status, pendingEvents: this.pendingEventCountFor(sub),
 				lastEventAt: sub.lastEventAt,
 				lastEventAgeMs: Math.max(0, now - sub.lastEventAt),
 				spilledRefs: sub.spilledContextRefs.length,
@@ -553,14 +676,22 @@ export class SubscriptionManager {
 	recordQueuedEvent(event: RouterEvent): SubscriptionEvent | undefined {
 		const subscription = this.subscriptions.get(event.taskId);
 		if (!subscription || subscription.status !== "active") return undefined;
-		const pending = this.pendingEventsFor(subscription);
+		const delivered = this.getDeliveredSet(subscription);
+		const spilled = this.readSpilledEntry(subscription);
 		if (event.eventId) {
-			const duplicate = [...pending, ...subscription.contextBuffer]
-				.find((entry) => entry.type === "event" && entry.eventId === event.eventId);
-			if (duplicate) return duplicate;
-			if (subscription.deliveredEventIds?.includes(event.eventId)) return undefined;
+			const bufDup = subscription.contextBuffer.find(
+				(entry) => entry.type === "event" && entry.eventId === event.eventId,
+			);
+			if (bufDup) return bufDup;
+			if (spilled.eventIds.has(event.eventId)) {
+				const spilledDup = spilled.events.find(
+					(entry) => entry.type === "event" && entry.eventId === event.eventId,
+				);
+				if (spilledDup) return spilledDup;
+			}
+			if (delivered.has(event.eventId)) return undefined;
 		}
-		if (pending.length >= this.maxPendingEvents()) {
+		if (this.pendingEventCountFor(subscription, delivered, spilled.events) >= this.maxPendingEvents()) {
 			this.recordDroppedEvent(event);
 			return undefined;
 		}
@@ -606,7 +737,11 @@ export class SubscriptionManager {
 				}
 			}
 		}
-		if (oldestKey) this.subscriptions.delete(oldestKey);
+		if (oldestKey) {
+			this.subscriptions.delete(oldestKey);
+			this.spillSessions.delete(oldestKey);
+			this.spilledEventsCache.delete(oldestKey);
+		}
 	}
 
 	private estimateContextTokens(events: SubscriptionEvent[]): number {

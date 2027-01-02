@@ -37,4 +37,52 @@ describe("buildWorkbenchSnapshot", () => {
 		expect(snapshot.selectedFile).toBe("safe.ts");
 		expect(calls.at(-1)).toEqual(["diff", "--no-ext-diff", "--unified=3", "--", "safe.ts"]);
 	});
+
+	test("include flags skip unrequested sections while preserving parity when enabled", () => {
+		let listCalls = 0;
+		let readCalls = 0;
+		let gitCalls = 0;
+		const deps = {
+			listSessions: () => {
+				listCalls++;
+				return [{ id: "s1", path: "/tmp/s1", mtimeMs: 10, firstUserLine: "hi", closedAt: undefined }];
+			},
+			loadUsage: () => usage,
+			loadSessionMeta: () => ({ title: "S1" }),
+			readSession: (id: string) => {
+				readCalls++;
+				return [{ type: "user" as const, content: `hello ${id}`, timestamp: "2026-08-22T10:00:00Z" }];
+			},
+			runGit: (_cwd: string, args: string[]) => {
+				gitCalls++;
+				return args[0] === "status" ? { stdout: " M a.ts\n", exitCode: 0 } : { stdout: "diff a.ts", exitCode: 0 };
+			},
+			now: () => 123,
+		};
+
+		// sessions only
+		const sOnly = buildWorkbenchSnapshot({ cwd: "/work", include: { sessions: true, chat: false, git: false } }, deps);
+		expect(listCalls).toBe(1);
+		expect(readCalls).toBe(0);
+		expect(gitCalls).toBe(0);
+		expect(sOnly.sessions.length).toBe(1);
+		expect(sOnly.chat).toEqual([]);
+		expect(sOnly.changes).toEqual([]);
+
+		// chat only (uses selectedSessionId directly without listing sessions)
+		const cOnly = buildWorkbenchSnapshot({ cwd: "/work", selectedSessionId: "s1", include: { sessions: false, chat: true, git: false } }, deps);
+		expect(listCalls).toBe(1);
+		expect(readCalls).toBe(1);
+		expect(gitCalls).toBe(0);
+		expect(cOnly.sessions).toEqual([]);
+		expect(cOnly.chat).toEqual([{ role: "user", text: "hello s1" }]);
+
+		// git only
+		const gOnly = buildWorkbenchSnapshot({ cwd: "/work", include: { sessions: false, chat: false, git: true } }, deps);
+		expect(listCalls).toBe(1);
+		expect(readCalls).toBe(1);
+		expect(gitCalls).toBe(2);
+		expect(gOnly.changes.length).toBe(1);
+		expect(gOnly.diff.path).toBe("a.ts");
+	});
 });

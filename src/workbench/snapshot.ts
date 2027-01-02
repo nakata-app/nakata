@@ -64,6 +64,11 @@ export interface WorkbenchSnapshotOptions {
 	cwd: string;
 	selectedSessionId?: string;
 	selectedFile?: string;
+	include?: {
+		sessions?: boolean;
+		chat?: boolean;
+		git?: boolean;
+	};
 }
 
 export interface WorkbenchSnapshotDeps {
@@ -212,7 +217,12 @@ export function buildWorkbenchSnapshot(
 	const meta = deps.loadSessionMeta ?? ((cwd, id) => loadSessionMeta(cwd, id));
 	const runGit = deps.runGit ?? git;
 	const now = deps.now ?? Date.now;
-	const entries = list(options.cwd, { limit: MAX_SESSIONS, includeFirstUserLine: true });
+	const includeSessions = options.include?.sessions ?? true;
+	const includeChat = options.include?.chat ?? true;
+	const includeGit = options.include?.git ?? true;
+	const entries = includeSessions
+		? list(options.cwd, { limit: MAX_SESSIONS, includeFirstUserLine: true })
+		: [];
 	const sessions = entries.map((entry) => {
 		const sessionUsage = usage(options.cwd, entry.id);
 		const sessionMeta = meta(options.cwd, entry.id);
@@ -227,11 +237,14 @@ export function buildWorkbenchSnapshot(
 		};
 	});
 	const selectedSession = sessions.find((session) => session.id === options.selectedSessionId) ?? sessions[0];
-	const messages = selectedSession ? read(selectedSession.id, options.cwd, 120) : [];
-	const changes = parseChanges(runGit(options.cwd, ["status", "--short"]).stdout);
-	const selectedFile = changes.find((change) => change.path === options.selectedFile)?.path ?? changes[0]?.path;
+	const chatSessionId = selectedSession?.id ?? (includeSessions ? undefined : options.selectedSessionId);
+	const messages = includeChat && chatSessionId ? read(chatSessionId, options.cwd, 120) : [];
+	const changes = includeGit ? parseChanges(runGit(options.cwd, ["status", "--short"]).stdout) : [];
+	const selectedFile = includeGit
+		? (changes.find((change) => change.path === options.selectedFile)?.path ?? changes[0]?.path)
+		: undefined;
 	let diff: WorkbenchDiff = { content: "No uncommitted Git changes in this worktree.", truncated: false };
-	if (selectedFile) {
+	if (includeGit && selectedFile) {
 		const change = changes.find((candidate) => candidate.path === selectedFile)!;
 		const result = change.tracked
 			? runGit(options.cwd, ["diff", "--no-ext-diff", "--unified=3", "--", selectedFile])
