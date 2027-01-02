@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	defaultLogicalPeerId,
+	isKnownLogicalPeerAlive,
 	listLiveLogicalPeerSessions,
+	logicalPeerLivenessSnapshot,
 	registerLogicalPeerSession,
 	unregisterLogicalPeerSession,
 } from "./wire-logical-peer.ts";
@@ -133,5 +135,36 @@ describe("defaultLogicalPeerId", () => {
 		expect(a).toBe(b);
 		expect(a).not.toMatch(/-\d+$/); // unlike wireIdentityName(), no trailing pid
 		if (prior !== undefined) process.env.SVELKA_WIRE_NAME = prior;
+	});
+});
+
+describe("logical peer caching and bad conditions", () => {
+	test("tolerates corrupt JSON, invalidates on register/unregister, and batches live PID checks", () => {
+		const h = mkdtempSync(join(tmpdir(), "logical-peer-bad-"));
+		const dir = join(h, ".svelka", "wire-logical-peers");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "nakata-work__corrupt.json"), "{broken");
+		writeFileSync(
+			join(dir, "nakata-work__dead.json"),
+			JSON.stringify({ logicalPeerId: "nakata-work", sessionId: "dead-1", pid: 999991, relay: "http://127.0.0.1:9999", registeredAt: 1, updatedAt: 1, active: true }),
+		);
+		registerLogicalPeerSession("nakata-work", "live-self", "http://127.0.0.1:9999", { pid: process.pid, home: h });
+		if (process.ppid > 1) {
+			registerLogicalPeerSession("nakata-work", "live-parent", "http://127.0.0.1:9999", { pid: process.ppid, home: h });
+		}
+
+		const live1 = listLiveLogicalPeerSessions("nakata-work", h).map((s) => s.sessionId);
+		expect(live1).toContain("live-self");
+		expect(live1).not.toContain("dead-1");
+		expect(isKnownLogicalPeerAlive("dead-1", "http://127.0.0.1:9999", h)).toBe(false);
+		expect(isKnownLogicalPeerAlive("live-self", "http://127.0.0.1:9999", h)).toBe(true);
+
+		const snap = logicalPeerLivenessSnapshot("http://127.0.0.1:9999", h);
+		expect(snap.get("live-self")).toBe(true);
+		expect(snap.get("dead-1")).toBe(false);
+
+		unregisterLogicalPeerSession("nakata-work", "live-self", h);
+		expect(isKnownLogicalPeerAlive("live-self", "http://127.0.0.1:9999", h)).toBe(false);
+		expect(listLiveLogicalPeerSessions("nakata-work", h).map((s) => s.sessionId)).not.toContain("live-self");
 	});
 });

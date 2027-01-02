@@ -31,6 +31,7 @@ import {
 	readdirSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -143,15 +144,130 @@ function atomicWrite(home: string, path: string, data: unknown): void {
 
 /** JSON kayıtlarını korur; tüm oku-değiştir-yaz işlemlerini süreçler arasında
  * serileştirir. Süreç ölürse SQLite işletim sistemi kilidini bırakır. */
-function withLedgerLock<T>(home: string, action: () => T): T {
+function withLedgerLock<T>(home: string, action: (db: Database) => T): T {
 	ensureLedgerDirectory(home, ledgerDir(home));
 	const lockPath = join(ledgerDir(home), "mutation-lock.sqlite");
 	assertLedgerPathSafe(home, lockPath);
 	const db = new Database(lockPath);
 	try {
 		db.exec("PRAGMA busy_timeout=5000");
-		return db.transaction(action).immediate();
+		return db.transaction(() => action(db)).immediate();
 	} finally { db.close(); }
+}
+
+function ensureMsgIndexSchema(db: Database): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS msg_idx (
+			filename TEXT PRIMARY KEY,
+			id TEXT NOT NULL,
+			thread_id TEXT NOT NULL,
+			req_key TEXT NOT NULL,
+			reply_owner_session TEXT,
+			from_peer TEXT
+		);
+		CREATE TABLE IF NOT EXISTS msg_idx_meta (
+			key TEXT PRIMARY KEY,
+			val TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_msg_thread ON msg_idx(thread_id);
+		CREATE INDEX IF NOT EXISTS idx_msg_req ON msg_idx(req_key, reply_owner_session);
+	`);
+}
+
+function getMetaMtime(db: Database): string | null {
+	return (
+		db
+			.query<{ val: string }, []>(
+				"SELECT val FROM msg_idx_meta WHERE key = 'dir_mtime_ms'",
+			)
+			.get()?.val ?? null
+	);
+}
+
+function setMetaMtime(db: Database, mtimeMs: number): void {
+	db.query(
+		"INSERT OR REPLACE INTO msg_idx_meta (key, val) VALUES ('dir_mtime_ms', ?)",
+	).run(String(mtimeMs));
+}
+
+function upsertMsgIndexRow(
+	db: Database,
+	filename: string,
+	record: LedgerMessage,
+): void {
+	db.query(
+		"INSERT OR REPLACE INTO msg_idx (filename, id, thread_id, req_key, reply_owner_session, from_peer) VALUES (?, ?, ?, ?, ?, ?)",
+	).run(
+		filename,
+		record.id,
+		record.threadId,
+		record.requestId ?? record.id,
+		record.replyOwnerSession ?? null,
+		record.from,
+	);
+}
+
+function deleteMsgIndexRow(db: Database, filename: string): void {
+	db.query("DELETE FROM msg_idx WHERE filename = ?").run(filename);
+}
+
+function reconcileMsgIndex(db: Database, home: string, dir: string): void {
+	const diskNames = new Set<string>();
+	for (const name of readdirSync(dir)) {
+		if (name.endsWith(".json")) diskNames.add(name);
+	}
+	const indexedRows = db
+		.query<{ filename: string }, []>("SELECT filename FROM msg_idx")
+		.all();
+	const indexedNames = new Set<string>(indexedRows.map((r) => r.filename));
+	for (const name of indexedNames) {
+		if (!diskNames.has(name)) deleteMsgIndexRow(db, name);
+	}
+	for (const name of diskNames) {
+		if (!indexedNames.has(name)) {
+			const rec = readJson<LedgerMessage>(home, join(dir, name));
+			if (rec && typeof rec.id === "string" && typeof rec.threadId === "string") {
+				upsertMsgIndexRow(db, name, rec);
+			}
+		}
+	}
+	setMetaMtime(db, statSync(dir).mtimeMs);
+}
+
+function syncMsgIndexInTx(db: Database, home: string, dir: string): void {
+	ensureMsgIndexSchema(db);
+	const currentMtime = String(statSync(dir).mtimeMs);
+	if (getMetaMtime(db) === currentMtime) return;
+	reconcileMsgIndex(db, home, dir);
+}
+
+function withMsgIndexRead<T>(
+	home: string,
+	dir: string,
+	queryFn: (db: Database) => T,
+): T {
+	ensureLedgerDirectory(home, ledgerDir(home));
+	const lockPath = join(ledgerDir(home), "mutation-lock.sqlite");
+	assertLedgerPathSafe(home, lockPath);
+	const db = new Database(lockPath);
+	try {
+		db.exec("PRAGMA busy_timeout=5000");
+		const currentMtime = String(statSync(dir).mtimeMs);
+		let inSync = false;
+		try {
+			inSync = getMetaMtime(db) === currentMtime;
+		} catch {
+			inSync = false;
+		}
+		if (!inSync) {
+			db.transaction(() => {
+				syncMsgIndexInTx(db, home, dir);
+			}).immediate();
+		}
+		return queryFn(db);
+	} finally {
+		db.close();
+	}
 }
 
 function readJson<T>(home: string, path: string): T | null {
@@ -216,12 +332,23 @@ export function resolveThread(threadId: string, home: string = runtimeHome()): v
  *  lifecycle transition; always the full record so a reader never sees a
  *  partially-applied state. */
 export function recordMessage(record: LedgerMessage, home: string = runtimeHome()): void {
-	withLedgerLock(home, () => writeMessage(record, home));
+	withLedgerLock(home, (db) => writeMessage(record, home, db));
 }
 
-function writeMessage(record: LedgerMessage, home: string): void {
-	ensureLedgerDirectory(home, messagesDir(home));
+function writeMessage(record: LedgerMessage, home: string, db: Database): void {
+	const dir = messagesDir(home);
+	ensureLedgerDirectory(home, dir);
+	ensureMsgIndexSchema(db);
+	const metaMtime = getMetaMtime(db);
+	const preMtime = String(statSync(dir).mtimeMs);
+	const wasInSync =
+		metaMtime === preMtime ||
+		(metaMtime === null && readdirSync(dir).length === 0);
 	atomicWrite(home, messagePath(home, record.id), record);
+	upsertMsgIndexRow(db, `${wireStorageKey(record.id)}.json`, record);
+	if (wasInSync) {
+		setMetaMtime(db, statSync(dir).mtimeMs);
+	}
 }
 
 export function readMessage(id: string, home: string = runtimeHome()): LedgerMessage | null {
@@ -241,7 +368,7 @@ export function ensureMessage(
 	input: Pick<LedgerMessage, "id" | "threadId" | "from" | "to" | "kind" | "text">,
 	home: string = runtimeHome(),
 ): LedgerMessage {
-	return withLedgerLock(home, () => {
+	return withLedgerLock(home, (db) => {
 	const existing = readMessage(input.id, home);
 	if (existing) return existing;
 	const now = Date.now();
@@ -252,7 +379,7 @@ export function ensureMessage(
 		createdAt: now,
 		updatedAt: now,
 	};
-	writeMessage(record, home);
+	writeMessage(record, home, db);
 	return record;
 	});
 }
@@ -262,13 +389,23 @@ export function listThreadMessages(threadId: string, home: string = runtimeHome(
 	const dir = messagesDir(home);
 	assertLedgerPathSafe(home, dir);
 	if (!existsSync(dir)) return [];
-	const out: LedgerMessage[] = [];
-	for (const name of readdirSync(dir)) {
-		if (!name.endsWith(".json")) continue;
-		const record = readJson<LedgerMessage>(home, join(dir, name));
-		if (record && record.threadId === threadId) out.push(record);
-	}
-	return out.sort((a, b) => a.createdAt - b.createdAt);
+	return withMsgIndexRead(home, dir, (db) => {
+		const rows = db
+			.query<{ filename: string }, [string]>(
+				"SELECT filename FROM msg_idx WHERE thread_id = ?",
+			)
+			.all(threadId);
+		const out: LedgerMessage[] = [];
+		for (const { filename } of rows) {
+			const record = readJson<LedgerMessage>(home, join(dir, filename));
+			if (!record) {
+				deleteMsgIndexRow(db, filename);
+				continue;
+			}
+			if (record.threadId === threadId) out.push(record);
+		}
+		return out.sort((a, b) => a.createdAt - b.createdAt);
+	});
 }
 
 /** Default lease duration: long enough to cover an immediate-ack + a bounded
@@ -301,7 +438,7 @@ export function claimReplyOwnership(
 	leaseMs: number = DEFAULT_LEASE_MS,
 	requestId?: string,
 ): ClaimResult {
-	return withLedgerLock(home, () => {
+	return withLedgerLock(home, (db) => {
 	const existing = readMessage(messageId, home);
 	if (!existing) {
 		throw new Error(`claimReplyOwnership: unknown message ${messageId}`);
@@ -324,7 +461,7 @@ export function claimReplyOwnership(
 		replyOwnerLeaseExpiresAt: now + leaseMs,
 		updatedAt: now,
 	};
-	writeMessage(updated, home);
+	writeMessage(updated, home, db);
 	return { claimed: true, message: updated };
 	});
 }
@@ -337,12 +474,13 @@ export function releaseReplyOwnership(
 	sessionId: string,
 	home: string = runtimeHome(),
 ): void {
-	withLedgerLock(home, () => {
+	withLedgerLock(home, (db) => {
 	const existing = readMessage(messageId, home);
 	if (!existing || existing.replyOwnerSession !== sessionId) return;
 	writeMessage(
 		{ ...existing, replyOwnerSession: undefined, replyOwnerPid: undefined, replyOwnerLeaseExpiresAt: undefined, updatedAt: Date.now() },
 		home,
+		db,
 	);
 	});
 }
@@ -352,29 +490,38 @@ export function advanceOwnedMessage(
 	id: string, session: string, state: "agent_acknowledged" | "working" | "answered" | "cancelled",
 	home: string = runtimeHome(),
 ): boolean {
-	return withLedgerLock(home, () => {
+	return withLedgerLock(home, (db) => {
 		const existing = readMessage(id, home);
 		if (!existing || existing.replyOwnerSession !== session || TERMINAL_STATES.has(existing.state)) return false;
 		if ((existing.replyOwnerLeaseExpiresAt ?? 0) <= Date.now()) return false;
 		if (state === "agent_acknowledged" && existing.state === "working") return false;
-		writeMessage({ ...existing, state, updatedAt: Date.now() }, home);
+		writeMessage({ ...existing, state, updatedAt: Date.now() }, home, db);
 		return true;
 	});
 }
 
 /** Gerçek yanıtın taşıma onayından sonra çağrılır; ACK bu yolu kullanmaz. */
 export function completeDeliveredReply(requestId: string, session: string, recipient: string, home: string = runtimeHome()): void {
-	withLedgerLock(home, () => {
+	withLedgerLock(home, (db) => {
 		const dir = messagesDir(home);
 		assertLedgerPathSafe(home, dir);
 		if (!existsSync(dir)) return;
-		for (const name of readdirSync(dir)) {
-			if (!name.endsWith(".json")) continue;
-			const message = readJson<LedgerMessage>(home, join(dir, name));
-			if (!message || (message.requestId ?? message.id) !== requestId || message.replyOwnerSession !== session || message.from !== recipient) continue;
+		syncMsgIndexInTx(db, home, dir);
+		const rows = db
+			.query<{ filename: string }, [string, string, string]>(
+				"SELECT filename FROM msg_idx WHERE req_key = ? AND reply_owner_session = ? AND from_peer = ?",
+			)
+			.all(requestId, session, recipient);
+		for (const { filename } of rows) {
+			const message = readJson<LedgerMessage>(home, join(dir, filename));
+			if (!message) {
+				deleteMsgIndexRow(db, filename);
+				continue;
+			}
+			if ((message.requestId ?? message.id) !== requestId || message.replyOwnerSession !== session || message.from !== recipient) continue;
 			if (message.state !== "answered") {
 				if (TERMINAL_STATES.has(message.state)) continue;
-				writeMessage({ ...message, state: "answered", updatedAt: Date.now() }, home);
+				writeMessage({ ...message, state: "answered", updatedAt: Date.now() }, home, db);
 			}
 			const thread = readThread(message.threadId, home);
 			if (thread && !thread.resolved) atomicWrite(home, threadPath(home, thread.threadId), { ...thread, resolved: true, updatedAt: Date.now() });
@@ -386,12 +533,22 @@ export function findOwnedRequest(requestId: string, session: string, home: strin
 	const dir = messagesDir(home);
 	assertLedgerPathSafe(home, dir);
 	if (!existsSync(dir)) return null;
-	for (const name of readdirSync(dir)) {
-		if (!name.endsWith(".json")) continue;
-		const message = readJson<LedgerMessage>(home, join(dir, name));
-		if (message && (message.requestId ?? message.id) === requestId && message.replyOwnerSession === session) return message;
-	}
-	return null;
+	return withMsgIndexRead(home, dir, (db) => {
+		const rows = db
+			.query<{ filename: string }, [string, string]>(
+				"SELECT filename FROM msg_idx WHERE req_key = ? AND reply_owner_session = ?",
+			)
+			.all(requestId, session);
+		for (const { filename } of rows) {
+			const message = readJson<LedgerMessage>(home, join(dir, filename));
+			if (!message) {
+				deleteMsgIndexRow(db, filename);
+				continue;
+			}
+			if ((message.requestId ?? message.id) === requestId && message.replyOwnerSession === session) return message;
+		}
+		return null;
+	});
 }
 
 /** True when the given message's lease has expired (or never existed) and is

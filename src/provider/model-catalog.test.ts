@@ -120,3 +120,14 @@ test("refuseless abliterated models are curated and route via their namespace", 
  }
  expect(factory.PRIMARY_KEY_ENV.refuseless).toBe("REFUSELESS_API_KEY");
 });
+
+test("detectProviderType preserves exact precedence and case-insensitivity with Set lookup", () => {
+ expect(catalog.detectProviderType("GROK-4.7")).toBe("xai");
+ expect(catalog.detectProviderType("grok-4.5")).toBe("xai");
+ expect(catalog.detectProviderType("nvidia/nemotron-3-ultra-550b-a55b:free")).toBe("openrouter");
+ expect(catalog.detectProviderType("NVIDIA/NEMOTRON-3.5-LIGHTNING-30B-A3B")).toBe("nvidia");
+ expect(catalog.detectProviderType("Z-AI/GLM-5.2")).toBe("nvidia");
+ expect(catalog.detectProviderType("DEEPSEEK-AI/DEEPSEEK-V4-PRO")).toBe("nvidia");
+ expect(catalog.detectProviderType("OLLAMA/KIMI-K3")).toBe("ollama");
+ expect(catalog.detectProviderType("totally-unknown-model-xyz")).toBe("custom");
+});
