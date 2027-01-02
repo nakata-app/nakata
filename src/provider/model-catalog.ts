@@ -31,6 +31,26 @@ const NVIDIA_MODELS = [
 	"nvidia/nemotron-3.5-lightning-30b-a3b",
 ];
 
+let openrouterLowerSet: Set<string> | null = null;
+let xaiLowerSet: Set<string> | null = null;
+let nvidiaLowerSet: Set<string> | null = null;
+let ollamaLowerSet: Set<string> | null = null;
+
+function getModelLowerSets() {
+	if (!openrouterLowerSet) {
+		openrouterLowerSet = new Set(OPENROUTER_MODELS.map((m) => m.toLowerCase()));
+		xaiLowerSet = new Set(XAI_MODELS.map((m) => m.toLowerCase()));
+		nvidiaLowerSet = new Set(NVIDIA_MODELS.map((m) => m.toLowerCase()));
+		ollamaLowerSet = new Set(OLLAMA_MODELS.map((m) => m.toLowerCase()));
+	}
+	return {
+		openrouter: openrouterLowerSet,
+		xai: xaiLowerSet as Set<string>,
+		nvidia: nvidiaLowerSet as Set<string>,
+		ollama: ollamaLowerSet as Set<string>,
+	};
+}
+
 /** Detect provider type from a model name. */
 export function detectProviderType(model: string): ProviderType {
 	const lower = model.toLowerCase();
@@ -38,6 +58,7 @@ export function detectProviderType(model: string): ProviderType {
 	// Refuseless abliterated/uncensored ids live under their own namespace and
 	// MUST be checked before the bare glm-/deepseek-/kimi- rules below.
 	if (lower.startsWith("refuseless/")) return "refuseless";
+	const sets = getModelLowerSets();
 	// OpenRouter's curated exact-match list MUST be checked before any prefix
 	// heuristic below: OpenRouter slugs are "vendor/model" and can legitimately
 	// start with another provider's own namespace (e.g. "nvidia/nemotron-3-
@@ -46,17 +67,12 @@ export function detectProviderType(model: string): ProviderType {
 	// bug hit 2026-07-22 when that model replaced the old tencent/hy3:free
 	// entry: it silently misrouted to NVIDIA NIM (wrong base URL/API key) in
 	// both the actual provider config AND the model-picker's group label).
-	if (OPENROUTER_MODELS.some((m) => m.toLowerCase() === lower))
-		return "openrouter";
-	if (XAI_MODELS.some((m) => m.toLowerCase() === lower)) return "xai";
+	if (sets.openrouter.has(lower)) return "openrouter";
+	if (sets.xai.has(lower)) return "xai";
 	// NVIDIA NIM namespaces models as "vendor/model" (e.g. "deepseek-ai/...").
 	// This must precede the bare "deepseek-" check below, otherwise NIM-hosted
 	// DeepSeek ids mis-route to the native DeepSeek endpoint.
-	if (
-		lower.startsWith("nvidia/") ||
-		NVIDIA_MODELS.some((m) => m.toLowerCase() === lower)
-	)
-		return "nvidia";
+	if (lower.startsWith("nvidia/") || sets.nvidia.has(lower)) return "nvidia";
 	if (lower.startsWith("deepseek-") || lower.startsWith("deepseek.")) return "deepseek";
 	// gpt-5.6-luna: zhrcs'te OPENAI_API_KEY var, OpenAI API uzerinden.
 	if (lower === "gpt-5.6-luna") return "openai";
@@ -90,11 +106,7 @@ export function detectProviderType(model: string): ProviderType {
 	// Ollama Cloud is namespaced "ollama/<model>" and MUST be checked before the
 	// "kimi-" moonshot rule below, otherwise "ollama/kimi-k3" would mis-route to
 	// the native Moonshot endpoint (wrong base URL + key).
-	if (
-		lower.startsWith("ollama/") ||
-		OLLAMA_MODELS.some((m) => m.toLowerCase() === lower)
-	)
-		return "ollama";
+	if (lower.startsWith("ollama/") || sets.ollama.has(lower)) return "ollama";
 	if (lower.startsWith("moonshot-") || lower.startsWith("kimi-"))
 		return "moonshot";
 	if (lower.startsWith("groq/")) return "groq";

@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	claimReplyOwnership,
+	completeDeliveredReply,
 	ensureThread,
+	findOwnedRequest,
 	leaseIsOpen,
 	listThreadMessages,
 	readMessage,
@@ -141,5 +143,52 @@ describe("reply ownership lease: race-safe, recoverable ownership", () => {
 		const h = home();
 		recordMessage(baseMessage(), h);
 		expect(leaseIsOpen(readMessage("msg-1", h)!)).toBe(true);
+	});
+});
+
+describe("ledger secondary index reconciliation and bad conditions", () => {
+	test("reconciles external raw JSON writes, deletions, corrupt JSON, and preserves requestId ?? id fallback", () => {
+		const h = home();
+		ensureThread("t-ext", "obj", "peer-a", ["peer-a", "peer-b"], h);
+		recordMessage(baseMessage({ id: "m-1", threadId: "t-ext", createdAt: 100 }), h);
+		expect(listThreadMessages("t-ext", h).map((m) => m.id)).toEqual(["m-1"]);
+
+		const msgDir = join(h, ".svelka", "wire-ledger", "messages");
+		// External raw write without calling recordMessage() (no requestId -> falls back to id)
+		writeFileSync(
+			join(msgDir, "ext-raw.json"),
+			JSON.stringify(
+				baseMessage({
+					id: "ext-raw",
+					threadId: "t-ext",
+					from: "peer-a",
+					replyOwnerSession: "sess-ext",
+					createdAt: 200,
+				}),
+			),
+		);
+		// Corrupt JSON file in messages dir
+		writeFileSync(join(msgDir, "corrupt.json"), "{not-valid-json");
+
+		expect(listThreadMessages("t-ext", h).map((m) => m.id)).toEqual(["m-1", "ext-raw"]);
+		expect(findOwnedRequest("ext-raw", "sess-ext", h)?.id).toBe("ext-raw");
+
+		completeDeliveredReply("ext-raw", "sess-ext", "peer-a", h);
+		expect(listThreadMessages("t-ext", h).find((m) => m.id === "ext-raw")?.state).toBe("answered");
+
+		// External deletion of raw file prunes stale index row cleanly
+		unlinkSync(join(msgDir, "ext-raw.json"));
+		expect(listThreadMessages("t-ext", h).map((m) => m.id)).toEqual(["m-1"]);
+		expect(findOwnedRequest("ext-raw", "sess-ext", h)).toBeNull();
+	});
+
+	test("still refuses symlinked message files on indexed reads", () => {
+		const root = home();
+		const outside = join(root, "outside.json");
+		writeFileSync(outside, JSON.stringify(baseMessage({ id: "sym-1", threadId: "t-sym" })));
+		recordMessage(baseMessage({ id: "seed", threadId: "t-sym" }), root);
+		const msgDir = join(root, ".svelka", "wire-ledger", "messages");
+		symlinkSync(outside, join(msgDir, "sym-1.json"));
+		expect(() => listThreadMessages("t-sym", root)).toThrow(/wire ledger refuses symlink/);
 	});
 });

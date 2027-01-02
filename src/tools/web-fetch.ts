@@ -293,37 +293,161 @@ function decodeEntities(s: string): string {
 		);
 }
 
-function htmlToText(html: string): string {
-	let s = html
-		.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
-		.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
-		.replace(/<noscript[^>]*>[\s\S]*?<\/noscript>/gi, "")
-		.replace(/<head[^>]*>[\s\S]*?<\/head>/gi, "")
-		.replace(/<!--[\s\S]*?-->/g, "");
+function lastIndexOfAsciiTagClose(
+	haystack: string,
+	needleLower: string,
+	lastSlashClose: number,
+): number {
+	if (lastSlashClose < 0) return -1;
+	const nLen = needleLower.length;
+	const exact = haystack.lastIndexOf(needleLower);
+	const minPos = exact >= 0 ? exact + 1 : 0;
+	let pos = Math.min(lastSlashClose, haystack.length - nLen);
+	while (pos >= minPos) {
+		const idx = haystack.lastIndexOf("</", pos);
+		if (idx < minPos) break;
+		if (idx + nLen <= haystack.length) {
+			let match = true;
+			for (let j = 2; j < nLen; j++) {
+				let c = haystack.charCodeAt(idx + j);
+				if (c >= 65 && c <= 90) c += 32;
+				if (c !== needleLower.charCodeAt(j)) {
+					match = false;
+					break;
+				}
+			}
+			if (match) return idx;
+		}
+		pos = idx - 1;
+	}
+	return exact;
+}
 
-	// Headings → markdown
-	s = s.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lvl, inner) => {
-		const n = Number.parseInt(lvl, 10);
-		return `\n\n${"#".repeat(n)} ${inner.replace(/<[^>]+>/g, " ").trim()}\n\n`;
-	});
-	// Links → [text](href)
-	s = s.replace(
-		/<a\b[^>]*href=["']([^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi,
-		(_, href, text) => {
-			const t = text.replace(/<[^>]+>/g, " ").trim();
-			return t ? `[${t}](${href})` : href;
-		},
+function lastEndOfAsciiCloser(
+	haystack: string,
+	needleLower: string,
+	lastSlashClose: number,
+): number {
+	const idx = lastIndexOfAsciiTagClose(haystack, needleLower, lastSlashClose);
+	return idx < 0 ? -1 : idx + needleLower.length;
+}
+
+function lastEndOfHeadingClose(
+	haystack: string,
+	lastSlashClose: number,
+): number {
+	if (lastSlashClose < 0) return -1;
+	let pos = Math.min(lastSlashClose, haystack.length - 5);
+	while (pos >= 0) {
+		const idx = haystack.lastIndexOf("</", pos);
+		if (idx < 0) break;
+		if (
+			idx + 5 <= haystack.length &&
+			(haystack.charCodeAt(idx + 2) | 32) === 104 &&
+			haystack.charCodeAt(idx + 3) >= 49 &&
+			haystack.charCodeAt(idx + 3) <= 54 &&
+			haystack.charCodeAt(idx + 4) === 62
+		) {
+			return idx + 5;
+		}
+		pos = idx - 1;
+	}
+	return -1;
+}
+
+function replaceBounded(
+	s: string,
+	endIdx: number,
+	regex: RegExp,
+	replacer: string | ((...args: string[]) => string),
+): string {
+	if (endIdx < 0) return s;
+	const head = endIdx === s.length ? s : s.slice(0, endIdx);
+	const replaced =
+		typeof replacer === "string"
+			? head.replace(regex, replacer)
+			: head.replace(regex, replacer);
+	return endIdx === s.length ? replaced : replaced + s.slice(endIdx);
+}
+
+export function htmlToText(html: string): string {
+	let s = html;
+	let lastSlash = s.lastIndexOf("</");
+	if (lastSlash >= 0) {
+		s = replaceBounded(
+			s,
+			lastEndOfAsciiCloser(s, "</script>", lastSlash),
+			/<script[^>]*>[\s\S]*?<\/script>/gi,
+			"",
+		);
+		s = replaceBounded(
+			s,
+			lastEndOfAsciiCloser(s, "</style>", lastSlash),
+			/<style[^>]*>[\s\S]*?<\/style>/gi,
+			"",
+		);
+		s = replaceBounded(
+			s,
+			lastEndOfAsciiCloser(s, "</noscript>", lastSlash),
+			/<noscript[^>]*>[\s\S]*?<\/noscript>/gi,
+			"",
+		);
+		s = replaceBounded(
+			s,
+			lastEndOfAsciiCloser(s, "</head>", lastSlash),
+			/<head[^>]*>[\s\S]*?<\/head>/gi,
+			"",
+		);
+	}
+	const commentIdx = s.lastIndexOf("-->");
+	s = replaceBounded(
+		s,
+		commentIdx < 0 ? -1 : commentIdx + 3,
+		/<!--[\s\S]*?-->/g,
+		"",
 	);
-	// Bold
-	s = s.replace(
-		/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi,
-		(_, _t, inner) => `**${inner.replace(/<[^>]+>/g, " ").trim()}**`,
-	);
-	// List items
-	s = s.replace(
-		/<li[^>]*>([\s\S]*?)<\/li>/gi,
-		(_, inner) => `\n- ${inner.replace(/<[^>]+>/g, " ").trim()}`,
-	);
+
+	lastSlash = s.lastIndexOf("</");
+	if (lastSlash >= 0) {
+		// Headings → markdown
+		s = replaceBounded(
+			s,
+			lastEndOfHeadingClose(s, lastSlash),
+			/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi,
+			(_, lvl, inner) => {
+				const n = Number.parseInt(lvl, 10);
+				return `\n\n${"#".repeat(n)} ${inner.replace(/<[^>]+>/g, " ").trim()}\n\n`;
+			},
+		);
+		// Links → [text](href)
+		s = replaceBounded(
+			s,
+			lastEndOfAsciiCloser(s, "</a>", lastSlash),
+			/<a\b[^>]*href=["']([^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi,
+			(_, href, text) => {
+				const t = text.replace(/<[^>]+>/g, " ").trim();
+				return t ? `[${t}](${href})` : href;
+			},
+		);
+		// Bold
+		const boldEnd = Math.max(
+			lastEndOfAsciiCloser(s, "</strong>", lastSlash),
+			lastEndOfAsciiCloser(s, "</b>", lastSlash),
+		);
+		s = replaceBounded(
+			s,
+			boldEnd,
+			/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi,
+			(_, _t, inner) => `**${inner.replace(/<[^>]+>/g, " ").trim()}**`,
+		);
+		// List items
+		s = replaceBounded(
+			s,
+			lastEndOfAsciiCloser(s, "</li>", lastSlash),
+			/<li[^>]*>([\s\S]*?)<\/li>/gi,
+			(_, inner) => `\n- ${inner.replace(/<[^>]+>/g, " ").trim()}`,
+		);
+	}
 	// Block separators
 	s = s
 		.replace(/<\/(p|div|section|article|tr|h[1-6]|ul|ol|table)>/gi, "\n\n")
