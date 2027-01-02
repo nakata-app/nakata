@@ -139,28 +139,65 @@ function pathsIn(value: string): Set<string> {
 	return paths;
 }
 
-/** Historical task text is not persisted, so semantic transfer uses concrete artifacts only. */
-function semanticSimilarity(task: string, episode: EpisodeOutcome): number {
-	const queryTokens = artifactTokens(task);
+/** Task-side artifacts are identical for every episode; compute them once per query. */
+interface TaskArtifacts {
+	queryTokens: Set<string>;
+	paths: Set<string>;
+	bases: Set<string>;
+}
+
+function taskArtifacts(task: string): TaskArtifacts {
+	const paths = pathsIn(task);
+	const bases = new Set<string>();
+	for (const path of paths) {
+		const base = path.split("/").at(-1);
+		if (base && !["index.ts", "index.js", "utils.ts", "test.ts"].includes(base)) bases.add(base);
+	}
+	return { queryTokens: artifactTokens(task), paths, bases };
+}
+
+/** Episode-side artifacts are stable across queries (the store is append-only);
+ *  normalize and tokenize each episode once instead of on every turn's scan. */
+interface EpisodeArtifacts {
+	paths: Set<string>;
+	tokens: Set<string>;
+}
+
+const episodeArtifactCache = new WeakMap<EpisodeOutcome, EpisodeArtifacts>();
+
+function episodeArtifacts(episode: EpisodeOutcome): EpisodeArtifacts {
+	const cached = episodeArtifactCache.get(episode);
+	if (cached) return cached;
 	const artifacts = [...episode.mutations.map((mutation) => mutation.path),
 		...episode.checks.map((check) => check.name)];
-	if (artifacts.length === 0) return 0;
-	const artifactPaths = new Set(episode.mutations.map((mutation) =>
-		mutation.path.normalize("NFKD").replace(/\p{M}/gu, "")
-			.replace(/ı/g, "i").toLowerCase().replace(/\\/g, "/")));
-	for (const path of pathsIn(task)) {
+	const paths = new Set<string>();
+	for (const mutation of episode.mutations) {
+		const normalized = mutation.path.normalize("NFKD").replace(/\p{M}/gu, "")
+			.replace(/ı/g, "i").toLowerCase().replace(/\\/g, "/");
+		paths.add(normalized);
+	}
+	const computed: EpisodeArtifacts = { paths, tokens: artifactTokens(artifacts.join(" ")) };
+	episodeArtifactCache.set(episode, computed);
+	return computed;
+}
+
+/** Historical task text is not persisted, so semantic transfer uses concrete artifacts only. */
+function semanticSimilarity(task: TaskArtifacts, episode: EpisodeOutcome): number {
+	const artifacts = episodeArtifacts(episode);
+	if (artifacts.tokens.size === 0 && artifacts.paths.size === 0) return 0;
+	if (task.queryTokens.size === 0) return 0;
+	for (const path of task.paths) {
 		const base = path.split("/").at(-1);
-		for (const artifactPath of artifactPaths) {
+		for (const artifactPath of artifacts.paths) {
 			if (path === artifactPath || artifactPath.endsWith("/" + path)) return 1;
-			if (base && !["index.ts", "index.js", "utils.ts", "test.ts"].includes(base) &&
-				base === artifactPath.split("/").at(-1)) return 0.95;
+			if (base && task.bases.has(base) && base === artifactPath.split("/").at(-1)) return 0.95;
 		}
 	}
-	const evidenceTokens = artifactTokens(artifacts.join(" "));
-	const shared = [...queryTokens].filter((token) => evidenceTokens.has(token)).length;
-	if (shared < 2 || queryTokens.size === 0 || evidenceTokens.size === 0) return 0;
-	const queryCoverage = shared / queryTokens.size;
-	const evidenceCoverage = shared / evidenceTokens.size;
+	let shared = 0;
+	for (const token of task.queryTokens) if (artifacts.tokens.has(token)) shared++;
+	if (shared < 2 || artifacts.tokens.size === 0) return 0;
+	const queryCoverage = shared / task.queryTokens.size;
+	const evidenceCoverage = shared / artifacts.tokens.size;
 	return queryCoverage >= 0.5 && evidenceCoverage >= 0.5
 		? Math.min(queryCoverage, evidenceCoverage) : 0;
 }
@@ -182,8 +219,9 @@ export function selectStrategyEvidence(task: string, episodes: readonly EpisodeO
 	if (exactVerified.length > 0) {
 		return { matched: exact, verified: exactVerified, transferred: false, similarity: 1 };
 	}
+	const taskView = taskArtifacts(task);
 	const candidates = eligible.filter((episode) => episode.outcome === "VERIFIED")
-		.map((episode) => ({ episode, similarity: semanticSimilarity(task, episode) }))
+		.map((episode) => ({ episode, similarity: semanticSimilarity(taskView, episode) }))
 		.filter((candidate) => candidate.similarity > 0);
 	if (candidates.length === 0) return null;
 	const bestSimilarity = Math.max(...candidates.map((candidate) => candidate.similarity));
