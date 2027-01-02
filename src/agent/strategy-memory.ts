@@ -62,9 +62,81 @@ function artifactTokens(value: string): Set<string> {
 		.filter((token) => token.length >= 3 && !GENERIC_TOKENS.has(token)));
 }
 
+// Ordered like the old regex alternation `tsx?|jsx?|py|go|rs|json|md|css|scss|html|java|kt|swift`
+// so prefix matches stay identical: "a.json" resolves to "a.js" (jsx? wins over json).
+const PATH_EXTENSIONS: ReadonlyArray<readonly [string, number]> = [
+	["tsx", 3], ["ts", 2], ["jsx", 3], ["js", 2], ["py", 2], ["go", 2], ["rs", 2],
+	["json", 4], ["md", 2], ["css", 3], ["scss", 4], ["html", 4], ["java", 4],
+	["kt", 2], ["swift", 5],
+];
+
+function extensionEnd(rest: string): number {
+	for (const [ext, length] of PATH_EXTENSIONS) {
+		if (rest.startsWith(ext)) return length;
+	}
+	return -1;
+}
+
+/** Greedy per-segment match end of `[...chars]+\.(?:ext)` within one path segment. */
+function segmentMatchEnd(segment: string): number {
+	for (let dot = segment.length - 2; dot >= 1; dot--) {
+		if (segment.charCodeAt(dot) !== 46) continue;
+		const extLength = extensionEnd(segment.slice(dot + 1));
+		if (extLength > 0) return dot + 1 + extLength;
+	}
+	return -1;
+}
+
+/**
+ * Replace the old `(?:[chars]+\/)*[chars]+\.(?:ext)` global regex. That pattern
+ * backtracked catastrophically on very long slashless tokens (a 400KB pasted
+ * user message never returned from selectStrategyEvidence). This scan walks each
+ * maximal path-character run once, keeping the same greedy matches: a path is
+ * the chain of non-empty `/` segments up to the last segment that ends in a
+ * known extension (a leading non-matching remainder is skipped, and any leftover
+ * suffix after the extension is rescanned as a new candidate token).
+ */
 function pathsIn(value: string): Set<string> {
 	const normalized = value.normalize("NFKD").replace(/\p{M}/gu, "").replace(/ı/g, "i").toLowerCase();
-	return new Set(normalized.match(/(?:[\p{L}\p{N}_.-]+\/)*[\p{L}\p{N}_.-]+\.(?:tsx?|jsx?|py|go|rs|json|md|css|scss|html|java|kt|swift)/gu) ?? []);
+	const paths = new Set<string>();
+	for (const run of normalized.split(/[^\p{L}\p{N}_.\/-]+/u)) {
+		let tail = run;
+		while (tail.length > 0) {
+			const segments = tail.split("/");
+			let index = 0;
+			let matched = false;
+			while (index < segments.length) {
+				const head = segments[index]!;
+				if (head === "") {
+					index++;
+					continue;
+				}
+				let end = index;
+				while (end + 1 < segments.length && segments[end + 1] !== "") end++;
+				let hitSegment = -1;
+				let hitLength = -1;
+				for (let j = index; j <= end; j++) {
+					const len = segmentMatchEnd(segments[j]!);
+					if (len > 0) {
+						hitSegment = j;
+						hitLength = len;
+					}
+				}
+				if (hitSegment >= 0) {
+					const matchedSegments = segments.slice(index, hitSegment);
+					const hit = segments[hitSegment]!.slice(0, hitLength);
+					paths.add([...matchedSegments, hit].join("/"));
+					const remainder = segments[hitSegment]!.slice(hitLength);
+					tail = [...(remainder ? [remainder] : []), ...segments.slice(hitSegment + 1)].join("/");
+					matched = true;
+					break;
+				}
+				index = end + 1;
+			}
+			if (!matched) break;
+		}
+	}
+	return paths;
 }
 
 /** Historical task text is not persisted, so semantic transfer uses concrete artifacts only. */
