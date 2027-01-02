@@ -72,7 +72,7 @@ async function readDocument(path: string) {
 				} catch { /* Keep the symbol renderer for unsupported images or missing converters. */ }
 			}
 			const cmd = picture ? "chafa" : "pdftotext";
-			const args = picture ? ["-f", "symbols", "-c", "256", "--animate", "off", "-s", "44x30", path] :
+			const args = picture ? ["--probe=off", "-f", "symbols", "-c", "256", "--animate", "off", "-s", "44x30", path] :
 				["-layout", "-f", "1", "-l", "30", path, "-"];
 			const { stdout } = await execute(cmd, args, { encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 });
 			text = picture ? stdout.split(/(\x1b\[[0-9;]*m)/).map(s => /^\x1b\[[0-9;]*m$/.test(s) ? s : clean(s)).join("") :
