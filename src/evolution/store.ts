@@ -8,6 +8,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	readSync,
 	renameSync,
 	rmSync,
@@ -25,6 +26,11 @@ import type { EpisodeOutcome } from "./types.ts";
 const GENESIS = "0".repeat(64);
 const LOCK_TIMEOUT_MS = 5_000;
 const MAX_CHECKPOINT_BYTES = 16 * 1024;
+const MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024;
+// Rewrite the cross-process snapshot once this many frames appended after its
+// verified end have been re-verified from the log (keeps the next process's
+// read O(appended) instead of O(whole log) without paying a write per append).
+const SNAPSHOT_REFRESH_FRAMES = 256;
 const STREAM_CHUNK_BYTES = 256 * 1024;
 const TAIL_SCAN_CHUNK_BYTES = 64 * 1024;
 const MAX_DIRECT_TAIL_BYTES = 4 * 1024 * 1024;
@@ -75,10 +81,25 @@ interface EvolutionTailCache {
  */
 const verifiedTailCache = new Map<string, EvolutionTailCache>();
 
+/**
+ * The raw JSON value of the top-level "episode" field of a canonical frame
+ * line, or null when the line is not in the writer's canonical order. Fast
+ * paths only: every caller falls back to JSON.stringify(frame.episode) when
+ * this slice does not reproduce the stored frame hash.
+ */
+function rawEpisodeJson(line: string): string | null {
+	if (!line.endsWith("}")) return null;
+	const marker = '"episode":';
+	const index = line.indexOf(marker);
+	if (index < 0) return null;
+	return line.slice(index + marker.length, -1);
+}
+
 export function evolutionStorePaths(home: string = runtimeHome()): {
 	dir: string;
 	events: string;
 	checkpoint: string;
+	snapshot: string;
 	lock: string;
 } {
 	const dir = join(resolveNakataStateDir(home), "evolution");
@@ -86,6 +107,7 @@ export function evolutionStorePaths(home: string = runtimeHome()): {
 		dir,
 		events: join(dir, "episodes.jsonl"),
 		checkpoint: join(dir, "checkpoint.json"),
+		snapshot: join(dir, "episodes.snapshot.json"),
 		lock: join(dir, ".write.lock"),
 	};
 }
@@ -179,24 +201,39 @@ function parseVerifiedFrameStructure(line: string): EpisodeFrame {
 
 function verifiedFrame(line: string, sequence: number, previousHash: string): EpisodeFrame {
 	const frame = parseVerifiedFrameStructure(line);
-	const valid =
+	let valid =
 		frame.version === 1 &&
 		frame.sequence === sequence &&
-		frame.previousHash === previousHash &&
-		frame.hash === frameHash(frame.sequence, frame.previousHash, frame.episode);
+		frame.previousHash === previousHash;
+	if (valid) {
+		// Hashing the raw episode slice avoids re-serializing every episode
+		// (~65ms over 8k frames). A non-canonical slice still verifies through
+		// the canonical stringify path below.
+		const raw = rawEpisodeJson(line);
+		const matched =
+			raw !== null &&
+			frame.hash === hash(`${frame.sequence}\0${frame.previousHash}\0${raw}`);
+		valid = matched || frame.hash === frameHash(frame.sequence, frame.previousHash, frame.episode);
+	}
 	if (!valid) throw new Error("evolution event hash chain is broken");
 	return frame;
 }
 
 function verifiedTailStartFrame(line: string): EpisodeFrame {
 	const frame = parseVerifiedFrameStructure(line);
-	const valid =
+	let valid =
 		frame.version === 1 &&
 		Number.isInteger(frame.sequence) &&
 		frame.sequence > 1 &&
 		typeof frame.previousHash === "string" &&
-		/^[a-f0-9]{64}$/.test(frame.previousHash) &&
-		frame.hash === frameHash(frame.sequence, frame.previousHash, frame.episode);
+		/^[a-f0-9]{64}$/.test(frame.previousHash);
+	if (valid) {
+		const raw = rawEpisodeJson(line);
+		const matched =
+			raw !== null &&
+			frame.hash === hash(`${frame.sequence}\0${frame.previousHash}\0${raw}`);
+		valid = matched || frame.hash === frameHash(frame.sequence, frame.previousHash, frame.episode);
+	}
 	if (!valid) throw new Error("evolution event hash chain is broken");
 	return frame;
 }
@@ -527,6 +564,40 @@ export async function primeEpisodeStore(home: string = runtimeHome()): Promise<v
 			return;
 		}
 	}
+	// A cross-process snapshot that the checkpoint anchors at the file's
+	// current end is the same verified tail as a full in-process pass.
+	const loaded = loadSnapshotOutcomes(paths, before);
+	if (loaded && loaded.validEnd === before.size) {
+		const afterLoad = eventFingerprint(paths.events);
+		const anchored =
+			loaded.sequence === loaded.snapshotSequence ||
+			(() => {
+				const checkpoint = readCheckpoint(paths.checkpoint);
+				return (
+					checkpoint?.sequence === loaded.sequence &&
+					checkpoint.hash === loaded.lastHash &&
+					checkpoint.offset === loaded.validEnd
+				);
+			})();
+		if (anchored && afterLoad && sameFingerprint(afterLoad, before)) {
+			outcomeCache.set(resolve(paths.events), {
+				fingerprint: afterLoad,
+				episodes: loaded.episodes,
+				validEnd: loaded.validEnd,
+				sequence: loaded.sequence,
+				lastHash: loaded.lastHash,
+				episodeLocations: loaded.episodeLocations,
+			});
+			verifiedTailCache.set(cacheKey, {
+				sequence: loaded.sequence,
+				hash: loaded.lastHash,
+				offset: loaded.validEnd,
+				fingerprint: afterLoad,
+				episodeLocations: loaded.episodeLocations,
+			});
+			return;
+		}
+	}
 	const handle = await open(paths.events, constants.O_RDONLY | constants.O_NOFOLLOW);
 	const episodeLocations = new Map<string, EpisodeLocation>();
 	const ordered: EpisodeOutcome[] = [];
@@ -793,6 +864,247 @@ interface OutcomeCache {
 }
 const outcomeCache = new Map<string, OutcomeCache>();
 
+// Cross-process snapshot of a fully verified outcome log. A new process would
+// otherwise re-read, re-parse and re-hash every frame of the append-only log
+// before its first model request (measured 468-775ms at 104MB/30k frames). The
+// snapshot is only trusted when the event file's OS fingerprint still matches
+// the bytes it was written for, the writer's durable checkpoint agrees with
+// its chain tip, and any frames appended after its offset verify against that
+// tip. Anything else falls back to streamFrames(), which owns error reporting.
+interface EvolutionSnapshot {
+	version: 1;
+	fingerprint: FileFingerprint;
+	sequence: number;
+	hash: string;
+	offset: number;
+	episodes: EpisodeOutcome[];
+	// [episodeId, lineStartOffset, lineLength] for every unique episode, so a
+	// fresh process can serve dedup/appends at O(1) without re-reading the log.
+	episodeLocations: Array<[string, number, number]>;
+}
+
+function validSnapshotFingerprint(value: unknown): value is FileFingerprint {
+	if (!value || typeof value !== "object") return false;
+	const f = value as Record<string, unknown>;
+	return (
+		typeof f.dev === "number" &&
+		typeof f.ino === "number" &&
+		typeof f.size === "number" &&
+		typeof f.mtimeMs === "number" &&
+		typeof f.ctimeMs === "number"
+	);
+}
+
+function readSnapshot(paths: ReturnType<typeof evolutionStorePaths>): EvolutionSnapshot | null {
+	if (!existingRegularFile(paths.snapshot)) return null;
+	const fd = openRegularFile(paths.snapshot, constants.O_RDONLY);
+	let raw: Buffer;
+	try {
+		const size = fstatSync(fd).size;
+		if (size > MAX_SNAPSHOT_BYTES) return null;
+		raw = readFileSync(fd);
+		if (raw.length !== size) return null;
+	} catch {
+		return null;
+	} finally {
+		closeSync(fd);
+	}
+	let value: unknown;
+	try {
+		value = JSON.parse(raw.toString("utf8"));
+	} catch {
+		return null;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const snap = value as Record<string, unknown>;
+	if (
+		snap.version !== 1 ||
+		!validSnapshotFingerprint(snap.fingerprint) ||
+		!Number.isInteger(snap.sequence) ||
+		(snap.sequence as number) < 0 ||
+		typeof snap.hash !== "string" ||
+		!/^[a-f0-9]{64}$/.test(snap.hash) ||
+		!Number.isInteger(snap.offset) ||
+		(snap.offset as number) < 0 ||
+		!Array.isArray(snap.episodes) ||
+		snap.episodes.length !== snap.sequence ||
+		!Array.isArray(snap.episodeLocations) ||
+		snap.episodeLocations.length > snap.episodes.length
+	) {
+		return null;
+	}
+	const episodeIds = new Set<string>();
+	for (const episode of snap.episodes as EpisodeOutcome[]) {
+		if (
+			!episode ||
+			typeof episode !== "object" ||
+			typeof episode.episodeId !== "string" ||
+			episode.episodeId.trim().length === 0
+		) {
+			return null;
+		}
+		episodeIds.add(episode.episodeId);
+	}
+	const locationIds = new Set<string>();
+	for (const entry of snap.episodeLocations as unknown[]) {
+		if (!Array.isArray(entry) || entry.length !== 3) return null;
+		const [id, offset, length] = entry;
+		if (
+			typeof id !== "string" ||
+			!episodeIds.has(id) ||
+			locationIds.has(id) ||
+			!Number.isInteger(offset) ||
+			(offset as number) < 0 ||
+			!Number.isInteger(length) ||
+			(length as number) < 0
+		) {
+			return null;
+		}
+		locationIds.add(id);
+	}
+	return snap as unknown as EvolutionSnapshot;
+}
+
+function writeSnapshot(
+	home: string,
+	paths: ReturnType<typeof evolutionStorePaths>,
+	fingerprint: FileFingerprint,
+	sequence: number,
+	hash: string,
+	offset: number,
+	episodes: EpisodeOutcome[],
+	episodeLocations: Map<string, EpisodeLocation> | null | undefined,
+): void {
+	try {
+		assertSafePath(home, paths.snapshot);
+		const snapshot: EvolutionSnapshot = {
+			version: 1,
+			fingerprint,
+			sequence,
+			hash,
+			offset,
+			episodes,
+			episodeLocations: episodeLocations
+				? Array.from(episodeLocations, ([id, location]) => [
+						id,
+						location.offset,
+						location.length,
+					])
+				: [],
+		};
+		atomicCheckpoint(paths.snapshot, JSON.stringify(snapshot));
+	} catch {
+		// A snapshot is an optimization; a failed write must never break readers
+		// and a symlink at the snapshot path is simply not written through.
+	}
+}
+
+/**
+ * Serve a verified snapshot when the event log still matches the bytes it was
+ * written for (same file identity and size) and the durable checkpoint anchors
+ * its chain tip. A log that grew since is accepted only when the appended tail
+ * verifies from the snapshot's tip to the checkpoint's tip.
+ */
+function loadSnapshotOutcomes(
+	paths: ReturnType<typeof evolutionStorePaths>,
+	fingerprint: FileFingerprint,
+): {
+	episodes: EpisodeOutcome[];
+	sequence: number;
+	lastHash: string;
+	validEnd: number;
+	snapshotSequence: number;
+	episodeLocations: Map<string, EpisodeLocation>;
+} | null {
+	try {
+		return loadSnapshotOutcomesUnsafe(paths, fingerprint);
+	} catch {
+		// The snapshot is a cache: an unreadable, symlinked or malformed one
+		// must fall back to full verification, never fail the reader.
+		return null;
+	}
+}
+
+function loadSnapshotOutcomesUnsafe(
+	paths: ReturnType<typeof evolutionStorePaths>,
+	fingerprint: FileFingerprint,
+): {
+	episodes: EpisodeOutcome[];
+	sequence: number;
+	lastHash: string;
+	validEnd: number;
+	snapshotSequence: number;
+	episodeLocations: Map<string, EpisodeLocation>;
+} | null {
+	const snap = readSnapshot(paths);
+	if (!snap) return null;
+	const episodeLocations = new Map<string, EpisodeLocation>();
+	for (const [id, offset, length] of snap.episodeLocations) {
+		episodeLocations.set(id, { offset, length });
+	}
+	const fp = snap.fingerprint;
+	if (fp.dev !== fingerprint.dev || fp.ino !== fingerprint.ino) return null;
+	// A snapshot always describes a log that ended on a frame boundary.
+	if (snap.offset !== fp.size || snap.offset > fingerprint.size) return null;
+	// Unchanged file: the snapshot's own fingerprint must be the file's.
+	if (fp.size === fingerprint.size && !sameFingerprint(fp, fingerprint)) return null;
+	const checkpoint = readCheckpoint(paths.checkpoint);
+	// Only trust the snapshot when the writer's durable checkpoint anchors the
+	// current end of the log: it must cover the snapshot's chain tip and the
+	// whole file, so no complete or torn frame is silently left unread.
+	if (
+		!checkpoint ||
+		checkpoint.offset !== fingerprint.size ||
+		checkpoint.offset < snap.offset ||
+		checkpoint.sequence < snap.sequence
+	) {
+		return null;
+	}
+	if (checkpoint.offset === snap.offset) {
+		if (checkpoint.sequence !== snap.sequence || checkpoint.hash !== snap.hash) return null;
+		return {
+			episodes: snap.episodes,
+			sequence: snap.sequence,
+			lastHash: snap.hash,
+			validEnd: snap.offset,
+			snapshotSequence: snap.sequence,
+			episodeLocations,
+		};
+	}
+	try {
+		const tail = readTail(paths.events, snap.offset, checkpoint.offset, fingerprint);
+		if (!tail.endsWith("\n")) return null;
+		const lines = tail.slice(0, -1).split("\n");
+		const episodes = snap.episodes.slice();
+		let sequence = snap.sequence;
+		let lastHash = snap.hash;
+		let lineOffset = snap.offset;
+		for (const line of lines) {
+			const frame = verifiedFrame(line, sequence + 1, lastHash);
+			episodes.push(frame.episode);
+			const lineBytes = Buffer.byteLength(line);
+			episodeLocations.set(frame.episode.episodeId, {
+				offset: lineOffset,
+				length: lineBytes,
+			});
+			lineOffset += lineBytes + 1;
+			sequence = frame.sequence;
+			lastHash = frame.hash;
+		}
+		if (sequence !== checkpoint.sequence || lastHash !== checkpoint.hash) return null;
+		return {
+			episodes,
+			sequence,
+			lastHash,
+			validEnd: checkpoint.offset,
+			snapshotSequence: snap.sequence,
+			episodeLocations,
+		};
+	} catch {
+		return null;
+	}
+}
+
 interface RecentOutcomeCache {
 	fingerprint: FileFingerprint;
 	episodes: EpisodeOutcome[];
@@ -1050,6 +1362,38 @@ export function readEpisodeOutcomes(
 	}
 	const hit = outcomeCache.get(key);
 	if (hit && sameFingerprint(hit.fingerprint, fingerprint)) return hit.episodes.slice();
+	if (!hit) {
+		const loaded = loadSnapshotOutcomes(paths, fingerprint);
+		if (loaded) {
+			const after = eventFingerprint(paths.events);
+			if (after && sameFingerprint(after, fingerprint)) {
+					outcomeCache.set(key, {
+						fingerprint,
+						episodes: loaded.episodes,
+						validEnd: loaded.validEnd,
+						sequence: loaded.sequence,
+						lastHash: loaded.lastHash,
+						episodeLocations: loaded.episodeLocations,
+					});
+					if (
+						loaded.validEnd === fingerprint.size &&
+						loaded.sequence - loaded.snapshotSequence >= SNAPSHOT_REFRESH_FRAMES
+					) {
+						writeSnapshot(
+							home,
+							paths,
+							fingerprint,
+							loaded.sequence,
+							loaded.lastHash,
+							loaded.validEnd,
+							loaded.episodes,
+							loaded.episodeLocations,
+						);
+					}
+					return loaded.episodes.slice();
+			}
+		}
+	}
 	if (hit && hit.fingerprint.dev === fingerprint.dev && hit.fingerprint.ino === fingerprint.ino && fingerprint.size > hit.validEnd) {
 		try {
 			const raw = readTail(paths.events, hit.validEnd, fingerprint.size, fingerprint);
@@ -1119,6 +1463,18 @@ export function readEpisodeOutcomes(
 				fingerprint,
 				episodeLocations: parsed.episodeLocations,
 			});
+		}
+		if (parsed.validEnd === fingerprint.size) {
+			writeSnapshot(
+				home,
+				paths,
+				fingerprint,
+				parsed.sequence,
+				parsed.lastHash,
+				parsed.validEnd,
+				parsed.episodes,
+				parsed.episodeLocations,
+			);
 		}
 	}
 	return parsed.episodes.slice();
