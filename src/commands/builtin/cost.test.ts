@@ -78,4 +78,33 @@ describe("cacheBreakSummary", () => {
 		const out = cacheBreakSummary(NOW, raw);
 		expect(out).toContain("1 in last 24h");
 	});
+
+	test("handles >64KB multi-chunk UTF-8 boundaries, empty file, and clock-skew tolerance", () => {
+		const dir = mkdtempSync(join(tmpdir(), "svelka-ledger-tail-"));
+		const emptyPath = join(dir, "empty.jsonl");
+		writeFileSync(emptyPath, "");
+		expect(cacheBreakSummary(NOW, emptyPath)).toBeNull();
+
+		// Build a >140KB ledger: old entries at start, then a 24h-2m skewed entry, then recent UTF-8 entries
+		const bigPath = join(dir, "big.jsonl");
+		const oldLine = `${JSON.stringify({ ts: "2026-07-20T09:00:00Z", droppedTokens: 9999, reason: "very old" })}\n`;
+		const oldBlock = oldLine.repeat(1200); // > 90 KB
+		const dayAgoMinus2m = new Date(NOW - (24 * 60 + 2) * 60 * 1000).toISOString();
+		const dayAgoPlus1m = new Date(NOW - (24 * 60 - 1) * 60 * 1000).toISOString();
+		// Pad reason with multi-byte UTF-8 chars ("ğ", "🚀") so a chunk boundary splits inside UTF-8
+		const utf8Pad = "ğüşıöç🚀".repeat(500);
+		const lines = [
+			oldBlock,
+			`${JSON.stringify({ ts: dayAgoPlus1m, droppedTokens: 1200, reason: `before-skew-${utf8Pad}` })}\n`,
+			`${JSON.stringify({ ts: dayAgoMinus2m, droppedTokens: 5000, reason: "skewed-out" })}\n`,
+			"corrupt-json-line\n",
+			`${JSON.stringify({ ts: "2026-07-24T08:50:00Z", droppedTokens: 800, reason: "son neden: Türkçe 🚀" })}\n`,
+		].join("");
+		writeFileSync(bigPath, lines);
+
+		const out = cacheBreakSummary(NOW, bigPath);
+		expect(out).toContain("2 in last 24h");
+		expect(out).toContain("2,000");
+		expect(out).toContain("son neden: Türkçe 🚀");
+	});
 });

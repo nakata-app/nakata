@@ -1,9 +1,9 @@
-import { readFileSync } from "node:fs";
 import type { LocalCommand } from "../types.ts";
 import { readSession } from "../../session/store.ts";
 import { loadUsage } from "../../session/usage.ts";
 import { estimateTokens } from "../../agent/compaction.ts";
 import { CACHE_BREAK_LEDGER } from "../../provider/cache-guard.ts";
+import { summarizeCacheBreaks } from "./cache-break-ledger.ts";
 import { formatCost, formatTokens } from "../../cost-router/pricing.ts";
 import { baselineModelCost, COST_BASELINE_LABEL } from "../../cost-router/router.ts";
 import { loadTokenActivity, recentCost } from "../../session/activity.ts";
@@ -45,32 +45,7 @@ export function cacheBreakSummary(
 	now = Date.now(),
 	ledgerPath = CACHE_BREAK_LEDGER,
 ): string | null {
-	let lines: string[];
-	try {
-		lines = readFileSync(ledgerPath, "utf8").trim().split("\n");
-	} catch {
-		return null;
-	}
-	const dayAgo = now - 24 * 60 * 60 * 1000;
-	let count = 0;
-	let lost = 0;
-	let lastReason = "";
-	for (const line of lines) {
-		try {
-			const e = JSON.parse(line) as {
-				ts?: string;
-				droppedTokens?: number;
-				reason?: string;
-			};
-			const t = e.ts ? Date.parse(e.ts) : Number.NaN;
-			if (!Number.isFinite(t) || t < dayAgo) continue;
-			count++;
-			lost += e.droppedTokens ?? 0;
-			if (e.reason) lastReason = e.reason;
-		} catch {
-			// skip a corrupt line; the ledger is append-only best-effort
-		}
-	}
+	const { count, lost, lastReason } = summarizeCacheBreaks(now, ledgerPath);
 	if (count === 0) return null;
 	return (
 		`  cache breaks: ${count} in last 24h ` +
