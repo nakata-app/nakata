@@ -23,11 +23,21 @@ function str(value) {
 	return typeof value === "string" ? value : "";
 }
 
+/** Count '\n' characters in [from, to) using native indexOf jumps. */
+function countNewlines(text, from, to) {
+	let lines = 0;
+	let pos = text.indexOf("\n", from);
+	while (pos !== -1 && pos < to) {
+		lines++;
+		pos = text.indexOf("\n", pos + 1);
+	}
+	return lines;
+}
+
 /** 1-based line number of a character offset. */
-function lineAt(text, offset) {
-	let line = 1;
-	for (let i = 0; i < offset; i++) if (text.charCodeAt(i) === 10) line++;
-	return line;
+function lineAt(text, offset, hintPos = 0, hintLine = 1) {
+	if (offset >= hintPos) return hintLine + countNewlines(text, hintPos, offset);
+	return 1 + countNewlines(text, 0, offset);
 }
 
 /** Where an old→new replacement starts in `content` (1-based), or null. */
@@ -93,15 +103,76 @@ export function editDiff(name, input, content) {
 				? (Array.isArray(input.edits) ? input.edits : [])
 				: [input];
 		let running = typeof content === "string" ? content : null;
+		// Fast path for non-overlapping ordered MultiEdits: avoid copying a huge
+		// string on every edit while staying exact by falling back if an edit
+		// precedes/overlaps a prior replacement or misses the base snapshot.
+		const canDefer = name === "MultiEdit" && running !== null && running !== "" && edits.length > 1;
+		let base = canDefer ? running : null;
+		let lineDelta = 0;
+		let lastEnd = -1;
+		let hintPos = 0;
+		let hintLine = 1;
+		const appliedPatches = [];
+		const materialize = () => {
+			if (base === null) return;
+			let out = "";
+			let cursor = 0;
+			for (const p of appliedPatches) {
+				out += base.slice(cursor, p.start) + p.newS;
+				cursor = p.end;
+			}
+			running = out + base.slice(cursor);
+			base = null;
+			appliedPatches.length = 0;
+		};
 		edits.forEach((edit, i) => {
 			const oldS = str(edit?.old_string ?? edit?.oldString);
 			const newS = str(edit?.new_string ?? edit?.newString);
 			if (!oldS && !newS) return;
-			const start = locate(running, oldS, newS);
+			let start = null;
+			if (base !== null) {
+				const at = oldS ? base.indexOf(oldS) : -1;
+				let safe = at !== -1 && at >= lastEnd;
+				if (safe && appliedPatches.length > 0) {
+					const ctx = Math.max(0, oldS.length - 1);
+					for (let pIdx = 0; pIdx < appliedPatches.length; pIdx++) {
+						const p = appliedPatches[pIdx];
+						const prevEnd = pIdx > 0 ? appliedPatches[pIdx - 1].end : 0;
+						const nextStart = pIdx + 1 < appliedPatches.length ? appliedPatches[pIdx + 1].start : base.length;
+						if (prevEnd > p.start - ctx || nextStart < p.end + ctx) {
+							safe = false;
+							break;
+						}
+						const before = base.slice(Math.max(0, p.start - ctx), p.start);
+						const after = base.slice(p.end, Math.min(base.length, p.end + ctx));
+						if ((before + p.newS + after).includes(oldS)) {
+							safe = false;
+							break;
+						}
+					}
+				}
+				if (safe) {
+					const line = lineAt(base, at, hintPos, hintLine);
+					hintPos = at;
+					hintLine = line;
+					start = line + lineDelta;
+					const end = at + oldS.length;
+					appliedPatches.push({ start: at, end, newS });
+					lineDelta += countNewlines(newS, 0, newS.length) - countNewlines(oldS, 0, oldS.length);
+					lastEnd = end;
+				} else {
+					materialize();
+				}
+			}
+			if (base === null) {
+				start = locate(running, oldS, newS);
+			}
 			if (i > 0 && rows.length) rows.push({ type: "gap", oldNo: null, newNo: null, line: "" });
 			rows.push(...replacementRows(oldS, newS, start));
 			// Later edits in a batch see the file as the earlier ones left it.
-			if (running !== null && oldS && running.includes(oldS)) running = running.replace(oldS, newS);
+			if (base === null && running !== null && oldS && running.includes(oldS)) {
+				running = running.replace(oldS, newS);
+			}
 		});
 	}
 	if (rows.length === 0) return null;

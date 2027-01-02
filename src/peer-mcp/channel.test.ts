@@ -174,3 +174,34 @@ test("markClientSeen throttles rapid disk writes while updating immediately on f
 	const laterSeen = listPeerChannels(root, channelHome)[0]!.clientSeenAt;
 	expect(laterSeen).toBeGreaterThan(firstSeen);
 });
+
+test("10WH listPeerChannels caches peer reads by dir mtime while evicting stale peers and observing new registrations", () => {
+	const { root } = repo();
+	const channelHome = temp("svelka-peer-channel-cache-");
+	const ep1 = new PeerChannelEndpoint({
+		cwd: root,
+		peerId: "cache-one",
+		actor: "ChatGPT Peer 1",
+		sessionId: "s-cache-1",
+		branch: null,
+		channelHome,
+	});
+	endpoints.push(ep1);
+	expect(listPeerChannels(root, channelHome).map((p) => p.peerId)).toEqual(["cache-one"]);
+
+	// Second registration atomically renames into peers dir -> bumps mtime -> cache sees it immediately.
+	const ep2 = new PeerChannelEndpoint({
+		cwd: root,
+		peerId: "cache-two",
+		actor: "ChatGPT Peer 2",
+		sessionId: "s-cache-2",
+		branch: null,
+		channelHome,
+	});
+	endpoints.push(ep2);
+	expect(listPeerChannels(root, channelHome).map((p) => p.peerId)).toEqual(["cache-one", "cache-two"]);
+
+	// Closing ep1 unlinks its file -> cache immediately reflects removal.
+	ep1.close();
+	expect(listPeerChannels(root, channelHome).map((p) => p.peerId)).toEqual(["cache-two"]);
+});
